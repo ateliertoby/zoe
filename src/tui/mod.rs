@@ -1,3 +1,4 @@
+pub mod clip;
 pub mod render;
 pub mod state;
 
@@ -6,8 +7,9 @@ use crate::physics::proxy::{ApprovalCallback, Decision, OutboundRequest};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use anyhow::Result;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseButton, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -64,15 +66,32 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        // Best-effort Kitty keyboard protocol so Shift+Enter is distinguishable from Enter
+        // on Ghostty / iTerm2 / Kitty / WezTerm; terminals that do not support it ignore it.
+        let _ = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
         Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
     }
 }
 
@@ -233,30 +252,81 @@ fn handle_term_event(
 ) {
     match ev {
         Event::Mouse(m) => match m.kind {
-            MouseEventKind::ScrollUp => match &mut state.overlay {
-                Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
-                _ => state.scroll_by(-3),
-            },
-            MouseEventKind::ScrollDown => match &mut state.overlay {
-                Overlay::Rewind(r) => {
-                    r.diff_scroll = (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
+            MouseEventKind::ScrollUp => {
+                state.clear_selection();
+                match &mut state.overlay {
+                    Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
+                    _ => state.scroll_by(-3),
                 }
-                _ => state.scroll_by(3),
-            },
+            }
+            MouseEventKind::ScrollDown => {
+                state.clear_selection();
+                match &mut state.overlay {
+                    Overlay::Rewind(r) => {
+                        r.diff_scroll =
+                            (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
+                    }
+                    _ => state.scroll_by(3),
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
                 // Header occupies row 0, conversation starts at row 1.
                 if m.row >= 1 {
                     let vis_row = (m.row - 1) as usize;
-                    if let Some(Some(block_idx)) = state.visible_row_blocks.get(vis_row).copied() {
+                    if vis_row < state.last_viewport_height {
+                        state.selection_anchor = Some((vis_row, m.column));
+                        state.selection_head = Some((vis_row, m.column));
+                    } else {
+                        state.clear_selection();
+                    }
+                } else {
+                    state.clear_selection();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
+                if state.selection_anchor.is_some() && state.last_viewport_height > 0 {
+                    let vis_row = m
+                        .row
+                        .saturating_sub(1)
+                        .min(state.last_viewport_height.saturating_sub(1) as u16)
+                        as usize;
+                    state.selection_head = Some((vis_row, m.column));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
+                if let Some((anchor_row, _)) = state.selection_anchor {
+                    if let Some(selected) = state.extract_selected_text() {
+                        let chars = selected.chars().count();
+                        let res = clip::copy(&selected, &mut io::stdout());
+                        let label = match res {
+                            clip::Copied::Local => format!("copied {chars} chars"),
+                            clip::Copied::Osc52 => format!("sent {chars} chars to clipboard"),
+                        };
+                        state.set_status_notice(label);
+                    } else if let Some(Some(block_idx)) =
+                        state.visible_row_blocks.get(anchor_row).copied()
+                    {
+                        // Single click without dragging toggles collapsible thinking/tool blocks.
                         if let Some(blk) = state.blocks.get_mut(block_idx) {
                             blk.toggle_expanded();
                         }
                     }
+                    state.clear_selection();
                 }
             }
             _ => {}
         },
-        Event::Key(key) => handle_key(state, key, cmd_tx, all_expanded),
+        Event::Paste(text) => {
+            if matches!(state.overlay, Overlay::None) {
+                state.clear_selection();
+                state.focus = FocusMode::Input;
+                state.paste_text(&text);
+            }
+        }
+        Event::Key(key) => {
+            state.clear_selection();
+            handle_key(state, key, cmd_tx, all_expanded);
+        }
         _ => {}
     }
 }
@@ -267,6 +337,10 @@ fn handle_key(
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
     all_expanded: &mut bool,
 ) {
+    if key.kind == KeyEventKind::Release {
+        return;
+    }
+
     // Global quit on Ctrl+C / Ctrl+D
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
@@ -358,10 +432,6 @@ fn handle_key(
             state.scroll_by(10);
             return;
         }
-        KeyCode::End => {
-            state.jump_bottom();
-            return;
-        }
         _ => {}
     }
 
@@ -384,7 +454,7 @@ fn handle_key(
                 state.scroll_top = 0;
                 state.scroll_mode = state::ScrollMode::Manual;
             }
-            KeyCode::Char('G') => state.jump_bottom(),
+            KeyCode::Char('G') | KeyCode::End => state.jump_bottom(),
             _ => {}
         },
         FocusMode::Input => match key.code {
@@ -399,6 +469,21 @@ fn handle_key(
                     || key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 state.insert_char('\n');
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.insert_char('\n');
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.move_cursor_home();
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.move_cursor_end();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.kill_to_start();
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.kill_word_back();
             }
             KeyCode::Enter => {
                 if state.streaming {
@@ -429,9 +514,16 @@ fn handle_key(
                 }
             }
             KeyCode::Backspace => state.backspace(),
+            KeyCode::Delete => state.delete_forward(),
             KeyCode::Left => state.move_cursor_left(),
             KeyCode::Right => state.move_cursor_right(),
-            KeyCode::Char(c) => state.insert_char(c),
+            KeyCode::Up => state.move_cursor_up(),
+            KeyCode::Down => state.move_cursor_down(),
+            KeyCode::Home => state.move_cursor_home(),
+            KeyCode::End => state.move_cursor_end(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.insert_char(c);
+            }
             _ => {}
         },
     }

@@ -1,4 +1,4 @@
-use super::state::{AppState, Block, FocusMode, Overlay};
+use super::state::{AppState, Block, FocusMode, InputLayout, Overlay, compute_input_layout};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,7 +13,10 @@ struct VisualLine<'a> {
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    let input_lines = state.input.lines().count().clamp(1, 5) as u16;
+    let input_inner_width = area.width.saturating_sub(2).max(1);
+    state.last_input_width = input_inner_width;
+    let input_layout = compute_input_layout(&state.input, state.cursor_byte, input_inner_width, 6);
+    let input_lines = input_layout.visible_rows.len().clamp(1, 6) as u16;
     let input_height = input_lines + 2;
 
     let chunks = Layout::default()
@@ -29,7 +32,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     draw_header(frame, chunks[0], state);
     draw_conversation(frame, chunks[1], state);
     draw_status_bar(frame, chunks[2], state);
-    draw_input(frame, chunks[3], state);
+    draw_input(frame, chunks[3], state, &input_layout);
 
     match &state.overlay {
         Overlay::None => {}
@@ -274,14 +277,35 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let end = (scroll_top + viewport_height).min(total_lines);
     let mut visible_lines: Vec<Line> = Vec::with_capacity(viewport_height);
     state.visible_row_blocks.clear();
+    state.visible_row_texts.clear();
 
     for vl in vlines.into_iter().skip(scroll_top).take(end - scroll_top) {
+        let plain: String = vl.line.spans.iter().map(|s| s.content.as_ref()).collect();
+        state.visible_row_texts.push(plain);
         visible_lines.push(vl.line);
         state.visible_row_blocks.push(vl.clickable_block);
     }
 
     let para = Paragraph::new(visible_lines).block(RBlock::default().borders(Borders::NONE));
     frame.render_widget(para, area);
+
+    // Highlight active mouse drag selection directly on the rendered buffer cells.
+    if let Some(((r0, c0), (r1, c1))) = state.selection_bounds() {
+        let buf = frame.buffer_mut();
+        let max_row = (area.height as usize).saturating_sub(1);
+        let max_col = area.width.saturating_sub(1);
+        for vis_row in r0.min(max_row)..=r1.min(max_row) {
+            let start_c = if vis_row == r0 { c0 } else { 0 }.min(max_col);
+            let end_c = if vis_row == r1 { c1 } else { max_col }.min(max_col);
+            let y = area.y + vis_row as u16;
+            for col in start_c..=end_c {
+                let x = area.x + col;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -308,6 +332,17 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         spans.push(Span::raw(" "));
     }
 
+    if let Some(notice) = state.active_status_notice() {
+        spans.push(Span::styled(
+            format!(" {notice} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
     if below > 0 {
         spans.push(Span::styled(
             format!("↓ {below} more lines [End/PgDn]  "),
@@ -319,7 +354,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let hints = match state.focus {
         FocusMode::Input => {
-            "Enter:send  Ctrl+O:toggle latest  Ctrl+T:toggle all  Esc:browse  Ctrl+R:rewind  Ctrl+C:quit"
+            "Enter:send  Shift+Enter/Ctrl+J:newline  Drag:copy  Ctrl+O:toggle  Esc:browse  Ctrl+R:rewind  Ctrl+C:quit"
         }
         FocusMode::Browse => {
             "↑/↓:select block  Enter/Space:toggle  PgUp/PgDn:scroll  End:bottom  Esc/i:input"
@@ -329,7 +364,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLayout) {
     let border_style = match state.focus {
         FocusMode::Input => Style::default().fg(Color::Cyan),
         FocusMode::Browse => Style::default().fg(Color::DarkGray),
@@ -344,22 +379,17 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState) {
         .border_style(border_style)
         .title(title);
 
-    let para = Paragraph::new(state.input.as_str())
-        .block(block)
-        .wrap(Wrap { trim: false });
+    let lines: Vec<Line> = layout
+        .visible_rows
+        .iter()
+        .map(|r| Line::from(r.text.as_str()))
+        .collect();
+    let para = Paragraph::new(lines).block(block);
     frame.render_widget(para, area);
 
     if state.focus == FocusMode::Input && matches!(state.overlay, Overlay::None) {
-        let prefix = &state.input[..state.cursor_byte.min(state.input.len())];
-        let row = prefix.matches('\n').count() as u16;
-        let col = prefix
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .chars()
-            .count() as u16;
-        let cx = (area.x + 1 + col).min(area.x + area.width.saturating_sub(2));
-        let cy = (area.y + 1 + row).min(area.y + area.height.saturating_sub(2));
+        let cx = (area.x + 1 + layout.cursor_col).min(area.x + area.width.saturating_sub(2));
+        let cy = (area.y + 1 + layout.cursor_row_in_view).min(area.y + area.height.saturating_sub(2));
         frame.set_cursor_position((cx, cy));
     }
 }

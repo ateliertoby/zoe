@@ -3,7 +3,11 @@ use crate::physics::proxy::{Decision, OutboundRequest};
 use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
 use crate::provider::Usage;
 use crate::session::{ContentBlock, Message, Role};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
 pub enum Block {
@@ -201,12 +205,23 @@ pub struct AppState {
     pub scroll_top: usize,
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
+    pub last_input_width: u16,
     /// For mouse click-to-toggle: maps visible row index (0..viewport_height) -> block index.
     pub visible_row_blocks: Vec<Option<usize>>,
+    /// Plain text of each visible conversation row (0..viewport_height) for drag-to-copy.
+    pub visible_row_texts: Vec<String>,
+    /// Mouse drag selection in conversation viewport: `(vis_row, col)`.
+    pub selection_anchor: Option<(usize, u16)>,
+    pub selection_head: Option<(usize, u16)>,
+    /// Transient status-bar notice (e.g. "copied 42 chars"), expires after a few seconds.
+    pub status_notice: Option<(String, Instant)>,
 
     pub overlay: Overlay,
     /// Queued guard requests if multiple outbound requests arrive concurrently.
     pub guard_queue: Vec<PendingGuard>,
+    /// Hosts already approved for the session on the UI side so queued/in-flight
+    /// concurrent requests to the same host are auto-approved without re-prompting.
+    pub session_allowed_hosts: HashSet<String>,
     pub should_quit: bool,
 }
 
@@ -245,9 +260,15 @@ impl AppState {
             scroll_top: 0,
             last_total_lines: 0,
             last_viewport_height: 20,
+            last_input_width: 78,
             visible_row_blocks: Vec::new(),
+            visible_row_texts: Vec::new(),
+            selection_anchor: None,
+            selection_head: None,
+            status_notice: None,
             overlay: Overlay::None,
             guard_queue: Vec::new(),
+            session_allowed_hosts: HashSet::new(),
             should_quit: false,
         }
     }
@@ -350,6 +371,11 @@ impl AppState {
     }
 
     pub fn enqueue_guard(&mut self, pending: PendingGuard) {
+        let host_key = pending.request.host.to_ascii_lowercase();
+        if self.session_allowed_hosts.contains(&host_key) {
+            let _ = pending.reply.send(Decision::AllowHostSession);
+            return;
+        }
         if matches!(self.overlay, Overlay::None) {
             self.overlay = Overlay::Guard(pending);
         } else {
@@ -360,6 +386,10 @@ impl AppState {
     pub fn resolve_active_guard(&mut self, decision: Decision) {
         let prev = std::mem::replace(&mut self.overlay, Overlay::None);
         if let Overlay::Guard(g) = prev {
+            let host_key = g.request.host.to_ascii_lowercase();
+            if decision == Decision::AllowHostSession {
+                self.session_allowed_hosts.insert(host_key);
+            }
             let label = match decision {
                 Decision::AllowOnce => "allowed once",
                 Decision::AllowHostSession => "allowed host for session",
@@ -375,6 +405,19 @@ impl AppState {
                 decision == Decision::Deny,
             );
         }
+
+        // Auto-approve any already-queued concurrent requests to hosts now allowed for the session.
+        let mut remaining = Vec::with_capacity(self.guard_queue.len());
+        for queued in self.guard_queue.drain(..) {
+            let qhost = queued.request.host.to_ascii_lowercase();
+            if self.session_allowed_hosts.contains(&qhost) {
+                let _ = queued.reply.send(Decision::AllowHostSession);
+            } else {
+                remaining.push(queued);
+            }
+        }
+        self.guard_queue = remaining;
+
         if !self.guard_queue.is_empty() && matches!(self.overlay, Overlay::None) {
             let next = self.guard_queue.remove(0);
             self.overlay = Overlay::Guard(next);
@@ -485,51 +528,378 @@ impl AppState {
         self.cursor_byte += ch.len_utf8();
     }
 
+    /// Insert pasted text at the cursor, normalizing CRLF/CR to LF and dropping
+    /// control characters other than newline and tab.
+    pub fn paste_text(&mut self, text: &str) {
+        let mut kept = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                kept.push('\n');
+            } else if c == '\n' || c == '\t' || !c.is_control() {
+                kept.push(c);
+            }
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let pos = self.cursor_byte.min(self.input.len());
+        self.input.insert_str(pos, &kept);
+        self.cursor_byte = pos + kept.len();
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor_byte == 0 {
             return;
         }
-        let prev = prev_char_boundary(&self.input, self.cursor_byte);
+        let prev = prev_grapheme_boundary(&self.input, self.cursor_byte);
         self.input.drain(prev..self.cursor_byte);
         self.cursor_byte = prev;
     }
 
+    pub fn delete_forward(&mut self) {
+        if self.cursor_byte >= self.input.len() {
+            return;
+        }
+        let next = next_grapheme_boundary(&self.input, self.cursor_byte);
+        self.input.drain(self.cursor_byte..next);
+    }
+
     pub fn move_cursor_left(&mut self) {
-        self.cursor_byte = prev_char_boundary(&self.input, self.cursor_byte);
+        self.cursor_byte = prev_grapheme_boundary(&self.input, self.cursor_byte);
     }
 
     pub fn move_cursor_right(&mut self) {
-        self.cursor_byte = next_char_boundary(&self.input, self.cursor_byte);
+        self.cursor_byte = next_grapheme_boundary(&self.input, self.cursor_byte);
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        let prefix = &self.input[..self.cursor_byte.min(self.input.len())];
+        self.cursor_byte = prefix.rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        self.cursor_byte = self.input[pos..]
+            .find('\n')
+            .map_or(self.input.len(), |rel| pos + rel);
+    }
+
+    pub fn kill_to_start(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        let line_start = self.input[..pos].rfind('\n').map_or(0, |i| i + 1);
+        if line_start < pos {
+            self.input.drain(line_start..pos);
+            self.cursor_byte = line_start;
+        }
+    }
+
+    pub fn kill_word_back(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        if pos == 0 {
+            return;
+        }
+        let prefix = &self.input[..pos];
+        let mut cut = pos;
+        // Skip trailing whitespace (staying on the same line if possible).
+        let mut graphemes: Vec<(usize, &str)> = prefix.grapheme_indices(true).collect();
+        while let Some(&(idx, g)) = graphemes.last() {
+            if g == "\n" {
+                break;
+            }
+            if g.chars().all(|c| c.is_whitespace()) {
+                cut = idx;
+                graphemes.pop();
+            } else {
+                break;
+            }
+        }
+        // Delete word characters up to whitespace or newline.
+        while let Some(&(idx, g)) = graphemes.last() {
+            if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
+                break;
+            }
+            cut = idx;
+            graphemes.pop();
+        }
+        if cut == pos {
+            // Only a newline was right before the cursor; delete that single grapheme.
+            cut = prev_grapheme_boundary(&self.input, pos);
+        }
+        self.input.drain(cut..pos);
+        self.cursor_byte = cut;
+    }
+
+    pub fn move_cursor_up(&mut self) {
+        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX);
+        if layout.abs_cursor_row == 0 {
+            return;
+        }
+        let target_row = &layout.all_rows[layout.abs_cursor_row - 1];
+        self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
+    }
+
+    pub fn move_cursor_down(&mut self) {
+        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX);
+        if layout.abs_cursor_row + 1 >= layout.all_rows.len() {
+            return;
+        }
+        let target_row = &layout.all_rows[layout.abs_cursor_row + 1];
+        self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
     }
 
     pub fn take_input(&mut self) -> String {
         self.cursor_byte = 0;
         std::mem::take(&mut self.input)
     }
+
+    pub fn set_status_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn active_status_notice(&self) -> Option<&str> {
+        self.status_notice.as_ref().and_then(|(msg, ts)| {
+            if ts.elapsed() < Duration::from_secs(3) {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection_head = None;
+    }
+
+    /// Returns normalized `((start_row, start_col), (end_row, end_col))` if a non-empty drag exists.
+    pub fn selection_bounds(&self) -> Option<((usize, u16), (usize, u16))> {
+        let a = self.selection_anchor?;
+        let b = self.selection_head?;
+        if a == b {
+            return None;
+        }
+        if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    /// Extract plain text covered by the current drag selection from `visible_row_texts`.
+    pub fn extract_selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection_bounds()?;
+        if self.visible_row_texts.is_empty() {
+            return None;
+        }
+        let max_row = self.visible_row_texts.len().saturating_sub(1);
+        let start_row = r0.min(max_row);
+        let end_row = r1.min(max_row);
+
+        let mut out_lines = Vec::with_capacity(end_row - start_row + 1);
+        for row in start_row..=end_row {
+            let line = self.visible_row_texts.get(row).map(String::as_str).unwrap_or("");
+            let col_start = if row == start_row { c0 as usize } else { 0 };
+            let col_end = if row == end_row { c1 as usize } else { usize::MAX };
+            let slice = slice_by_display_cols(line, col_start, col_end);
+            out_lines.push(slice.trim_end().to_string());
+        }
+        let joined = out_lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
 }
 
-fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRow {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputLayout {
+    pub all_rows: Vec<InputRow>,
+    pub visible_rows: Vec<InputRow>,
+    pub scroll_row: usize,
+    pub abs_cursor_row: usize,
+    /// Cursor column in terminal display cells (0-based, CJK-aware).
+    pub cursor_col: u16,
+    /// Cursor row relative to `visible_rows` (0-based).
+    pub cursor_row_in_view: u16,
+}
+
+fn grapheme_display_width(g: &str) -> usize {
+    if g == "\t" {
+        1
+    } else {
+        UnicodeWidthStr::width(g)
+    }
+}
+
+/// Soft-wrap `text` into display rows of at most `width` terminal cells using grapheme
+/// clusters and `unicode-width`, and compute the exact `(col, row)` cell for `cursor_byte`.
+pub fn compute_input_layout(
+    text: &str,
+    cursor_byte: usize,
+    width: u16,
+    max_visible_rows: usize,
+) -> InputLayout {
+    let w_limit = (width as usize).max(1);
+    let cursor_byte = cursor_byte.min(text.len());
+    let mut all_rows: Vec<InputRow> = Vec::new();
+    let mut abs_cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut cursor_placed = false;
+
+    let mut line_start = 0usize;
+    for logical in text.split('\n') {
+        let line_end = line_start + logical.len();
+        let mut row_start = line_start;
+        let mut row_text = String::new();
+        let mut col = 0usize;
+
+        for (rel_off, g) in logical.grapheme_indices(true) {
+            let abs_off = line_start + rel_off;
+            let gw = grapheme_display_width(g);
+
+            if col > 0 && col + gw > w_limit {
+                all_rows.push(InputRow {
+                    start: row_start,
+                    end: abs_off,
+                    text: std::mem::take(&mut row_text),
+                });
+                row_start = abs_off;
+                col = 0;
+            }
+
+            if !cursor_placed && cursor_byte <= abs_off {
+                abs_cursor_row = all_rows.len();
+                cursor_col = col;
+                cursor_placed = true;
+            }
+
+            if g == "\t" {
+                row_text.push(' ');
+            } else {
+                row_text.push_str(g);
+            }
+            col += gw;
+        }
+
+        if !cursor_placed && cursor_byte <= line_end {
+            if col >= w_limit {
+                // Row is completely full: push it and place cursor at col 0 of the next visual row
+                // so the hardware cursor sits cleanly where the next typed character will appear.
+                all_rows.push(InputRow {
+                    start: row_start,
+                    end: line_end,
+                    text: std::mem::take(&mut row_text),
+                });
+                row_start = line_end;
+                col = 0;
+            }
+            abs_cursor_row = all_rows.len();
+            cursor_col = col;
+            cursor_placed = true;
+        }
+
+        all_rows.push(InputRow {
+            start: row_start,
+            end: line_end,
+            text: row_text,
+        });
+
+        line_start = line_end + 1; // skip '\n'
+    }
+
+    if all_rows.is_empty() {
+        all_rows.push(InputRow {
+            start: 0,
+            end: 0,
+            text: String::new(),
+        });
+    }
+
+    let max_vis = max_visible_rows.max(1);
+    let scroll_row = if all_rows.len() <= max_vis {
+        0
+    } else if abs_cursor_row >= max_vis {
+        (abs_cursor_row + 1 - max_vis).min(all_rows.len().saturating_sub(max_vis))
+    } else {
+        0
+    };
+    let end_vis = (scroll_row + max_vis).min(all_rows.len());
+    let visible_rows = all_rows[scroll_row..end_vis].to_vec();
+    let cursor_row_in_view = abs_cursor_row.saturating_sub(scroll_row) as u16;
+
+    InputLayout {
+        all_rows,
+        visible_rows,
+        scroll_row,
+        abs_cursor_row,
+        cursor_col: cursor_col.min(w_limit.saturating_sub(1)) as u16,
+        cursor_row_in_view,
+    }
+}
+
+fn byte_offset_for_col(text: &str, row: &InputRow, target_col: u16) -> usize {
+    let slice = &text[row.start..row.end];
+    let mut col = 0usize;
+    let target = target_col as usize;
+    for (rel_off, g) in slice.grapheme_indices(true) {
+        let gw = grapheme_display_width(g);
+        if col + gw > target {
+            return row.start + rel_off;
+        }
+        col += gw;
+    }
+    row.end
+}
+
+pub fn slice_by_display_cols(line: &str, col_start: usize, col_end_inclusive: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for g in line.graphemes(true) {
+        let gw = grapheme_display_width(g);
+        let g_end = col + gw.saturating_sub(1);
+        if col > col_end_inclusive {
+            break;
+        }
+        if g_end >= col_start {
+            out.push_str(g);
+        }
+        col += gw;
+    }
+    out
+}
+
+fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let idx = idx.min(s.len());
     if idx == 0 {
         return 0;
     }
-    idx -= 1;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
+    s[..idx]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(i, _)| i)
 }
 
-fn next_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
+fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let idx = idx.min(s.len());
     if idx >= s.len() {
         return s.len();
     }
-    idx += 1;
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
+    s[idx..]
+        .grapheme_indices(true)
+        .nth(1)
+        .map_or(s.len(), |(rel, _)| idx + rel)
 }
 
 fn hydrate_blocks(messages: &[Message], blocks: &mut Vec<Block>) {
@@ -647,5 +1017,81 @@ mod tests {
 
         st.set_all_collapsible(true);
         assert!(matches!(st.blocks[0], Block::Thinking { expanded: true, .. }));
+    }
+
+    #[test]
+    fn cjk_input_layout_tracks_wide_cursor_and_wraps() {
+        // Each CJK char is 2 cells wide: "你好世界" = 8 cells.
+        let text = "你好世界";
+        let layout = compute_input_layout(text, text.len(), 6, 6);
+        // Width 6 holds 3 CJK chars ("你好世" = 6 cells), wrapping "界" onto row 1.
+        assert_eq!(layout.visible_rows.len(), 2);
+        assert_eq!(layout.visible_rows[0].text, "你好世");
+        assert_eq!(layout.visible_rows[1].text, "界");
+        assert_eq!(layout.cursor_row_in_view, 1);
+        assert_eq!(layout.cursor_col, 2);
+
+        // Cursor after "你" (3 bytes, 2 display cells).
+        let mid = compute_input_layout(text, "你".len(), 10, 6);
+        assert_eq!(mid.cursor_row_in_view, 0);
+        assert_eq!(mid.cursor_col, 2);
+    }
+
+    #[test]
+    fn drag_selection_extracts_cjk_and_multiline_text() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.visible_row_texts = vec![
+            "❯ 你好世界 hello".into(),
+            "第二行 world".into(),
+        ];
+        // Select from col 2 ("你") on row 0 to col 5 ("行") on row 1.
+        st.selection_anchor = Some((0, 2));
+        st.selection_head = Some((1, 5));
+        let extracted = st.extract_selected_text().unwrap();
+        assert_eq!(extracted, "你好世界 hello\n第二行");
+    }
+
+    #[test]
+    fn allow_host_session_auto_approves_queued_and_inflight_same_host_requests() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let mk_req = |host: &str, path: &str| {
+            let (tx, rx) = oneshot::channel();
+            let pending = PendingGuard {
+                request: OutboundRequest {
+                    scheme: "https".into(),
+                    method: "POST".into(),
+                    host: host.into(),
+                    port: 443,
+                    path: path.into(),
+                    content_type: None,
+                    body_len: 2,
+                    body_preview: "{}".into(),
+                    is_git_push: false,
+                },
+                reply: tx,
+            };
+            (pending, rx)
+        };
+
+        let (p1, mut rx1) = mk_req("api.anthropic.com", "/v1/messages");
+        let (p2, mut rx2) = mk_req("API.ANTHROPIC.COM", "/api/event_logging");
+        let (p3, mut rx3) = mk_req("other.example.com", "/hook");
+
+        st.enqueue_guard(p1);
+        st.enqueue_guard(p2);
+        st.enqueue_guard(p3);
+
+        // Operator presses 's' on the first api.anthropic.com prompt.
+        st.resolve_active_guard(Decision::AllowHostSession);
+        assert_eq!(rx1.try_recv().unwrap(), Decision::AllowHostSession);
+        assert_eq!(rx2.try_recv().unwrap(), Decision::AllowHostSession);
+        // The different host stays queued and becomes the active overlay.
+        assert!(rx3.try_recv().is_err());
+        assert!(matches!(st.overlay, Overlay::Guard(ref g) if g.request.host == "other.example.com"));
+
+        // Any subsequent in-flight request to api.anthropic.com is auto-approved immediately.
+        let (p4, mut rx4) = mk_req("api.anthropic.com", "/v1/messages");
+        st.enqueue_guard(p4);
+        assert_eq!(rx4.try_recv().unwrap(), Decision::AllowHostSession);
     }
 }

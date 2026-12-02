@@ -2115,6 +2115,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "walkdir",
  "webpki-roots 0.26.11",
 ]
