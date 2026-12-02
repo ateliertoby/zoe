@@ -8,6 +8,7 @@ use crate::config::{
     overrides_for_profile, resolve_model,
 };
 use crate::provider::{LlmProvider, build_provider};
+use crate::session::BoundaryKind;
 use crate::physics::proxy::{ApprovalCallback, Decision, OutboundRequest};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use anyhow::Result;
@@ -41,6 +42,8 @@ enum WorkerCmd {
     SwitchModel(String),
     SetEffort(String),
     Review(Option<String>),
+    ClearContext,
+    CompactContext(Option<String>),
 }
 
 enum WorkerEvent {
@@ -62,6 +65,8 @@ enum WorkerEvent {
         notice: String,
     },
     ReviewDone(Result<(String, String), String>),
+    ContextCleared(Result<(), String>),
+    Compacted(Result<String, String>),
 }
 
 const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -168,7 +173,7 @@ pub async fn run_tui(
         workdir,
         agent.physics().proxy_port(),
         sandbox_active,
-        agent.session().messages(),
+        &agent.session().timeline(),
     );
     state.effort = agent.reasoning_effort().map(str::to_string);
 
@@ -288,6 +293,17 @@ pub async fn run_tui(
                         .map_err(|e| format!("{e:#}"));
                     let _ = ev_tx.send(WorkerEvent::ReviewDone(res));
                 }
+                WorkerCmd::ClearContext => {
+                    let res = agent.clear_context().map_err(|e| format!("{e:#}"));
+                    let _ = ev_tx.send(WorkerEvent::ContextCleared(res));
+                }
+                WorkerCmd::CompactContext(focus) => {
+                    let res = agent
+                        .compact_context(focus.as_deref())
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = ev_tx.send(WorkerEvent::Compacted(res));
+                }
             }
         }
     });
@@ -395,6 +411,23 @@ fn handle_worker_event(
                     state.blocks.push(state::Block::Assistant { text: review });
                 }
                 Err(e) => state.push_notice(format!("[review error] {e}"), true),
+            }
+        }
+        WorkerEvent::ContextCleared(res) => match res {
+            Ok(()) => {
+                state.push_boundary(BoundaryKind::Clear, None);
+                state.set_status_notice("context cleared");
+            }
+            Err(e) => state.push_notice(format!("[clear error] {e}"), true),
+        },
+        WorkerEvent::Compacted(res) => {
+            state.streaming = false;
+            match res {
+                Ok(summary) => {
+                    state.push_boundary(BoundaryKind::Compact, Some(summary));
+                    state.set_status_notice("context compacted (Ctrl+O to view summary)");
+                }
+                Err(e) => state.push_notice(format!("[compact error] {e}"), true),
             }
         }
     }
@@ -652,6 +685,15 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
+                    "/clear" => {
+                        let _ = cmd_tx.send(WorkerCmd::ClearContext);
+                    }
+                    _ if slash_arg(trimmed, "/compact").is_some() => {
+                        let focus = slash_arg(trimmed, "/compact").flatten().map(str::to_string);
+                        state.streaming = true;
+                        state.set_status_notice("compacting context...");
+                        let _ = cmd_tx.send(WorkerCmd::CompactContext(focus));
+                    }
                     "/rewind" | "/timeline" => {
                         let _ = cmd_tx.send(WorkerCmd::LoadTimeline);
                     }

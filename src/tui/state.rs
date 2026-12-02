@@ -2,7 +2,7 @@ use crate::agent::AgentEvent;
 use crate::physics::proxy::{Decision, OutboundRequest};
 use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
 use crate::provider::Usage;
-use crate::session::{ContentBlock, Message, Role};
+use crate::session::{BoundaryKind, ContentBlock, Message, Role, TimelineEntry};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -37,16 +37,46 @@ pub enum Block {
         text: String,
         is_error: bool,
     },
+    /// Context boundary from `/clear` (no summary) or `/compact` (collapsible summary).
+    Divider {
+        label: String,
+        summary: Option<String>,
+        expanded: bool,
+    },
 }
 
 impl Block {
+    pub fn divider(kind: BoundaryKind, summary: Option<String>) -> Self {
+        let label = match kind {
+            BoundaryKind::Clear => "fresh context (/clear)".to_string(),
+            BoundaryKind::Compact => format!(
+                "compacted context (/compact, {} chars)",
+                summary.as_deref().map_or(0, |s| s.chars().count())
+            ),
+        };
+        let summary = match kind {
+            BoundaryKind::Clear => None,
+            BoundaryKind::Compact => Some(summary.unwrap_or_default()),
+        };
+        Block::Divider {
+            label,
+            summary,
+            expanded: false,
+        }
+    }
+
     pub fn is_collapsible(&self) -> bool {
-        matches!(self, Block::Thinking { .. } | Block::Tool { .. })
+        matches!(
+            self,
+            Block::Thinking { .. } | Block::Tool { .. } | Block::Divider { summary: Some(_), .. }
+        )
     }
 
     pub fn toggle_expanded(&mut self) -> bool {
         match self {
-            Block::Thinking { expanded, .. } | Block::Tool { expanded, .. } => {
+            Block::Thinking { expanded, .. }
+            | Block::Tool { expanded, .. }
+            | Block::Divider { summary: Some(_), expanded, .. } => {
                 *expanded = !*expanded;
                 true
             }
@@ -56,7 +86,9 @@ impl Block {
 
     pub fn set_expanded(&mut self, value: bool) {
         match self {
-            Block::Thinking { expanded, .. } | Block::Tool { expanded, .. } => {
+            Block::Thinking { expanded, .. }
+            | Block::Tool { expanded, .. }
+            | Block::Divider { summary: Some(_), expanded, .. } => {
                 *expanded = value;
             }
             _ => {}
@@ -237,10 +269,9 @@ impl AppState {
         workdir: String,
         proxy_port: u16,
         sandbox_active: bool,
-        existing_messages: &[Message],
+        timeline: &[TimelineEntry],
     ) -> Self {
-        let mut blocks = Vec::new();
-        hydrate_blocks(existing_messages, &mut blocks);
+        let blocks = hydrate_timeline(timeline);
         let initial_scroll = if blocks.is_empty() {
             ScrollMode::AnchorTurn { anchor_block: 0 }
         } else {
@@ -287,6 +318,14 @@ impl AppState {
         self.streaming = true;
         // Anchor viewport at the start of this turn so streaming NEVER drags user to the bottom.
         self.scroll_mode = ScrollMode::AnchorTurn { anchor_block };
+    }
+
+    /// Append a context-boundary divider and reset the header's ctx/cache display.
+    pub fn push_boundary(&mut self, kind: BoundaryKind, summary: Option<String>) {
+        self.blocks.push(Block::divider(kind, summary));
+        self.last_input_tokens = 0;
+        self.last_cached_tokens = 0;
+        self.scroll_mode = ScrollMode::Bottom;
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -912,72 +951,84 @@ fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
         .map_or(s.len(), |(rel, _)| idx + rel)
 }
 
-fn hydrate_blocks(messages: &[Message], blocks: &mut Vec<Block>) {
-    for msg in messages {
-        match msg.role {
-            Role::User => {
-                for b in &msg.content {
-                    match b {
-                        ContentBlock::Text { text } if !text.is_empty() => {
-                            blocks.push(Block::User { text: text.clone() });
-                        }
-                        ContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                            snapshot_step,
-                            ..
-                        } => {
-                            if let Some(Block::Tool {
-                                output,
-                                done,
-                                is_error: err,
-                                snapshot_step: step,
-                                ..
-                            }) = blocks.iter_mut().rev().find(
-                                |blk| matches!(blk, Block::Tool { id, .. } if id == tool_use_id),
-                            ) {
-                                *output = content.clone();
-                                *done = true;
-                                *err = *is_error;
-                                *step = *snapshot_step;
-                            }
-                        }
-                        _ => {}
+/// Rebuild display blocks from the persisted timeline (messages + context boundaries).
+pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for entry in timeline {
+        match entry {
+            TimelineEntry::Message(msg) => hydrate_message(msg, &mut blocks),
+            TimelineEntry::Boundary { kind, summary } => {
+                blocks.push(Block::divider(*kind, summary.clone()))
+            }
+        }
+    }
+    blocks
+}
+
+fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
+    match msg.role {
+        Role::User => {
+            for b in &msg.content {
+                match b {
+                    ContentBlock::Text { text } if !text.is_empty() => {
+                        blocks.push(Block::User { text: text.clone() });
                     }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        snapshot_step,
+                        ..
+                    } => {
+                        if let Some(Block::Tool {
+                            output,
+                            done,
+                            is_error: err,
+                            snapshot_step: step,
+                            ..
+                        }) = blocks.iter_mut().rev().find(
+                            |blk| matches!(blk, Block::Tool { id, .. } if id == tool_use_id),
+                        ) {
+                            *output = content.clone();
+                            *done = true;
+                            *err = *is_error;
+                            *step = *snapshot_step;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Role::Assistant => {
-                for b in &msg.content {
-                    match b {
-                        ContentBlock::Thinking { text, .. } if !text.is_empty() => {
-                            blocks.push(Block::Thinking {
-                                text: text.clone(),
-                                expanded: false,
-                            });
-                        }
-                        ContentBlock::Text { text } if !text.is_empty() => {
-                            blocks.push(Block::Assistant { text: text.clone() });
-                        }
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } => {
-                            let summary = crate::tools::summarize_call(name, input);
-                            blocks.push(Block::Tool {
-                                id: id.clone(),
-                                name: name.clone(),
-                                summary,
-                                input: serde_json::to_string_pretty(input).unwrap_or_default(),
-                                output: String::new(),
-                                done: false,
-                                is_error: false,
-                                snapshot_step: None,
-                                diff_summary: None,
-                                expanded: false,
-                            });
-                        }
-                        _ => {}
+        }
+        Role::Assistant => {
+            for b in &msg.content {
+                match b {
+                    ContentBlock::Thinking { text, .. } if !text.is_empty() => {
+                        blocks.push(Block::Thinking {
+                            text: text.clone(),
+                            expanded: false,
+                        });
                     }
+                    ContentBlock::Text { text } if !text.is_empty() => {
+                        blocks.push(Block::Assistant { text: text.clone() });
+                    }
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
+                        let summary = crate::tools::summarize_call(name, input);
+                        blocks.push(Block::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary,
+                            input: serde_json::to_string_pretty(input).unwrap_or_default(),
+                            output: String::new(),
+                            done: false,
+                            is_error: false,
+                            snapshot_step: None,
+                            diff_summary: None,
+                            expanded: false,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1140,5 +1191,40 @@ mod tests {
         let (p4, mut rx4) = mk_req("api.anthropic.com", "/v1/messages");
         st.enqueue_guard(p4);
         assert_eq!(rx4.try_recv().unwrap(), Decision::AllowHostSession);
+    }
+
+    #[test]
+    fn hydrate_timeline_renders_boundaries_as_dividers() {
+        let tl = vec![
+            TimelineEntry::Message(Message::user_text("hi")),
+            TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None },
+            TimelineEntry::Message(Message::user_text("again")),
+            TimelineEntry::Boundary {
+                kind: BoundaryKind::Compact,
+                summary: Some("## Current Goal\nship".into()),
+            },
+        ];
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &tl);
+        assert_eq!(st.blocks.len(), 4);
+        assert!(matches!(
+            &st.blocks[1],
+            Block::Divider { label, summary: None, .. } if label.contains("/clear")
+        ));
+        assert!(!st.blocks[1].is_collapsible());
+        assert!(matches!(
+            &st.blocks[3],
+            Block::Divider { label, summary: Some(_), expanded: false } if label.contains("/compact, 20 chars")
+        ));
+
+        // Ctrl+O toggles the latest collapsible (the compact divider).
+        st.toggle_latest_collapsible();
+        assert!(matches!(st.blocks[3], Block::Divider { expanded: true, .. }));
+        assert!(!st.blocks[1].toggle_expanded());
+
+        st.last_input_tokens = 500;
+        st.last_cached_tokens = 100;
+        st.push_boundary(BoundaryKind::Clear, None);
+        assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
+        assert!(matches!(st.blocks.last(), Some(Block::Divider { .. })));
     }
 }
