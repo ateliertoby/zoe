@@ -1,5 +1,8 @@
-use super::{CompletionRequest, LlmProvider, StreamEvent, ToolDefinition, Usage};
-use crate::config::ResolvedModel;
+use super::{
+    CompletionRequest, LlmProvider, StreamEvent, ToolDefinition, Usage, is_retryable_status,
+    retry_delay,
+};
+use crate::config::{CacheStyle, ResolvedModel};
 use crate::session::{ContentBlock, Message, Role};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -7,6 +10,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
+
+const MAX_RETRIES: usize = 3;
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -29,6 +34,26 @@ impl OpenAiProvider {
             format!("{base}/chat/completions")
         }
     }
+
+    fn build_http_req(&self, body: &Value, session_id: &str) -> reqwest::RequestBuilder {
+        let mut http_req = self
+            .client
+            .post(self.endpoint())
+            .header("content-type", "application/json")
+            .json(body);
+        if !self.cfg.api_key.is_empty() {
+            http_req = http_req.bearer_auth(&self.cfg.api_key);
+        }
+        if let Some(hdr) = &self.cfg.session_header {
+            if !session_id.is_empty() {
+                http_req = http_req.header(hdr.as_str(), session_id);
+            }
+        }
+        for (k, v) in &self.cfg.headers {
+            http_req = http_req.header(k.as_str(), v.as_str());
+        }
+        http_req
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +61,7 @@ struct PendingToolCall {
     id: String,
     name: String,
     arguments: String,
+    extra_content: Option<Value>,
 }
 
 #[async_trait]
@@ -50,27 +76,46 @@ impl LlmProvider for OpenAiProvider {
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
         let body = build_payload(&self.cfg, req.system, req.messages, req.tools);
-        let mut http_req = self
-            .client
-            .post(self.endpoint())
-            .header("content-type", "application/json")
-            .json(&body);
-        if !self.cfg.api_key.is_empty() {
-            http_req = http_req.bearer_auth(&self.cfg.api_key);
-        }
-        for (k, v) in &self.cfg.headers {
-            http_req = http_req.header(k.as_str(), v.as_str());
+
+        let mut resp_opt = None;
+        let mut last_err = None;
+        for attempt in 0..=MAX_RETRIES {
+            match self.build_http_req(&body, req.session_id).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        resp_opt = Some(resp);
+                        break;
+                    }
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    let text = resp.text().await.unwrap_or_default();
+                    let err_msg = format!("API error ({status}): {text}");
+                    if is_retryable_status(status) && attempt < MAX_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, retry_after)).await;
+                        last_err = Some(anyhow::anyhow!("{err_msg}"));
+                        continue;
+                    }
+                    bail!("{err_msg}");
+                }
+                Err(e) => {
+                    if attempt < MAX_RETRIES {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        last_err = Some(anyhow::Error::new(e).context(format!("POST {}", self.endpoint())));
+                        continue;
+                    }
+                    return Err(e).with_context(|| format!("POST {}", self.endpoint()));
+                }
+            }
         }
 
-        let resp = http_req
-            .send()
-            .await
-            .with_context(|| format!("POST {}", self.endpoint()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            bail!("OpenAI-compatible API error ({status}): {text}");
-        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("API request failed"))),
+        };
 
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
@@ -108,6 +153,7 @@ impl LlmProvider for OpenAiProvider {
                 },
                 name: tc.name,
                 input,
+                extra_content: tc.extra_content,
             });
         }
 
@@ -156,7 +202,7 @@ fn process_sse_line(
         return;
     };
 
-    // DeepSeek / OpenRouter / reasoning models stream thinking in `reasoning_content` or `reasoning`.
+    // DeepSeek / OpenCode Go / OpenRouter / Gemini reasoning stream.
     if let Some(r) = delta
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
@@ -186,6 +232,11 @@ fn process_sse_line(
             if let Some(args) = item.pointer("/function/arguments").and_then(|v| v.as_str()) {
                 entry.arguments.push_str(args);
             }
+            // Gemini OpenAI-compatible route sends opaque `extra_content` (e.g. thought_signature)
+            // on tool calls that MUST be echoed back on subsequent turns to avoid HTTP 400.
+            if let Some(ec) = item.get("extra_content").filter(|v| !v.is_null()) {
+                entry.extra_content = Some(ec.clone());
+            }
         }
     }
 }
@@ -198,7 +249,18 @@ fn build_payload(
 ) -> Value {
     let mut api_msgs: Vec<Value> = Vec::new();
     if !system.is_empty() {
-        api_msgs.push(json!({ "role": "system", "content": system }));
+        if cfg.cache_style == CacheStyle::ContentPart {
+            api_msgs.push(json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": { "type": "ephemeral" }
+                }]
+            }));
+        } else {
+            api_msgs.push(json!({ "role": "system", "content": system }));
+        }
     }
 
     for msg in messages {
@@ -257,15 +319,24 @@ fn build_payload(
                     match block {
                         ContentBlock::Text { text: t } => text.push_str(t),
                         ContentBlock::Thinking { text: t, .. } => reasoning.push_str(t),
-                        ContentBlock::ToolUse { id, name, input } => {
-                            calls.push(json!({
+                        ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            extra_content,
+                        } => {
+                            let mut call_obj = json!({
                                 "id": id,
                                 "type": "function",
                                 "function": {
                                     "name": name,
                                     "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".into()),
                                 }
-                            }));
+                            });
+                            if let Some(ec) = extra_content {
+                                call_obj["extra_content"] = ec.clone();
+                            }
+                            calls.push(call_obj);
                         }
                         _ => {}
                     }
@@ -277,8 +348,8 @@ fn build_payload(
                 } else {
                     obj.insert("content".into(), json!(text));
                 }
-                if !reasoning.is_empty() {
-                    // Required by DeepSeek reasoner during multi-step tool calling.
+                if cfg.reasoning_passback && !reasoning.is_empty() {
+                    // Required by DeepSeek reasoner / OpenCode Go during multi-step tool calling.
                     obj.insert("reasoning_content".into(), json!(reasoning));
                 }
                 if !calls.is_empty() {
@@ -316,12 +387,33 @@ fn build_payload(
     if let Some(effort) = &cfg.reasoning_effort {
         payload["reasoning_effort"] = json!(effort);
     }
+    if cfg.cache_style == CacheStyle::TopLevel {
+        payload["cache_control"] = json!({ "type": "ephemeral" });
+    }
     payload
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderKind;
+
+    fn sample_cfg(provider: ProviderKind, passback: bool, cache_style: CacheStyle) -> ResolvedModel {
+        ResolvedModel {
+            name: "test".into(),
+            provider,
+            model: "gemini-2.5-pro".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: "k".into(),
+            max_tokens: 4096,
+            thinking_budget: None,
+            reasoning_effort: Some("high".into()),
+            headers: BTreeMap::new(),
+            session_header: None,
+            reasoning_passback: passback,
+            cache_style,
+        }
+    }
 
     #[test]
     fn parses_deepseek_reasoning_and_streamed_tool_calls() {
@@ -354,5 +446,50 @@ mod tests {
         assert_eq!(tcs[&0].id, "call_1");
         assert_eq!(tcs[&0].name, "Bash");
         assert_eq!(tcs[&0].arguments, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn preserves_and_echoes_gemini_extra_content_thought_signature() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tcs = BTreeMap::new();
+        let sig = json!({"google": {"thought_signature": "opaque-sig-123"}});
+
+        process_sse_line(
+            &format!(
+                r#"data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c1","extra_content":{},"function":{{"name":"Read","arguments":"{{\"path\":\"a.rs\"}}"}}}}]}}}}]}}"#,
+                sig
+            ),
+            &tx,
+            &mut tcs,
+        );
+        assert_eq!(tcs[&0].extra_content.as_ref(), Some(&sig));
+
+        let cfg = sample_cfg(ProviderKind::Gemini, false, CacheStyle::Off);
+        let msgs = vec![Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "secret thought".into(),
+                    signature: None,
+                },
+                ContentBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "Read".into(),
+                    input: json!({"path": "a.rs"}),
+                    extra_content: Some(sig.clone()),
+                },
+            ],
+        }];
+        let payload = build_payload(&cfg, "sys", &msgs, &[]);
+        assert_eq!(payload["messages"][1]["tool_calls"][0]["extra_content"], sig);
+        assert!(payload["messages"][1].get("reasoning_content").is_none());
+        assert!(payload.get("cache_control").is_none());
+    }
+
+    #[test]
+    fn openrouter_emits_top_level_cache_control() {
+        let cfg = sample_cfg(ProviderKind::OpenRouter, false, CacheStyle::TopLevel);
+        let payload = build_payload(&cfg, "sys", &[], &[]);
+        assert_eq!(payload["cache_control"], json!({"type": "ephemeral"}));
     }
 }

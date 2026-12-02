@@ -29,6 +29,9 @@ struct Cli {
     #[arg(long, global = true)]
     store: Option<PathBuf>,
 
+    #[command(flatten)]
+    flags: AgentFlags,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -37,6 +40,11 @@ struct Cli {
 enum CliProvider {
     Openai,
     Anthropic,
+    Gemini,
+    #[value(name = "opencode-go", alias = "opencode")]
+    OpencodeGo,
+    Openrouter,
+    Codex,
 }
 
 impl From<CliProvider> for ProviderKind {
@@ -44,16 +52,20 @@ impl From<CliProvider> for ProviderKind {
         match v {
             CliProvider::Openai => ProviderKind::OpenAi,
             CliProvider::Anthropic => ProviderKind::Anthropic,
+            CliProvider::Gemini => ProviderKind::Gemini,
+            CliProvider::OpencodeGo => ProviderKind::OpenCodeGo,
+            CliProvider::Openrouter => ProviderKind::OpenRouter,
+            CliProvider::Codex => ProviderKind::Codex,
         }
     }
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, Clone)]
 struct AgentFlags {
     /// Model profile name from ~/.config/zoe/config.toml or raw model id
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// Override provider kind (openai | anthropic)
+    /// Override provider kind (gemini | opencode-go | codex | openrouter | openai | anthropic)
     #[arg(long, value_enum)]
     provider: Option<CliProvider>,
     /// Override API base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:1234/v1)
@@ -73,6 +85,42 @@ struct AgentFlags {
     no_sandbox: bool,
 }
 
+impl AgentFlags {
+    fn merge_over(self, fallback: AgentFlags) -> AgentFlags {
+        AgentFlags {
+            model: self.model.or(fallback.model),
+            provider: self.provider.or(fallback.provider),
+            base_url: self.base_url.or(fallback.base_url),
+            resume: self.resume.or(fallback.resume),
+            show_thinking: self.show_thinking || fallback.show_thinking,
+            plain: self.plain || fallback.plain,
+            no_sandbox: self.no_sandbox || fallback.no_sandbox,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// Store an API key privately in ~/.config/zoe/secrets/ (0600, hidden from agent sandbox)
+    Set {
+        /// Secret name (e.g. gemini, opencode-go, openrouter, anthropic, openai)
+        name: String,
+    },
+    /// List stored credential names (never prints values)
+    List,
+    /// Remove a stored API key
+    Rm {
+        /// Secret name to remove
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LoginTarget {
+    /// Authenticate with your ChatGPT Codex subscription via OpenAI device-code OAuth
+    Codex,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start an interactive agent chat session (default when no subcommand is given)
@@ -83,6 +131,16 @@ enum Commands {
         flags: AgentFlags,
         /// Prompt text to send to the agent
         prompt: Vec<String>,
+    },
+    /// Manage API keys stored in zoe's sandbox-isolated secrets vault
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Log in to subscription OAuth backends (e.g. `zoe login codex`)
+    Login {
+        #[command(subcommand)]
+        target: LoginTarget,
     },
     /// List saved sessions in this workspace
     Sessions,
@@ -146,7 +204,7 @@ async fn init_agent(
         api_key: None,
     };
     let resolved = resolve_model(&file_cfg, &overrides)?;
-    let provider = build_provider(&resolved);
+    let provider = build_provider(&resolved)?;
 
     let sdir = sessions_dir(workdir);
     let session = match flags.resume.as_deref() {
@@ -245,6 +303,9 @@ async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> R
                         "\x1b[2m[tokens: in={}, out={}{cache}]\x1b[0m",
                         u.input_tokens, u.output_tokens
                     );
+                }
+                AgentEvent::QuotaInfo(q) => {
+                    eprintln!("\x1b[2m[{q}]\x1b[0m");
                 }
                 AgentEvent::TurnFinished => {
                     if in_thinking {
@@ -383,21 +444,26 @@ async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Resu
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or_else(|| Commands::Chat(AgentFlags::default()));
+    let top_flags = cli.flags;
+    let command = cli.command.unwrap_or_else(|| Commands::Chat(top_flags.clone()));
 
     match command {
-        Commands::Chat(flags) => {
+        Commands::Chat(sub_flags) => {
+            let flags = sub_flags.merge_over(top_flags);
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
             if flags.plain {
                 run_chat_plain(&wd, &st, flags).await?;
             } else {
                 let (approver, guard_rx) = zoe::tui::tui_approver();
-                let sandbox_active = !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
+                let sandbox_active =
+                    !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
                 let agent = init_agent(&wd, &st, &flags, approver).await?;
-                zoe::tui::run_tui(agent, wd.display().to_string(), sandbox_active, guard_rx).await?;
+                zoe::tui::run_tui(agent, wd.display().to_string(), sandbox_active, guard_rx)
+                    .await?;
             }
         }
         Commands::Ask { flags, prompt } => {
+            let flags = flags.merge_over(top_flags);
             let prompt_text = prompt.join(" ");
             if prompt_text.trim().is_empty() {
                 bail!("prompt cannot be empty");
@@ -406,6 +472,43 @@ async fn main() -> Result<()> {
             let mut agent = init_agent(&wd, &st, &flags, terminal_approver()).await?;
             run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
         }
+        Commands::Auth { action } => match action {
+            AuthAction::Set { name } => {
+                zoe::secrets::validate_secret_name(&name)?;
+                let value = read_secret_no_echo(&format!("Enter API key for `{name}`: "))?;
+                let path = zoe::secrets::set_secret(&name, &value)?;
+                println!("Saved `{name}` privately to {} (0600, blocked from agent sandbox).", path.display());
+            }
+            AuthAction::List => {
+                let list = zoe::secrets::list_secrets()?;
+                if list.is_empty() {
+                    println!("(no secrets stored in ~/.config/zoe/secrets/)");
+                } else {
+                    for name in list {
+                        println!("  {name}");
+                    }
+                }
+            }
+            AuthAction::Rm { name } => {
+                if zoe::secrets::delete_secret(&name)? {
+                    println!("Removed secret `{name}`.");
+                } else {
+                    println!("Secret `{name}` was not stored.");
+                }
+            }
+        },
+        Commands::Login { target } => match target {
+            LoginTarget::Codex => {
+                let mut auth = zoe::provider::codex_auth::CodexAuth::load_default(
+                    reqwest::Client::new(),
+                )?;
+                auth.login_interactive().await?;
+                println!(
+                    "Codex login saved privately to {} (0600, blocked from agent sandbox).",
+                    auth.auth_path().display()
+                );
+            }
+        },
         Commands::Sessions => {
             let (wd, _) = resolve_paths(cli.workdir, cli.store)?;
             let list = Session::list(&sessions_dir(&wd))?;
@@ -469,20 +572,62 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn read_secret_no_echo(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        let mut buf = String::new();
+        stdin.read_line(&mut buf)?;
+        return Ok(buf.trim().to_string());
+    }
+
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+
+    #[cfg(unix)]
+    let saved_termios = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0 {
+            let orig = t;
+            t.c_lflag &= !libc::ECHO;
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+            Some(orig)
+        } else {
+            None
+        }
+    };
+
+    let mut line = String::new();
+    let read_res = stdin.read_line(&mut line);
+
+    #[cfg(unix)]
+    if let Some(orig) = saved_termios {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
+        }
+    }
+    eprintln!();
+
+    read_res?;
+    Ok(line.trim().to_string())
+}
+
 async fn run_live_verify() -> Result<()> {
     let base = std::env::temp_dir().join(format!("zoe-verify-{}", std::process::id()));
     let work = base.join("work");
     let store = base.join("store");
+    let secrets_tmp = base.join("secrets");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&work)?;
+    std::fs::create_dir_all(&secrets_tmp)?;
 
-    let res = verify_inner(&work, &store).await;
+    let res = verify_inner(&work, &store, &secrets_tmp).await;
     let _ = std::fs::remove_dir_all(&base);
     res
 }
 
-async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
-    println!("=== zoe M1 Live Physics Verification ===\n");
+async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<()> {
+    println!("=== zoe Live Physics Verification ===\n");
 
     // --- Law 1: Disk (APFS CoW snapshot + byte diff + rewind) ---
     std::fs::write(work.join("note.txt"), "hello world\n")?;
@@ -512,9 +657,13 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
         proxy.port()
     );
 
-    // --- Law 2: Process (macOS Seatbelt default-allow + 4 red lines) ---
+    // Seed a dummy secret inside the isolated secrets vault to verify Red Line 5 live.
+    let secret_file = zoe::secrets::set_secret_in(secrets_tmp, "probe", "TOP-SECRET-TOKEN")?;
+
+    // --- Law 2: Process (default-allow + 5 physical red lines) ---
     let cfg = SandboxConfig {
         protected_write_paths: vec![store.to_path_buf()],
+        protected_secret_paths: vec![secrets_tmp.to_path_buf()],
         proxy_port: Some(proxy.port()),
         ca_cert_path: Some(ca_path),
         enabled: true,
@@ -598,6 +747,22 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
             "Red Line 4 FAILED: direct external TCP bypassed proxy!"
         );
         println!("[PASS] Law 2.4 (Red Line 4): Direct external IP blocked (must use MITM proxy)");
+    }
+
+    if matches!(
+        backend,
+        zoe::physics::sandbox::SandboxBackend::MacOsSeatbelt
+            | zoe::physics::sandbox::SandboxBackend::LinuxBubblewrap
+    ) {
+        let (mut secret_cmd, _) =
+            build_shell_command(&format!("cat '{}'", secret_file.display()), work, &cfg);
+        let secret_out = secret_cmd.output().await?;
+        let leaked = String::from_utf8_lossy(&secret_out.stdout);
+        assert!(
+            !secret_out.status.success() && !leaked.contains("TOP-SECRET-TOKEN"),
+            "Red Line 5 FAILED: sandboxed child read from protected secrets vault!"
+        );
+        println!("[PASS] Law 2.5 (Red Line 5): Secrets vault read/write-blocked from agent");
     }
 
     let (mut post_cmd, _) = build_shell_command(

@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// Configuration for Law 2 (Process Isolation: default-allow + 4 physical red lines).
+/// Configuration for Law 2 (Process Isolation: default-allow + 5 physical red lines).
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     /// Directories the agent may read if needed, or never modify/delete (e.g. snapshot store).
     pub protected_write_paths: Vec<PathBuf>,
+    /// Directories the agent may NEVER read or write (e.g. `~/.config/zoe/secrets`).
+    pub protected_secret_paths: Vec<PathBuf>,
     /// Local MITM proxy port. When `Some`, all non-localhost IP outbound traffic is blocked
     /// at the OS level so every external request must traverse the proxy.
     pub proxy_port: Option<u16>,
@@ -19,6 +21,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             protected_write_paths: Vec::new(),
+            protected_secret_paths: Vec::new(),
             proxy_port: None,
             ca_cert_path: None,
             enabled: true,
@@ -67,6 +70,16 @@ pub fn macos_seatbelt_profile(cfg: &SandboxConfig) -> String {
         p.push_str("\n;; Red Line 3: Never tamper with zoe's snapshot store / safety net\n");
         p.push_str("(deny file-write*");
         for path in &cfg.protected_write_paths {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            p.push_str(&format!("\n  (subpath {})", sbpl_quote(&resolved)));
+        }
+        p.push_str(")\n");
+    }
+
+    if !cfg.protected_secret_paths.is_empty() {
+        p.push_str("\n;; Red Line 5: Never read or write zoe's secrets vault\n");
+        p.push_str("(deny file-read* file-write*");
+        for path in &cfg.protected_secret_paths {
             let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             p.push_str(&format!("\n  (subpath {})", sbpl_quote(&resolved)));
         }
@@ -137,6 +150,12 @@ pub fn linux_bwrap_args(cfg: &SandboxConfig, workdir: &Path, shell_cmd: &str) ->
         let p = resolved.to_string_lossy().into_owned();
         args.push("--ro-bind".to_string());
         args.push(p.clone());
+        args.push(p);
+    }
+    for path in &cfg.protected_secret_paths {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let p = resolved.to_string_lossy().into_owned();
+        args.push("--tmpfs".to_string());
         args.push(p);
     }
     args.push("--chdir".to_string());
@@ -210,6 +229,9 @@ pub fn build_shell_command(
     };
 
     cmd.current_dir(workdir);
+    for var in crate::secrets::SCRUBBED_ENV_VARS {
+        cmd.env_remove(var);
+    }
     if let Some(port) = cfg.proxy_port {
         for (k, v) in proxy_env_vars(port, cfg.ca_cert_path.as_deref()) {
             cmd.env(k, v);
@@ -223,9 +245,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_starts_with_allow_default_and_has_four_red_lines() {
+    fn profile_starts_with_allow_default_and_has_five_red_lines() {
         let cfg = SandboxConfig {
             protected_write_paths: vec![PathBuf::from("/tmp/zoe-store-test")],
+            protected_secret_paths: vec![PathBuf::from("/tmp/zoe-secrets-test")],
             proxy_port: Some(18080),
             ca_cert_path: Some(PathBuf::from("/tmp/zoe-ca.pem")),
             enabled: true,
@@ -236,14 +259,16 @@ mod tests {
         assert!(profile.contains("(literal \"/usr/bin/sudo\")"));
         assert!(profile.contains("(literal \"/usr/bin/tmutil\")"));
         assert!(profile.contains("(deny file-write*"));
+        assert!(profile.contains("(deny file-read* file-write*"));
         assert!(profile.contains("(deny network-outbound (remote ip \"*:*\"))"));
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
     }
 
     #[test]
-    fn linux_bwrap_enforces_default_allow_pid_and_ro_store() {
+    fn linux_bwrap_enforces_default_allow_pid_ro_store_and_hidden_secrets() {
         let cfg = SandboxConfig {
             protected_write_paths: vec![PathBuf::from("/var/zoe-store")],
+            protected_secret_paths: vec![PathBuf::from("/home/u/.config/zoe/secrets")],
             proxy_port: Some(18080),
             ca_cert_path: None,
             enabled: true,
@@ -253,6 +278,7 @@ mod tests {
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/var/zoe-store", "/var/zoe-store"]));
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/home/u/.config/zoe/secrets"]));
     }
 
     #[test]

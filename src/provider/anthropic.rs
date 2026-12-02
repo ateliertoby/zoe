@@ -203,6 +203,7 @@ fn process_sse_line(
                     id: tc.id,
                     name: tc.name,
                     input,
+                    extra_content: None,
                 });
             }
         }
@@ -239,7 +240,9 @@ fn build_payload(
                         }));
                     }
                 }
-                ContentBlock::ToolUse { id, name, input } => {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     blocks.push(json!({
                         "type": "tool_use",
                         "id": id,
@@ -384,7 +387,7 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), StreamEvent::ThinkingDelta(s) if s == "hmm"));
         assert!(matches!(rx.try_recv().unwrap(), StreamEvent::TextDelta(s) if s == "hi"));
         assert!(
-            matches!(rx.try_recv().unwrap(), StreamEvent::ToolCall { id, name, input } if id == "tu_1" && name == "Read" && input["path"] == "a.rs")
+            matches!(rx.try_recv().unwrap(), StreamEvent::ToolCall { id, name, input, .. } if id == "tu_1" && name == "Read" && input["path"] == "a.rs")
         );
     }
 }

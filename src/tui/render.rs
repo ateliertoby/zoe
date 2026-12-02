@@ -52,6 +52,11 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         String::new()
     };
+    let quota = state
+        .quota_info
+        .as_deref()
+        .map(|q| format!("  {q}"))
+        .unwrap_or_default();
     let line = Line::from(vec![
         Span::styled(
             " zoe ",
@@ -63,7 +68,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::raw(format!("  {}  ", state.model)),
         shield,
         Span::styled(
-            format!("  proxy:127.0.0.1:{}{tok}", state.proxy_port),
+            format!("  proxy:127.0.0.1:{}{tok}{quota}", state.proxy_port),
             Style::default().fg(Color::DarkGray),
         ),
     ]);

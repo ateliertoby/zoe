@@ -29,6 +29,7 @@ pub enum AgentEvent {
         diff_summary: Option<String>,
     },
     Usage(Usage),
+    QuotaInfo(String),
     TurnFinished,
 }
 
@@ -92,14 +93,16 @@ impl Agent {
                 system: &self.system_prompt,
                 messages: self.session.messages(),
                 tools: &tools,
+                session_id: self.session.id(),
             };
 
             let events_fwd = events.clone();
             let collector = tokio::spawn(async move {
                 let mut thinking = String::new();
                 let mut thinking_sig: Option<String> = None;
+                let mut reasoning_items: Vec<(String, Vec<Value>)> = Vec::new();
                 let mut text = String::new();
-                let mut tool_calls: Vec<(String, String, Value)> = Vec::new();
+                let mut tool_calls: Vec<(String, String, Value, Option<Value>)> = Vec::new();
 
                 while let Some(ev) = rx.recv().await {
                     match ev {
@@ -112,23 +115,37 @@ impl Agent {
                                 .get_or_insert_with(String::new)
                                 .push_str(&s);
                         }
+                        StreamEvent::ReasoningItem {
+                            encrypted_content,
+                            summary,
+                        } => {
+                            reasoning_items.push((encrypted_content, summary));
+                        }
                         StreamEvent::TextDelta(d) => {
                             text.push_str(&d);
                             let _ = events_fwd.send(AgentEvent::TextDelta(d));
                         }
-                        StreamEvent::ToolCall { id, name, input } => {
-                            tool_calls.push((id, name, input));
+                        StreamEvent::ToolCall {
+                            id,
+                            name,
+                            input,
+                            extra_content,
+                        } => {
+                            tool_calls.push((id, name, input, extra_content));
                         }
                         StreamEvent::Usage(u) => {
                             let _ = events_fwd.send(AgentEvent::Usage(u));
                         }
+                        StreamEvent::QuotaInfo(q) => {
+                            let _ = events_fwd.send(AgentEvent::QuotaInfo(q));
+                        }
                     }
                 }
-                (thinking, thinking_sig, text, tool_calls)
+                (thinking, thinking_sig, reasoning_items, text, tool_calls)
             });
 
             self.provider.stream(req, tx).await?;
-            let (thinking, thinking_sig, text, tool_calls) = collector.await?;
+            let (thinking, thinking_sig, reasoning_items, text, tool_calls) = collector.await?;
 
             // Assemble and persist the assistant message.
             let mut assistant_blocks = Vec::new();
@@ -138,14 +155,22 @@ impl Agent {
                     signature: thinking_sig,
                 });
             }
+            // Codex encrypted reasoning items must stay ahead of output/function_call items.
+            for (encrypted_content, summary) in reasoning_items {
+                assistant_blocks.push(ContentBlock::ReasoningItem {
+                    encrypted_content,
+                    summary,
+                });
+            }
             if !text.is_empty() {
                 assistant_blocks.push(ContentBlock::Text { text });
             }
-            for (id, name, input) in &tool_calls {
+            for (id, name, input, extra_content) in &tool_calls {
                 assistant_blocks.push(ContentBlock::ToolUse {
                     id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),
+                    extra_content: extra_content.clone(),
                 });
             }
             if !assistant_blocks.is_empty() {
@@ -161,7 +186,7 @@ impl Agent {
 
             // Execute tool calls sequentially so each mutation maps to a distinct APFS snapshot step.
             let mut result_blocks = Vec::new();
-            for (id, name, input) in tool_calls {
+            for (id, name, input, _extra) in tool_calls {
                 let summary = summarize_call(&name, &input);
                 let _ = events.send(AgentEvent::ToolStart {
                     id: id.clone(),

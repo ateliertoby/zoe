@@ -38,6 +38,7 @@ impl LlmProvider for MockProvider {
                         "old_string": "",
                         "new_string": "hello from zoe\n"
                     }),
+                    extra_content: Some(json!({"google": {"thought_signature": "sig-e2e"}})),
                 });
             }
             1 => {
@@ -45,6 +46,7 @@ impl LlmProvider for MockProvider {
                     id: "call_2".into(),
                     name: "Read".into(),
                     input: json!({ "path": "hello.txt" }),
+                    extra_content: None,
                 });
             }
             _ => {
@@ -108,4 +110,8 @@ async fn agent_loop_edit_read_snapshot_rewind_and_jsonl_session() {
     // Reopening JSONL session restores full conversation (user + 3 assistant + 2 tool-result = 6 msgs)
     let reopened = Session::open(&session_path).unwrap();
     assert_eq!(reopened.messages().len(), 6);
+    assert!(
+        format!("{:?}", reopened.messages()).contains("sig-e2e"),
+        "expected Gemini extra_content to survive JSONL session reload"
+    );
 }

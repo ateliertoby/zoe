@@ -23,10 +23,20 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Opaque encrypted reasoning item returned by Codex Responses API; must be echoed back
+    /// ahead of the assistant output/function_call items it produced.
+    ReasoningItem {
+        encrypted_content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        summary: Vec<serde_json::Value>,
+    },
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
+        /// Provider-opaque call metadata (e.g. Gemini thought_signature on OpenAI-compat route).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_content: Option<serde_json::Value>,
     },
     ToolResult {
         tool_use_id: String,

@@ -1,13 +1,30 @@
+use crate::secrets;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
+    #[serde(alias = "openai")]
     OpenAi,
     Anthropic,
+    Gemini,
+    #[serde(rename = "opencode-go", alias = "opencode_go", alias = "opencode")]
+    OpenCodeGo,
+    #[serde(rename = "openrouter", alias = "open_router")]
+    OpenRouter,
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheStyle {
+    #[default]
+    Off,
+    TopLevel,
+    ContentPart,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +35,9 @@ pub struct ModelProfile {
     pub base_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Name of the secret stored in `~/.config/zoe/secrets/<name>.key` (via `zoe auth set <name>`).
+    #[serde(default)]
+    pub secret: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
@@ -25,12 +45,21 @@ pub struct ModelProfile {
     /// Optional thinking token budget (used by Anthropic extended thinking).
     #[serde(default)]
     pub thinking_budget: Option<u32>,
-    /// Optional reasoning effort (`low`, `medium`, `high` — used by OpenAI / OpenCode Go).
+    /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
-    /// Extra HTTP headers sent on every request (e.g. `x-opencode-session` for OpenCode Go).
+    /// Extra HTTP headers sent on every request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional header name carrying the current session id (e.g. `x-opencode-session`).
+    #[serde(default)]
+    pub session_header: Option<String>,
+    /// Whether to echo assistant `reasoning_content` back on multi-step tool calls.
+    #[serde(default)]
+    pub reasoning_passback: Option<bool>,
+    /// Prompt caching annotation dialect (`off`, `top-level`, `content-part`).
+    #[serde(default)]
+    pub cache_style: Option<CacheStyle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,6 +92,9 @@ pub struct ResolvedModel {
     pub thinking_budget: Option<u32>,
     pub reasoning_effort: Option<String>,
     pub headers: BTreeMap<String, String>,
+    pub session_header: Option<String>,
+    pub reasoning_passback: bool,
+    pub cache_style: CacheStyle,
 }
 
 /// CLI override options for model resolution.
@@ -75,14 +107,11 @@ pub struct ModelOverrides {
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/zoe/config.toml"))
+    secrets::config_dir().map(|d| d.join("config.toml"))
 }
 
 pub fn load_file_config(path: Option<&Path>) -> Result<FileConfig> {
-    let Some(p) = path
-        .map(PathBuf::from)
-        .or_else(default_config_path)
-    else {
+    let Some(p) = path.map(PathBuf::from).or_else(default_config_path) else {
         return Ok(FileConfig::default());
     };
     if !p.exists() {
@@ -95,13 +124,10 @@ pub fn load_file_config(path: Option<&Path>) -> Result<FileConfig> {
     Ok(cfg)
 }
 
-/// Resolve a model from: CLI overrides -> named profile in `config.toml` -> env var auto-detect.
+/// Resolve a model from: CLI overrides -> named profile in `config.toml` -> secrets vault / env auto-detect.
 pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedModel> {
     // 1. Check if requested name (or default_model) matches a profile in config.toml
-    let requested_name = ov
-        .model
-        .as_deref()
-        .or(cfg.default_model.as_deref());
+    let requested_name = ov.model.as_deref().or(cfg.default_model.as_deref());
 
     if let Some(name) = requested_name {
         if let Some(prof) = cfg.models.get(name) {
@@ -111,17 +137,30 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 .clone()
                 .or_else(|| prof.base_url.clone())
                 .unwrap_or_else(|| default_base_url(provider).to_string());
-            let api_key = ov
-                .api_key
+            let api_key = resolve_api_key(
+                provider,
+                ov.api_key.as_deref(),
+                prof.api_key.as_deref(),
+                prof.secret.as_deref(),
+                prof.api_key_env.as_deref(),
+            );
+            if provider != ProviderKind::Codex && api_key.is_empty() && !is_local_url(&base_url) {
+                bail!(
+                    "API key is missing for profile `{name}` ({provider:?}). Run `zoe auth set {}` or set {}.",
+                    prof.secret.as_deref().unwrap_or(default_secret_name(provider)),
+                    prof.api_key_env.as_deref().unwrap_or(default_env_name(provider)),
+                );
+            }
+            let session_header = prof
+                .session_header
                 .clone()
-                .or_else(|| prof.api_key.clone())
-                .or_else(|| {
-                    prof.api_key_env
-                        .as_deref()
-                        .and_then(|k| std::env::var(k).ok())
-                })
-                .or_else(|| default_env_key(provider))
-                .unwrap_or_default();
+                .or_else(|| default_session_header(provider).map(str::to_string));
+            let reasoning_passback = prof
+                .reasoning_passback
+                .unwrap_or_else(|| default_reasoning_passback(provider, &base_url));
+            let cache_style = prof
+                .cache_style
+                .unwrap_or_else(|| default_cache_style(provider, &base_url));
             return Ok(ResolvedModel {
                 name: name.to_string(),
                 provider,
@@ -132,11 +171,14 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 thinking_budget: prof.thinking_budget,
                 reasoning_effort: prof.reasoning_effort.clone(),
                 headers: prof.headers.clone(),
+                session_header,
+                reasoning_passback,
+                cache_style,
             });
         }
     }
 
-    // 2. Zero-config auto-detection from standard env vars or explicit overrides
+    // 2. Zero-config auto-detection from explicit provider / secrets vault / standard env vars
     let (provider, base_url, model, api_key) = if let Some(base) = ov
         .base_url
         .clone()
@@ -147,7 +189,10 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
             .api_key
             .clone()
             .or_else(|| std::env::var("ZOE_API_KEY").ok())
-            .or_else(|| default_env_key(prov))
+            .or_else(|| {
+                let k = resolve_api_key(prov, None, None, None, None);
+                (!k.is_empty()).then_some(k)
+            })
             .unwrap_or_default();
         let mdl = ov
             .model
@@ -155,26 +200,25 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
             .or_else(|| std::env::var("ZOE_MODEL").ok())
             .unwrap_or_else(|| default_model_id(prov).to_string());
         (prov, base, mdl, key)
-    } else if ov.provider == Some(ProviderKind::Anthropic)
-        || (ov.provider.is_none() && std::env::var("ANTHROPIC_API_KEY").is_ok())
-    {
-        let key = ov
-            .api_key
-            .clone()
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-            .unwrap_or_default();
+    } else if let Some(prov) = ov.provider {
+        let base = default_base_url(prov).to_string();
+        let key = resolve_api_key(prov, ov.api_key.as_deref(), None, None, None);
         let mdl = ov
             .model
             .clone()
             .or_else(|| std::env::var("ZOE_MODEL").ok())
-            .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
-        (
-            ProviderKind::Anthropic,
-            default_base_url(ProviderKind::Anthropic).to_string(),
-            mdl,
-            key,
-        )
-    } else if ov.provider.is_none() && std::env::var("DEEPSEEK_API_KEY").is_ok() {
+            .unwrap_or_else(|| default_model_id(prov).to_string());
+        (prov, base, mdl, key)
+    } else if let Some(prov) = autodetect_provider() {
+        let base = default_base_url(prov).to_string();
+        let key = resolve_api_key(prov, ov.api_key.as_deref(), None, None, None);
+        let mdl = ov
+            .model
+            .clone()
+            .or_else(|| std::env::var("ZOE_MODEL").ok())
+            .unwrap_or_else(|| default_model_id(prov).to_string());
+        (prov, base, mdl, key)
+    } else if std::env::var("DEEPSEEK_API_KEY").is_ok() {
         let key = ov
             .api_key
             .clone()
@@ -191,37 +235,27 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
             mdl,
             key,
         )
-    } else if ov.provider == Some(ProviderKind::OpenAi)
-        || std::env::var("OPENAI_API_KEY").is_ok()
-    {
-        let key = ov
-            .api_key
-            .clone()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .unwrap_or_default();
-        let mdl = ov
-            .model
-            .clone()
-            .or_else(|| std::env::var("ZOE_MODEL").ok())
-            .unwrap_or_else(|| "gpt-4.1".to_string());
-        (
-            ProviderKind::OpenAi,
-            default_base_url(ProviderKind::OpenAi).to_string(),
-            mdl,
-            key,
-        )
     } else {
         bail!(
-            "No model configured. Set one of ANTHROPIC_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY / ZOE_BASE_URL, \
-             or define a profile in ~/.config/zoe/config.toml."
+            "No model configured.\n\
+             Quick setup:\n\
+             - Store an API key safely: `zoe auth set gemini` / `zoe auth set opencode-go` / `zoe auth set openrouter`\n\
+             - Or log in to Codex subscription: `zoe login codex`\n\
+             - Or define profiles in ~/.config/zoe/config.toml."
         );
     };
 
-    if api_key.is_empty() && !is_local_url(&base_url) {
+    if provider != ProviderKind::Codex && api_key.is_empty() && !is_local_url(&base_url) {
         bail!(
-            "API key is missing for {model} ({base_url}). Set the corresponding env var or api_key in config.toml."
+            "API key is missing for {model} ({base_url}). Run `zoe auth set {}` or set {}.",
+            default_secret_name(provider),
+            default_env_name(provider),
         );
     }
+
+    let session_header = default_session_header(provider).map(str::to_string);
+    let reasoning_passback = default_reasoning_passback(provider, &base_url);
+    let cache_style = default_cache_style(provider, &base_url);
 
     Ok(ResolvedModel {
         name: model.clone(),
@@ -233,29 +267,146 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         thinking_budget: None,
         reasoning_effort: None,
         headers: BTreeMap::new(),
+        session_header,
+        reasoning_passback,
+        cache_style,
     })
 }
 
-fn default_base_url(p: ProviderKind) -> &'static str {
+fn autodetect_provider() -> Option<ProviderKind> {
+    let candidates = [
+        ProviderKind::Gemini,
+        ProviderKind::OpenCodeGo,
+        ProviderKind::Codex,
+        ProviderKind::Anthropic,
+        ProviderKind::OpenRouter,
+        ProviderKind::OpenAi,
+    ];
+    for p in candidates {
+        if p == ProviderKind::Codex {
+            if let Some(sdir) = secrets::secrets_dir() {
+                if sdir.join("codex_auth.json").exists() {
+                    return Some(ProviderKind::Codex);
+                }
+            }
+        } else if !resolve_api_key(p, None, None, None, None).is_empty() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_api_key(
+    provider: ProviderKind,
+    override_key: Option<&str>,
+    profile_key: Option<&str>,
+    profile_secret: Option<&str>,
+    profile_env: Option<&str>,
+) -> String {
+    if provider == ProviderKind::Codex {
+        return String::new();
+    }
+    if let Some(k) = override_key.filter(|s| !s.is_empty()) {
+        return k.to_string();
+    }
+    if let Some(k) = profile_key.filter(|s| !s.is_empty()) {
+        return k.to_string();
+    }
+    let secret_name = profile_secret.unwrap_or_else(|| default_secret_name(provider));
+    if let Some(k) = secrets::get_secret(secret_name) {
+        return k;
+    }
+    if let Some(env_name) = profile_env {
+        if let Ok(k) = std::env::var(env_name) {
+            if !k.trim().is_empty() {
+                return k.trim().to_string();
+            }
+        }
+    }
+    default_env_key(provider).unwrap_or_default()
+}
+
+pub fn default_base_url(p: ProviderKind) -> &'static str {
     match p {
         ProviderKind::OpenAi => "https://api.openai.com/v1",
         ProviderKind::Anthropic => "https://api.anthropic.com",
+        ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+        ProviderKind::OpenCodeGo => "https://opencode.ai/zen/go/v1",
+        ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
+        ProviderKind::Codex => "https://chatgpt.com/backend-api/codex",
     }
 }
 
-fn default_model_id(p: ProviderKind) -> &'static str {
+pub fn default_model_id(p: ProviderKind) -> &'static str {
     match p {
         ProviderKind::OpenAi => "gpt-4.1",
         ProviderKind::Anthropic => "claude-sonnet-4-20250514",
+        ProviderKind::Gemini => "gemini-2.5-pro",
+        ProviderKind::OpenCodeGo => "glm-5",
+        ProviderKind::OpenRouter => "anthropic/claude-sonnet-4",
+        ProviderKind::Codex => "gpt-5.3-codex",
+    }
+}
+
+pub fn default_secret_name(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::OpenAi => "openai",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::Gemini => "gemini",
+        ProviderKind::OpenCodeGo => "opencode-go",
+        ProviderKind::OpenRouter => "openrouter",
+        ProviderKind::Codex => "codex",
+    }
+}
+
+pub fn default_env_name(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::OpenAi => "OPENAI_API_KEY",
+        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+        ProviderKind::Gemini => "GEMINI_API_KEY",
+        ProviderKind::OpenCodeGo => "OPENCODE_GO_API_KEY",
+        ProviderKind::OpenRouter => "OPENROUTER_API_KEY",
+        ProviderKind::Codex => "CODEX_AUTH",
     }
 }
 
 fn default_env_key(p: ProviderKind) -> Option<String> {
-    match p {
-        ProviderKind::OpenAi => std::env::var("OPENAI_API_KEY")
+    let read = |name: &str| {
+        std::env::var(name)
             .ok()
-            .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok()),
-        ProviderKind::Anthropic => std::env::var("ANTHROPIC_API_KEY").ok(),
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    match p {
+        ProviderKind::OpenAi => read("OPENAI_API_KEY").or_else(|| read("DEEPSEEK_API_KEY")),
+        ProviderKind::Anthropic => read("ANTHROPIC_API_KEY"),
+        ProviderKind::Gemini => read("GEMINI_API_KEY").or_else(|| read("GOOGLE_API_KEY")),
+        ProviderKind::OpenCodeGo => read("OPENCODE_GO_API_KEY"),
+        ProviderKind::OpenRouter => read("OPENROUTER_API_KEY"),
+        ProviderKind::Codex => None,
+    }
+}
+
+fn default_session_header(p: ProviderKind) -> Option<&'static str> {
+    match p {
+        ProviderKind::OpenCodeGo => Some("x-opencode-session"),
+        _ => None,
+    }
+}
+
+fn default_reasoning_passback(p: ProviderKind, base_url: &str) -> bool {
+    match p {
+        ProviderKind::OpenCodeGo => true,
+        ProviderKind::OpenAi => base_url.contains("deepseek.com") || base_url.contains("opencode.ai"),
+        _ => false,
+    }
+}
+
+fn default_cache_style(p: ProviderKind, base_url: &str) -> CacheStyle {
+    match p {
+        ProviderKind::OpenRouter => CacheStyle::TopLevel,
+        ProviderKind::OpenAi if base_url.contains("openrouter.ai") => CacheStyle::TopLevel,
+        _ => CacheStyle::Off,
     }
 }
 
@@ -288,6 +439,54 @@ max_tokens = 4096
         assert_eq!(resolved.base_url, "https://api.deepseek.com/v1");
         assert_eq!(resolved.api_key, "sk-test-123");
         assert_eq!(resolved.max_tokens, 4096);
+        assert!(resolved.reasoning_passback);
+    }
+
+    #[test]
+    fn resolves_builtin_presets_for_gemini_opencode_openrouter_codex() {
+        let toml_str = r#"
+[models.gem]
+provider = "gemini"
+model = "gemini-2.5-pro"
+api_key = "k-gem"
+reasoning_effort = "high"
+
+[models.go]
+provider = "opencode-go"
+model = "glm-5"
+api_key = "k-go"
+reasoning_effort = "medium"
+
+[models.or]
+provider = "openrouter"
+model = "anthropic/claude-sonnet-4"
+api_key = "k-or"
+
+[models.cx]
+provider = "codex"
+model = "gpt-5.3-codex"
+reasoning_effort = "high"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+
+        let gem = resolve_model(&cfg, &ModelOverrides { model: Some("gem".into()), ..Default::default() }).unwrap();
+        assert_eq!(gem.base_url, "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(gem.cache_style, CacheStyle::Off);
+        assert!(!gem.reasoning_passback);
+
+        let go = resolve_model(&cfg, &ModelOverrides { model: Some("go".into()), ..Default::default() }).unwrap();
+        assert_eq!(go.base_url, "https://opencode.ai/zen/go/v1");
+        assert_eq!(go.session_header.as_deref(), Some("x-opencode-session"));
+        assert!(go.reasoning_passback);
+
+        let or = resolve_model(&cfg, &ModelOverrides { model: Some("or".into()), ..Default::default() }).unwrap();
+        assert_eq!(or.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(or.cache_style, CacheStyle::TopLevel);
+
+        let cx = resolve_model(&cfg, &ModelOverrides { model: Some("cx".into()), ..Default::default() }).unwrap();
+        assert_eq!(cx.provider, ProviderKind::Codex);
+        assert_eq!(cx.base_url, "https://chatgpt.com/backend-api/codex");
+        assert!(cx.api_key.is_empty());
     }
 
     #[test]

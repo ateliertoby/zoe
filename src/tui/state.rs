@@ -190,6 +190,7 @@ pub struct AppState {
     pub blocks: Vec<Block>,
     pub streaming: bool,
     pub total_usage: Usage,
+    pub quota_info: Option<String>,
 
     pub input: String,
     pub cursor_byte: usize,
@@ -235,6 +236,7 @@ impl AppState {
             blocks,
             streaming: false,
             total_usage: Usage::default(),
+            quota_info: None,
             input: String::new(),
             cursor_byte: 0,
             focus: FocusMode::Input,
@@ -337,6 +339,9 @@ impl AppState {
                 self.total_usage.input_tokens += u.input_tokens;
                 self.total_usage.output_tokens += u.output_tokens;
                 self.total_usage.cached_tokens += u.cached_tokens;
+            }
+            AgentEvent::QuotaInfo(q) => {
+                self.quota_info = Some(q);
             }
             AgentEvent::TurnFinished => {
                 self.streaming = false;
@@ -574,7 +579,9 @@ fn hydrate_blocks(messages: &[Message], blocks: &mut Vec<Block>) {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             blocks.push(Block::Assistant { text: text.clone() });
                         }
-                        ContentBlock::ToolUse { id, name, input } => {
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        } => {
                             let summary = crate::tools::summarize_call(name, input);
                             blocks.push(Block::Tool {
                                 id: id.clone(),

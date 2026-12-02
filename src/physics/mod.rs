@@ -81,8 +81,16 @@ impl PhysicsRuntime {
 
     /// Execute one shell command under all 3 physics laws and record its post-command snapshot.
     pub async fn run_command(&mut self, shell_cmd: &str) -> Result<RunOutcome> {
+        let mut protected_secret_paths = Vec::new();
+        if let Some(sdir) = crate::secrets::secrets_dir() {
+            let _ = crate::secrets::ensure_secrets_dir_at(&sdir);
+            if cfg!(target_os = "macos") || sdir.exists() {
+                protected_secret_paths.push(sdir);
+            }
+        }
         let sandbox_cfg = SandboxConfig {
             protected_write_paths: vec![self.snapshots.store_dir().to_path_buf()],
+            protected_secret_paths,
             proxy_port: Some(self.proxy.port()),
             ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
             enabled: self.sandbox_enabled,

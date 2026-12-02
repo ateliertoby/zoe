@@ -1,4 +1,6 @@
 pub mod anthropic;
+pub mod codex;
+pub mod codex_auth;
 pub mod openai;
 
 use crate::config::{ProviderKind, ResolvedModel};
@@ -6,6 +8,7 @@ use crate::session::Message;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,19 +29,27 @@ pub struct Usage {
 pub enum StreamEvent {
     ThinkingDelta(String),
     ThinkingSignature(String),
+    ReasoningItem {
+        encrypted_content: String,
+        summary: Vec<serde_json::Value>,
+    },
     TextDelta(String),
     ToolCall {
         id: String,
         name: String,
         input: serde_json::Value,
+        extra_content: Option<serde_json::Value>,
     },
     Usage(Usage),
+    /// Human-only telemetry (e.g. Codex quota usage %). Never sent back to any model.
+    QuotaInfo(String),
 }
 
 pub struct CompletionRequest<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a [ToolDefinition],
+    pub session_id: &'a str,
 }
 
 #[async_trait]
@@ -53,9 +64,27 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<()>;
 }
 
-pub fn build_provider(resolved: &ResolvedModel) -> Box<dyn LlmProvider> {
+pub fn build_provider(resolved: &ResolvedModel) -> Result<Box<dyn LlmProvider>> {
     match resolved.provider {
-        ProviderKind::OpenAi => Box::new(openai::OpenAiProvider::new(resolved.clone())),
-        ProviderKind::Anthropic => Box::new(anthropic::AnthropicProvider::new(resolved.clone())),
+        ProviderKind::OpenAi
+        | ProviderKind::Gemini
+        | ProviderKind::OpenCodeGo
+        | ProviderKind::OpenRouter => Ok(Box::new(openai::OpenAiProvider::new(resolved.clone()))),
+        ProviderKind::Anthropic => Ok(Box::new(anthropic::AnthropicProvider::new(
+            resolved.clone(),
+        ))),
+        ProviderKind::Codex => Ok(Box::new(codex::CodexProvider::new(resolved.clone())?)),
     }
+}
+
+pub(crate) fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+pub(crate) fn retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.clamp(1, 30));
+    }
+    let backoff = 1u64 << attempt.min(4);
+    Duration::from_secs(backoff)
 }

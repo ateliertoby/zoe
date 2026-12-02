@@ -180,6 +180,9 @@ fn exec_read(input: &Value, workdir: &Path) -> ToolExecution {
         return err_exec("missing required field `path`");
     };
     let path = resolve_path(workdir, raw_path);
+    if crate::secrets::is_inside_secrets(&path) {
+        return err_exec("refused: cannot read inside zoe's protected secrets vault");
+    }
     let data = match fs::read(&path) {
         Ok(d) => d,
         Err(e) => return err_exec(format!("cannot read {}: {e}", path.display())),
@@ -240,6 +243,9 @@ fn exec_edit(input: &Value, workdir: &Path, physics: &mut PhysicsRuntime) -> Too
         .unwrap_or(false);
 
     let path = resolve_path(workdir, raw_path);
+    if crate::secrets::is_inside_secrets(&path) {
+        return err_exec("refused: cannot edit inside zoe's protected secrets vault");
+    }
 
     // Protect zoe's own snapshot store from accidental Edit tool writes too.
     if let (Ok(store), Some(parent)) = (
@@ -328,6 +334,9 @@ fn exec_view(input: &Value, workdir: &Path) -> ToolExecution {
         return err_exec("missing required field `path`");
     };
     let path = resolve_path(workdir, raw_path);
+    if crate::secrets::is_inside_secrets(&path) {
+        return err_exec("refused: cannot read inside zoe's protected secrets vault");
+    }
     let data = match fs::read(&path) {
         Ok(d) => d,
         Err(e) => return err_exec(format!("cannot read {}: {e}", path.display())),
