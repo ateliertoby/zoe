@@ -70,6 +70,10 @@ impl LlmProvider for OpenAiProvider {
         &self.cfg.model
     }
 
+    fn reasoning_effort(&self) -> Option<&str> {
+        self.cfg.reasoning_effort.as_deref()
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest<'_>,
@@ -221,10 +225,36 @@ fn process_sse_line(
 
     if let Some(arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
         for item in arr {
-            let idx = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let entry = tool_calls.entry(idx).or_default();
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                entry.id.push_str(id);
+            let raw_idx = item.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let incoming_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+
+            let target_idx = if let Some(id) = incoming_id {
+                if let Some((&k, _)) = tool_calls.iter().find(|(_, tc)| tc.id == id) {
+                    k
+                } else if let Some(idx) = raw_idx {
+                    match tool_calls.get(&idx) {
+                        Some(existing) if !existing.id.is_empty() => {
+                            tool_calls.keys().next_back().map_or(0, |k| k + 1)
+                        }
+                        _ => idx,
+                    }
+                } else {
+                    tool_calls.keys().next_back().map_or(0, |k| k + 1)
+                }
+            } else if let Some(idx) = raw_idx {
+                idx
+            } else {
+                tool_calls.keys().next_back().copied().unwrap_or(0)
+            };
+
+            let entry = tool_calls.entry(target_idx).or_default();
+            if let Some(id) = incoming_id {
+                if entry.id.is_empty() {
+                    entry.id.push_str(id);
+                }
             }
             if let Some(name) = item.pointer("/function/name").and_then(|v| v.as_str()) {
                 entry.name.push_str(name);
@@ -484,6 +514,44 @@ mod tests {
         assert_eq!(payload["messages"][1]["tool_calls"][0]["extra_content"], sig);
         assert!(payload["messages"][1].get("reasoning_content").is_none());
         assert!(payload.get("cache_control").is_none());
+    }
+
+    #[test]
+    fn gemini_parallel_tool_calls_with_duplicate_or_missing_index_stay_separate() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tcs = BTreeMap::new();
+        let sig1 = json!({"google": {"thought_signature": "sig-1"}});
+
+        // Gemini sends two parallel tool calls both with index: 0 and distinct ids.
+        process_sse_line(
+            &format!(
+                r#"data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"call_a","extra_content":{},"function":{{"name":"Read","arguments":"{{\"path\":\"a.rs\"}}"}}}},{{"index":0,"id":"call_b","function":{{"name":"Bash","arguments":"{{\"command\":\"ls\"}}"}}}}]}}}}]}}"#,
+                sig1
+            ),
+            &tx,
+            &mut tcs,
+        );
+        // Third parallel tool call with omitted index and distinct id.
+        process_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_c","function":{"name":"View","arguments":"{\"path\":\"x.png\"}"}}]}}]}"#,
+            &tx,
+            &mut tcs,
+        );
+
+        assert_eq!(tcs.len(), 3);
+        let calls: Vec<_> = tcs.values().collect();
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[0].extra_content.as_ref(), Some(&sig1));
+
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].name, "Bash");
+        assert_eq!(calls[1].arguments, r#"{"command":"ls"}"#);
+
+        assert_eq!(calls[2].id, "call_c");
+        assert_eq!(calls[2].name, "View");
+        assert_eq!(calls[2].arguments, r#"{"path":"x.png"}"#);
     }
 
     #[test]

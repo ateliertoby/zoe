@@ -4,7 +4,7 @@ use crate::session::{ContentBlock, Message, Role, Session};
 use crate::tools::{execute_tool, summarize_call, tool_definitions};
 use anyhow::Result;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 const MAX_TOOL_ROUNDS: usize = 50;
@@ -48,7 +48,15 @@ impl Agent {
         session: Session,
         physics: PhysicsRuntime,
     ) -> Self {
-        let system_prompt = build_system_prompt(&workdir);
+        let user_agents = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".config").join("zoe").join("AGENTS.md"));
+        let system_prompt = build_system_prompt(
+            &workdir,
+            provider.model_name(),
+            provider.reasoning_effort(),
+            user_agents.as_deref(),
+        );
         Self {
             workdir,
             provider,
@@ -226,10 +234,21 @@ impl Agent {
     }
 }
 
-fn build_system_prompt(workdir: &PathBuf) -> String {
-    format!(
+fn build_system_prompt(
+    workdir: &Path,
+    model_name: &str,
+    reasoning_effort: Option<&str>,
+    user_agents_path: Option<&Path>,
+) -> String {
+    let model_line = match reasoning_effort {
+        Some(eff) if !eff.is_empty() => format!("Active model: {model_name} (effort: {eff})"),
+        _ => format!("Active model: {model_name}"),
+    };
+
+    let mut prompt = format!(
         "You are a capable coding agent working inside the user's machine.\n\
-         Working directory: {}\n\n\
+         Working directory: {}\n\
+         {model_line}\n\n\
          Tools:\n\
          - Bash: primary tool for shell commands, git, builds, tests, search (`rg`, `fd`, `git ls-files`).\n\
          - Read: read text files with line numbers.\n\
@@ -240,5 +259,50 @@ fn build_system_prompt(workdir: &PathBuf) -> String {
          - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) pause for operator approval.\n\
          - Work naturally, verify your changes with real builds/tests, and be concise.",
         workdir.display()
-    )
+    );
+
+    if let Some(path) = user_agents_path {
+        if let Some(text) = read_nonempty_agents(path) {
+            prompt.push_str("\n\n# User instructions (~/.config/zoe/AGENTS.md)\n");
+            prompt.push_str(&text);
+        }
+    }
+
+    let project_agents = workdir.join("AGENTS.md");
+    if let Some(text) = read_nonempty_agents(&project_agents) {
+        prompt.push_str("\n\n# Project instructions (AGENTS.md)\n");
+        prompt.push_str(&text);
+    }
+
+    prompt
+}
+
+fn read_nonempty_agents(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_prompt_includes_model_effort_and_both_agents_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_agents = dir.path().join("user_AGENTS.md");
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(&user_agents, "Always be concise.\n").unwrap();
+        std::fs::write(workdir.join("AGENTS.md"), "Keep only 4 tools.\n").unwrap();
+
+        let prompt = build_system_prompt(&workdir, "gemini-4-neon", Some("medium"), Some(&user_agents));
+        assert!(prompt.contains("Active model: gemini-4-neon (effort: medium)"));
+        assert!(prompt.contains("# User instructions (~/.config/zoe/AGENTS.md)\nAlways be concise."));
+        assert!(prompt.contains("# Project instructions (AGENTS.md)\nKeep only 4 tools."));
+    }
 }

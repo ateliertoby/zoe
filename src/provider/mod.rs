@@ -56,6 +56,10 @@ pub struct CompletionRequest<'a> {
 pub trait LlmProvider: Send + Sync {
     fn model_name(&self) -> &str;
 
+    fn reasoning_effort(&self) -> Option<&str> {
+        None
+    }
+
     /// Stream one assistant turn into `tx`. Returns when the response stream ends.
     async fn stream(
         &self,

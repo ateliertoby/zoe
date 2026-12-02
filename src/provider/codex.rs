@@ -112,6 +112,10 @@ impl LlmProvider for CodexProvider {
         &self.cfg.model
     }
 
+    fn reasoning_effort(&self) -> Option<&str> {
+        self.cfg.reasoning_effort.as_deref()
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest<'_>,
