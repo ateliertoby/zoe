@@ -42,7 +42,7 @@ pub enum AgentEvent {
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
 pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
 /// Output cap for keepwarm pings: just enough to get a usage report back.
-const KEEPWARM_MAX_TOKENS: u32 = 16;
+const KEEPWARM_MAX_TOKENS: u32 = 64;
 
 pub struct Agent {
     workdir: PathBuf,
@@ -1000,7 +1000,7 @@ mod tests {
             let seen = seen.lock().unwrap();
             let req = seen.last().unwrap();
             assert!(req.has_tools, "same tool prefix as normal turns so the cache can hit");
-            assert_eq!(req.max_tokens_override, Some(16));
+            assert_eq!(req.max_tokens_override, Some(64));
             assert_eq!(req.messages.len(), 3);
             assert_eq!(req.messages[2].text_summary(), "ping");
         }

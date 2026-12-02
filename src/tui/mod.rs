@@ -67,8 +67,8 @@ enum WorkerEvent {
     ReviewDone(Result<(String, String), String>),
     ContextCleared(Result<(), String>),
     Compacted(Result<String, String>),
-    /// Keepwarm status change, with the ping's usage when one was just sent.
-    Keepwarm(KeepwarmState, Option<Usage>),
+    /// Keepwarm status change, with the ping's usage and optional diagnostic notice.
+    Keepwarm(KeepwarmState, Option<Usage>, Option<String>),
 }
 
 /// Pause keepwarm after this many consecutive ping failures.
@@ -266,7 +266,17 @@ pub async fn run_tui(
                     }
                     let res = agent.keepwarm_ping().await;
                     let ks = keepwarm.on_ping(&res);
-                    let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, res.ok()));
+                    let note = match (&ks, &res) {
+                        (KeepwarmState::Cold, Ok(u)) => Some(format!(
+                            "[keepwarm] paused: ping saw 0 cached tokens (input={})",
+                            u.input_tokens
+                        )),
+                        (KeepwarmState::Cold, Err(e)) => Some(format!(
+                            "[keepwarm] paused after errors: {e:#}"
+                        )),
+                        _ => None,
+                    };
+                    let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, res.ok(), note));
                     keepwarm.reset_timer();
                     continue;
                 }
@@ -410,7 +420,7 @@ pub async fn run_tui(
                 }
             }
             if let Some(ks) = keepwarm_change {
-                let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None));
+                let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None, None));
             }
             keepwarm.reset_timer();
         }
@@ -533,11 +543,14 @@ fn handle_worker_event(
                 Err(e) => state.push_notice(format!("[compact error] {e}"), true),
             }
         }
-        WorkerEvent::Keepwarm(ks, usage) => {
+        WorkerEvent::Keepwarm(ks, usage, note) => {
             state.keepwarm = ks;
             if let Some(u) = usage.filter(|u| u.input_tokens > 0) {
                 state.last_input_tokens = u.input_tokens;
                 state.last_cached_tokens = u.cached_tokens;
+            }
+            if let Some(msg) = note {
+                state.push_notice(msg, false);
             }
         }
     }
