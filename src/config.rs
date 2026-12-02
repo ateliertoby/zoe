@@ -282,6 +282,52 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
     })
 }
 
+/// Built-in zero-config preset names accepted by `/model <name>` without a `config.toml` profile.
+pub const BUILTIN_PRESETS: [&str; 4] = ["gemini", "codex", "opencode", "openrouter"];
+
+/// Map a built-in preset name to its provider kind.
+pub fn builtin_preset(name: &str) -> Option<ProviderKind> {
+    match name {
+        "gemini" => Some(ProviderKind::Gemini),
+        "codex" => Some(ProviderKind::Codex),
+        "opencode" | "opencode-go" => Some(ProviderKind::OpenCodeGo),
+        "openrouter" => Some(ProviderKind::OpenRouter),
+        _ => None,
+    }
+}
+
+/// Configured profile names from `cfg.models` followed by built-in presets, deduplicated.
+pub fn available_profile_names(cfg: &FileConfig) -> Vec<String> {
+    let mut names: Vec<String> = cfg.models.keys().cloned().collect();
+    for p in BUILTIN_PRESETS {
+        if !names.iter().any(|n| n == p) {
+            names.push(p.to_string());
+        }
+    }
+    names
+}
+
+/// Build `ModelOverrides` for a profile name: a configured profile wins, otherwise a built-in
+/// preset selects its provider with the preset's default model, otherwise it is a raw model id.
+pub fn overrides_for_profile(
+    cfg: &FileConfig,
+    name: Option<&str>,
+    reasoning_effort: Option<String>,
+) -> ModelOverrides {
+    match name {
+        Some(n) if !cfg.models.contains_key(n) && builtin_preset(n).is_some() => ModelOverrides {
+            provider: builtin_preset(n),
+            reasoning_effort,
+            ..Default::default()
+        },
+        _ => ModelOverrides {
+            model: name.map(str::to_string),
+            reasoning_effort,
+            ..Default::default()
+        },
+    }
+}
+
 fn autodetect_provider() -> Option<ProviderKind> {
     let candidates = [
         ProviderKind::Gemini,
@@ -526,6 +572,42 @@ reasoning_effort = "high"
         let resolved = resolve_model(&cfg, &ov).unwrap();
         assert_eq!(resolved.model, "qwen3-coder");
         assert!(resolved.api_key.is_empty());
+    }
+
+    #[test]
+    fn available_profile_names_merges_config_and_presets_dedup() {
+        let toml_str = r#"
+[models.sol]
+provider = "codex"
+model = "gpt-6.2-sol"
+
+[models.gemini]
+provider = "gemini"
+model = "gemini-4-neon"
+api_key = "k"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let names = available_profile_names(&cfg);
+        assert_eq!(names, vec!["gemini", "sol", "codex", "opencode", "openrouter"]);
+        assert_eq!(
+            available_profile_names(&FileConfig::default()),
+            vec!["gemini", "codex", "opencode", "openrouter"]
+        );
+    }
+
+    #[test]
+    fn overrides_for_profile_maps_presets_and_effort() {
+        let cfg = FileConfig::default();
+        let ov = overrides_for_profile(&cfg, Some("codex"), Some("high".into()));
+        assert_eq!(ov.provider, Some(ProviderKind::Codex));
+        assert!(ov.model.is_none());
+        let resolved = resolve_model(&cfg, &ov).unwrap();
+        assert_eq!(resolved.model, "gpt-5.3-codex");
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("high"));
+
+        let raw = overrides_for_profile(&cfg, Some("my-model"), None);
+        assert_eq!(raw.model.as_deref(), Some("my-model"));
+        assert!(raw.provider.is_none());
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub struct Agent {
     session: Session,
     physics: PhysicsRuntime,
     system_prompt: String,
+    user_agents: Option<PathBuf>,
 }
 
 impl Agent {
@@ -63,11 +64,107 @@ impl Agent {
             session,
             physics,
             system_prompt,
+            user_agents,
         }
     }
 
     pub fn model_name(&self) -> &str {
         self.provider.model_name()
+    }
+
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.provider.reasoning_effort()
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Hot-swap the active model provider and refresh the system prompt so the
+    /// `Active model:` line reflects the new model and effort on the next turn.
+    pub fn set_provider(&mut self, provider: Box<dyn LlmProvider>) {
+        self.provider = provider;
+        self.system_prompt = build_system_prompt(
+            &self.workdir,
+            self.provider.model_name(),
+            self.provider.reasoning_effort(),
+            self.user_agents.as_deref(),
+        );
+    }
+
+    /// Append an independent reviewer's verdict to the session so the main model can
+    /// adjudicate it on the next turn.
+    pub fn record_review_note(&mut self, reviewer_label: &str, review: &str) -> Result<()> {
+        self.session.push(Message::user_text(format!(
+            "[Independent review by {reviewer_label}]:\n{review}"
+        )))
+    }
+
+    /// Collect the diff to review. All `git` invocations run inside the Law 2 sandbox because
+    /// repo-local git config (`diff.external`, filters, fsmonitor) is agent-writable and must
+    /// never execute in the unconfined main process that can read the secrets vault.
+    pub async fn collect_review_payload(&self) -> Result<String> {
+        let git = |args: &str| format!("git --no-pager -c core.fsmonitor=false {args}");
+        let (code, status, err) = self
+            .physics
+            .run_readonly(&git("status --porcelain"))
+            .await?;
+        if code != 0 {
+            anyhow::bail!(
+                "`git status` failed in {}: {}",
+                self.workdir.display(),
+                String::from_utf8_lossy(&err).trim()
+            );
+        }
+        let status = String::from_utf8_lossy(&status).into_owned();
+
+        let mut payload = String::new();
+        if status.trim().is_empty() {
+            let (_, out, _) = self
+                .physics
+                .run_readonly(&git("show --stat --patch --no-ext-diff --no-textconv HEAD"))
+                .await?;
+            payload.push_str("# No local changes; reviewing last commit (git show HEAD)\n\n");
+            payload.push_str(&String::from_utf8_lossy(&out));
+        } else {
+            payload.push_str("# git status --porcelain\n");
+            payload.push_str(&status);
+            let (_, out, _) = self
+                .physics
+                .run_readonly(&git("diff HEAD --no-ext-diff --no-textconv"))
+                .await?;
+            payload.push_str("\n# git diff HEAD (staged + unstaged)\n");
+            payload.push_str(&String::from_utf8_lossy(&out));
+
+            let (_, list, _) = self
+                .physics
+                .run_readonly(&git("ls-files --others --exclude-standard -z"))
+                .await?;
+            let mut budget = REVIEW_UNTRACKED_BUDGET;
+            for raw in list.split(|b| *b == 0).filter(|p| !p.is_empty()).take(64) {
+                if budget == 0 {
+                    break;
+                }
+                let Ok(rel) = std::str::from_utf8(raw) else { continue };
+                // Read through the sandbox too: an untracked symlink must not be able to pull
+                // vault contents into a prompt sent to an external reviewer.
+                let cmd = format!("head -c {budget} -- {}", shell_quote(rel));
+                let Ok((0, bytes, _)) = self.physics.run_readonly(&cmd).await else {
+                    continue;
+                };
+                let Some(text) = text_prefix(&bytes) else { continue };
+                if text.is_empty() {
+                    continue;
+                }
+                budget = budget.saturating_sub(bytes.len());
+                payload.push_str(&format!("\n# untracked file: {rel}\n{text}\n"));
+            }
+        }
+        Ok(truncate_utf8(payload, REVIEW_MAX_BYTES))
     }
 
     pub fn session(&self) -> &Session {
@@ -234,6 +331,85 @@ impl Agent {
     }
 }
 
+const REVIEW_MAX_BYTES: usize = 64 * 1024;
+const REVIEW_UNTRACKED_BUDGET: usize = 16 * 1024;
+
+const REVIEW_SYSTEM_PROMPT: &str = "You are an independent senior code reviewer. Inspect the diff strictly for:\n\
+1. Real bugs or regressions.\n\
+2. Violations of the stated spec or of safety boundaries (sandboxing, secret isolation, data loss).\n\
+3. Missing edge-case or error handling that would actually break in practice.\n\n\
+Do NOT nitpick style, naming, or formatting. Do NOT invent theoretical micro-edge-cases or suggest \
+over-engineering. Be concise: list each real issue with file/location and a one-line fix direction. \
+If there are no real issues, say so briefly.\n\
+End with exactly one final line: `Verdict: OK` or `Verdict: NEEDS FIXES`.";
+
+/// Send a single-turn, tool-free review request to `reviewer` and return its text output.
+pub async fn run_review(reviewer: &dyn LlmProvider, payload: &str) -> Result<String> {
+    let messages = vec![Message::user_text(format!(
+        "Review the following changes:\n\n```diff\n{payload}\n```"
+    ))];
+    let session_id = format!(
+        "review-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default()
+    );
+    let req = CompletionRequest {
+        system: REVIEW_SYSTEM_PROMPT,
+        messages: &messages,
+        tools: &[],
+        session_id: &session_id,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let collector = tokio::spawn(async move {
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::TextDelta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        text
+    });
+    reviewer.stream(req, tx).await?;
+    let text = collector.await?;
+    if text.trim().is_empty() {
+        anyhow::bail!("reviewer returned no text");
+    }
+    Ok(text.trim().to_string())
+}
+
+/// Truncate `s` to at most `max` bytes on a UTF-8 char boundary, appending a note if cut.
+fn truncate_utf8(mut s: String, max: usize) -> String {
+    if s.len() <= max {
+        return s;
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str("\n\n[truncated: diff exceeded 64KB]\n");
+    s
+}
+
+/// Decode a (possibly mid-char truncated) byte prefix as UTF-8 text; `None` if binary.
+fn text_prefix(bytes: &[u8]) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s),
+        // Incomplete trailing char from the byte-budget cut is fine; anything else is binary.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn build_system_prompt(
     workdir: &Path,
     model_name: &str,
@@ -304,5 +480,124 @@ mod tests {
         assert!(prompt.contains("Active model: gemini-4-neon (effort: medium)"));
         assert!(prompt.contains("# User instructions (~/.config/zoe/AGENTS.md)\nAlways be concise."));
         assert!(prompt.contains("# Project instructions (AGENTS.md)\nKeep only 4 tools."));
+    }
+
+    struct MockProvider {
+        model: &'static str,
+        effort: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MockProvider {
+        fn model_name(&self) -> &str {
+            self.model
+        }
+        fn reasoning_effort(&self) -> Option<&str> {
+            self.effort
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest<'_>,
+            tx: mpsc::UnboundedSender<StreamEvent>,
+        ) -> Result<()> {
+            let _ = tx.send(StreamEvent::TextDelta("Looks fine.\nVerdict: OK".into()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn set_provider_refreshes_system_prompt_and_review_note_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let store = dir.path().join("store");
+        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
+            Box::pin(async { crate::physics::proxy::Decision::Deny })
+        });
+        let physics = PhysicsRuntime::start(&workdir, &store, false, approver).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "a").unwrap();
+        let mut agent = Agent::new(
+            workdir.clone(),
+            Box::new(MockProvider { model: "model-a", effort: Some("low") }),
+            session,
+            physics,
+        );
+        assert!(agent.system_prompt().contains("Active model: model-a (effort: low)"));
+
+        agent.set_provider(Box::new(MockProvider { model: "model-b", effort: Some("max") }));
+        assert_eq!(agent.model_name(), "model-b");
+        assert_eq!(agent.reasoning_effort(), Some("max"));
+        assert!(agent.system_prompt().contains("Active model: model-b (effort: max)"));
+        assert!(!agent.system_prompt().contains("model-a"));
+
+        let review = run_review(&MockProvider { model: "sol", effort: None }, "diff").await.unwrap();
+        agent.record_review_note("sol (high)", &review).unwrap();
+        let last = agent.session().messages().last().unwrap();
+        assert!(matches!(last.role, Role::User));
+        assert!(last.text_summary().starts_with("[Independent review by sol (high)]:\nLooks fine."));
+    }
+
+    #[tokio::test]
+    async fn collect_review_payload_covers_worktree_untracked_and_head_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&workdir)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(workdir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(workdir.join(".gitignore"), ".zoe/\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
+            Box::pin(async { crate::physics::proxy::Decision::Deny })
+        });
+        let store = workdir.join(".zoe").join("store");
+        let physics = PhysicsRuntime::start(&workdir, &store, false, approver).await.unwrap();
+        let session = Session::create(&workdir.join(".zoe").join("sessions"), &workdir, "m").unwrap();
+        let agent = Agent::new(
+            workdir.clone(),
+            Box::new(MockProvider { model: "m", effort: None }),
+            session,
+            physics,
+        );
+
+        let clean = agent.collect_review_payload().await.unwrap();
+        assert!(clean.contains("git show HEAD"), "{clean}");
+        assert!(clean.contains("+one"));
+
+        std::fs::write(workdir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(workdir.join("new it's.txt"), "fresh\n").unwrap();
+        std::fs::write(workdir.join("bin.dat"), [0u8, 1, 2]).unwrap();
+        let dirty = agent.collect_review_payload().await.unwrap();
+        assert!(dirty.contains("-one") && dirty.contains("+two"), "{dirty}");
+        assert!(dirty.contains("# untracked file: new it's.txt\nfresh"), "{dirty}");
+        assert!(!dirty.contains("# untracked file: bin.dat"), "binary untracked file must be skipped");
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundary_and_marks_cut() {
+        let s = "é".repeat(10); // 20 bytes
+        let out = truncate_utf8(s, 5);
+        assert!(out.starts_with("éé"));
+        assert!(!out.starts_with("ééé"));
+        assert!(out.contains("[truncated"));
+        assert_eq!(truncate_utf8("short".into(), 64), "short");
+    }
+
+    #[test]
+    fn text_prefix_accepts_cut_utf8_and_rejects_binary() {
+        let bytes = "aé".as_bytes();
+        assert_eq!(text_prefix(&bytes[..2]), Some("a"));
+        assert_eq!(text_prefix(b"\x00\x01"), None);
+        assert_eq!(text_prefix(&[0xff, 0x41]), None);
     }
 }

@@ -194,6 +194,11 @@ pub struct AppState {
     pub blocks: Vec<Block>,
     pub streaming: bool,
     pub total_usage: Usage,
+    /// Prompt size of the most recent request (current context window usage).
+    pub last_input_tokens: u64,
+    /// Cached portion of the most recent request's prompt.
+    pub last_cached_tokens: u64,
+    pub effort: Option<String>,
     pub quota_info: Option<String>,
 
     pub input: String,
@@ -251,6 +256,9 @@ impl AppState {
             blocks,
             streaming: false,
             total_usage: Usage::default(),
+            last_input_tokens: 0,
+            last_cached_tokens: 0,
+            effort: None,
             quota_info: None,
             input: String::new(),
             cursor_byte: 0,
@@ -360,6 +368,8 @@ impl AppState {
                 self.total_usage.input_tokens += u.input_tokens;
                 self.total_usage.output_tokens += u.output_tokens;
                 self.total_usage.cached_tokens += u.cached_tokens;
+                self.last_input_tokens = u.input_tokens;
+                self.last_cached_tokens = u.cached_tokens;
             }
             AgentEvent::QuotaInfo(q) => {
                 self.quota_info = Some(q);
@@ -974,9 +984,46 @@ fn hydrate_blocks(messages: &[Message], blocks: &mut Vec<Block>) {
     }
 }
 
+/// Compact context-size + cache-hit label for the header, e.g. `ctx:28.4k (92% cached)`.
+pub fn format_ctx_usage(input: u64, cached: u64) -> String {
+    let size = if input < 1000 {
+        input.to_string()
+    } else if input < 1_000_000 {
+        format!("{:.1}k", input as f64 / 1000.0)
+    } else {
+        format!("{:.1}M", input as f64 / 1_000_000.0)
+    };
+    if cached == 0 || input == 0 {
+        return format!("ctx:{size}");
+    }
+    let pct = ((cached.min(input) as f64 / input as f64) * 100.0).round() as u64;
+    format!("ctx:{size} ({pct}% cached)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_ctx_usage_compact_forms() {
+        assert_eq!(format_ctx_usage(842, 0), "ctx:842");
+        assert_eq!(format_ctx_usage(1200, 0), "ctx:1.2k");
+        assert_eq!(format_ctx_usage(28_400, 26_128), "ctx:28.4k (92% cached)");
+        assert_eq!(format_ctx_usage(500, 500), "ctx:500 (100% cached)");
+        // Cached can never be reported above 100%.
+        assert_eq!(format_ctx_usage(1000, 5000), "ctx:1.0k (100% cached)");
+        assert_eq!(format_ctx_usage(2_500_000, 0), "ctx:2.5M");
+    }
+
+    #[test]
+    fn usage_event_tracks_latest_turn_context() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.apply_agent_event(AgentEvent::Usage(Usage { input_tokens: 100, output_tokens: 5, cached_tokens: 0 }));
+        st.apply_agent_event(AgentEvent::Usage(Usage { input_tokens: 300, output_tokens: 7, cached_tokens: 90 }));
+        assert_eq!(st.last_input_tokens, 300);
+        assert_eq!(st.last_cached_tokens, 90);
+        assert_eq!(st.total_usage.input_tokens, 400);
+    }
 
     #[test]
     fn reading_first_scroll_never_yanks_past_turn_start() {

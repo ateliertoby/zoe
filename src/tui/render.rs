@@ -47,20 +47,11 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         Span::styled("shield:off", Style::default().fg(Color::Yellow))
     };
-    let tok = if state.total_usage.input_tokens > 0 || state.total_usage.output_tokens > 0 {
-        format!(
-            "  tok:{}/{}",
-            state.total_usage.input_tokens, state.total_usage.output_tokens
-        )
-    } else {
-        String::new()
+    let model = match state.effort.as_deref() {
+        Some(e) if !e.is_empty() => format!("{} ({e})", state.model),
+        _ => state.model.clone(),
     };
-    let quota = state
-        .quota_info
-        .as_deref()
-        .map(|q| format!("  {q}"))
-        .unwrap_or_default();
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             " zoe ",
             Style::default()
@@ -68,14 +59,25 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("  {}  ", state.model)),
-        shield,
-        Span::styled(
-            format!("  proxy:127.0.0.1:{}{tok}{quota}", state.proxy_port),
+        Span::raw(format!("  {model}")),
+    ];
+    if state.last_input_tokens > 0 {
+        let ctx =
+            super::state::format_ctx_usage(state.last_input_tokens, state.last_cached_tokens);
+        spans.push(Span::styled(
+            format!("  {ctx}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    spans.push(Span::raw("  "));
+    spans.push(shield);
+    if let Some(q) = state.quota_info.as_deref() {
+        spans.push(Span::styled(
+            format!("  {q}"),
             Style::default().fg(Color::DarkGray),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -372,7 +374,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLay
     let title = if state.streaming {
         " Prompt (waiting for turn...) "
     } else {
-        " Prompt (/rewind · /expand · /collapse · /quit) "
+        " Prompt (/model · /effort · /review · /rewind · /quit) "
     };
     let block = RBlock::default()
         .borders(Borders::ALL)

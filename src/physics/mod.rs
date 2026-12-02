@@ -79,8 +79,7 @@ impl PhysicsRuntime {
         self.proxy.ca_cert_path()
     }
 
-    /// Execute one shell command under all 3 physics laws and record its post-command snapshot.
-    pub async fn run_command(&mut self, shell_cmd: &str) -> Result<RunOutcome> {
+    fn sandbox_config(&self) -> SandboxConfig {
         let mut protected_secret_paths = Vec::new();
         if let Some(sdir) = crate::secrets::secrets_dir() {
             let _ = crate::secrets::ensure_secrets_dir_at(&sdir);
@@ -88,14 +87,30 @@ impl PhysicsRuntime {
                 protected_secret_paths.push(sdir);
             }
         }
-        let sandbox_cfg = SandboxConfig {
+        SandboxConfig {
             protected_write_paths: vec![self.snapshots.store_dir().to_path_buf()],
             protected_secret_paths,
             proxy_port: Some(self.proxy.port()),
             ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
             enabled: self.sandbox_enabled,
-        };
+        }
+    }
 
+    /// Run an inspection command (e.g. `git diff`) under the same Law 2 confinement as agent
+    /// commands, without recording a snapshot step. Returns `(exit_code, stdout, stderr)`.
+    pub async fn run_readonly(&self, shell_cmd: &str) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+        let sandbox_cfg = self.sandbox_config();
+        let (mut cmd, _) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = cmd.output().await?;
+        Ok((output.status.code().unwrap_or(-1), output.stdout, output.stderr))
+    }
+
+    /// Execute one shell command under all 3 physics laws and record its post-command snapshot.
+    pub async fn run_command(&mut self, shell_cmd: &str) -> Result<RunOutcome> {
+        let sandbox_cfg = self.sandbox_config();
         let (mut cmd, backend) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
