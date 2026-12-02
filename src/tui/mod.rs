@@ -75,6 +75,8 @@ enum WorkerEvent {
         res: Result<Option<String>, String>,
         blank: bool,
     },
+    /// End-of-turn soft-threshold auto-clear finished; carries the 3-layer handoff.
+    AutoCleared(String),
     /// `/brief` result: `(brief, freshly generated)`, or `None` if there is nothing to show.
     Brief(Result<Option<(String, bool)>, String>),
     /// Non-intrusive status-bar note from the background brief updater.
@@ -216,6 +218,28 @@ async fn ensure_brief(agent: &Agent, max_chars: usize) -> Result<Option<(String,
     Ok(Some((written, true)))
 }
 
+/// 3-layer seamless handoff shared by `/clear` and the end-of-turn auto-clear: history pointer,
+/// freshest `.zoe/brief.md`, and verbatim tail, all captured before the boundary is pushed.
+async fn build_clear_handoff(
+    agent: &Agent,
+    brief_max_chars: usize,
+    brief_task: &mut Option<tokio::task::JoinHandle<()>>,
+    ev_tx: &mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<Option<String>> {
+    let history_written = refresh_history(agent, ev_tx);
+    let recent_tail = brief::extract_recent_tail(
+        &agent.session().timeline(),
+        CLEAR_TAIL_TURNS,
+        CLEAR_TAIL_MAX_CHARS,
+    );
+    await_brief_task(brief_task).await;
+    let brief = ensure_brief(agent, brief_max_chars)
+        .await
+        .map_err(|e| e.context("bootstrap .zoe/brief.md (use `/clear --blank` to skip)"))?
+        .map(|(b, _)| b);
+    Ok(brief::compose_clear_handoff(brief.as_deref(), &recent_tail, history_written))
+}
+
 /// Regenerate `.zoe/history.md` from the full session timeline (deterministic, no LLM call).
 /// Returns whether the log is in place; failures surface only as a status-bar note.
 fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) -> bool {
@@ -232,6 +256,44 @@ fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) ->
                 brief::truncate_chars(msg.lines().next().unwrap_or_default(), 80)
             )));
             false
+        }
+    }
+}
+
+/// End-of-turn soft-threshold handoff when the rolling brief is enabled: wait for the brief
+/// update, then seamlessly `/clear` with the 3-layer handoff (no main-model call). Falls back
+/// to a main-model auto-compact so the session never stays over the threshold.
+async fn auto_clear(
+    agent: &mut Agent,
+    brief_max_chars: usize,
+    brief_task: &mut Option<tokio::task::JoinHandle<()>>,
+    ev_tx: &mpsc::UnboundedSender<WorkerEvent>,
+) {
+    let cleared = match build_clear_handoff(agent, brief_max_chars, brief_task, ev_tx).await {
+        Ok(Some(handoff)) => agent.clear_context(Some(handoff.clone())).map(|()| handoff),
+        Ok(None) => Err(anyhow::anyhow!("empty handoff")),
+        Err(e) => Err(e),
+    };
+    match cleared {
+        Ok(handoff) => {
+            refresh_history(agent, ev_tx);
+            let _ = ev_tx.send(WorkerEvent::AutoCleared(handoff));
+        }
+        Err(e) => {
+            let first = format!("{e:#}");
+            let _ = ev_tx.send(WorkerEvent::BriefStatus(format!(
+                "auto-clear skipped, compacting: {}",
+                brief::truncate_chars(first.lines().next().unwrap_or_default(), 80)
+            )));
+            let ev = match agent.compact_context(None).await {
+                Ok(summary) => WorkerEvent::Agent(AgentEvent::Compacted { summary, auto: true }),
+                Err(e) => WorkerEvent::Notice {
+                    text: format!("[auto-compact error] {e:#}"),
+                    is_error: true,
+                },
+            };
+            refresh_history(agent, ev_tx);
+            let _ = ev_tx.send(ev);
         }
     }
 }
@@ -348,6 +410,11 @@ pub async fn run_tui(
         let mut profile = profile;
         let mut keepwarm = Keepwarm::new(keepwarm_secs);
         let mut brief_task: Option<tokio::task::JoinHandle<()>> = None;
+        // With a rolling brief, the end-of-turn soft threshold becomes a zero-main-model-cost
+        // auto-clear (below); the mid-turn hard ceiling still auto-compacts as a safety fuse.
+        if brief_cfg.enabled {
+            agent.set_defer_soft_compact(true);
+        }
         // Startup / `--resume`: a resumed session gets a complete log from Turn 1 at once.
         refresh_history(&agent, &ev_tx);
         loop {
@@ -409,8 +476,11 @@ pub async fn run_tui(
                             ev_tx.clone(),
                         ));
                     }
+                    if res.is_ok() && brief_cfg.enabled && agent.over_soft_limit() {
+                        auto_clear(&mut agent, brief_cfg.max_chars, &mut brief_task, &ev_tx).await;
+                    }
                     match res {
-                        // An end-of-turn auto-compact leaves a context that was never sent
+                        // An end-of-turn auto-clear/compact leaves a context that was never sent
                         // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
                         Ok(()) if agent.last_input_tokens() > 0 => {
                             keepwarm_change = keepwarm.arm()
@@ -522,20 +592,8 @@ pub async fn run_tui(
                         let handoff = if blank || !brief_cfg.enabled {
                             None
                         } else {
-                            // 3-layer handoff: brief + pointer to the full log + verbatim tail,
-                            // all captured before the boundary is pushed.
-                            let history_written = refresh_history(&agent, &ev_tx);
-                            let recent_tail = brief::extract_recent_tail(
-                                &agent.session().context_messages(),
-                                CLEAR_TAIL_TURNS,
-                                CLEAR_TAIL_MAX_CHARS,
-                            );
-                            await_brief_task(&mut brief_task).await;
-                            let brief = ensure_brief(&agent, brief_cfg.max_chars)
-                                .await
-                                .map_err(|e| e.context("bootstrap .zoe/brief.md (use `/clear --blank` to skip)"))?
-                                .map(|(b, _)| b);
-                            brief::compose_clear_handoff(brief.as_deref(), &recent_tail, history_written)
+                            build_clear_handoff(&agent, brief_cfg.max_chars, &mut brief_task, &ev_tx)
+                                .await?
                         };
                         agent.clear_context(handoff.clone())?;
                         anyhow::Ok(handoff)
@@ -691,6 +749,7 @@ fn handle_worker_event(
                 Err(e) => state.push_notice(format!("[clear error] {e}"), true),
             }
         }
+        WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::Brief(res) => {
             state.streaming = false;
             match res {

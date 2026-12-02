@@ -354,6 +354,17 @@ impl AppState {
         self.push_divider(divider);
     }
 
+    /// Divider for a harness-triggered end-of-turn `/clear` with the 3-layer handoff
+    /// (mirrors an auto-compaction: foldable via Ctrl+O, ctx display reset).
+    pub fn push_auto_clear(&mut self, handoff: String) {
+        self.push_divider(Block::Divider {
+            label: format!("auto-cleared context with brief, {} chars", handoff.chars().count()),
+            summary: Some(handoff),
+            expanded: false,
+        });
+        self.set_status_notice("context auto-cleared with brief (Ctrl+O to view handoff)");
+    }
+
     fn push_divider(&mut self, divider: Block) {
         self.blocks.push(divider);
         self.last_input_tokens = 0;
@@ -1225,6 +1236,22 @@ mod tests {
         st.push_clear(Some(brief), false);
         assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
         assert!(st.blocks.last().unwrap().is_collapsible());
+
+        st.last_input_tokens = 900;
+        st.last_cached_tokens = 800;
+        st.push_auto_clear("handoff é".into());
+        assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
+        assert!(matches!(
+            st.blocks.last(),
+            Some(Block::Divider { label, summary: Some(s), expanded: false })
+                if label == "auto-cleared context with brief, 9 chars" && s == "handoff é"
+        ));
+        assert_eq!(
+            st.active_status_notice(),
+            Some("context auto-cleared with brief (Ctrl+O to view handoff)")
+        );
+        st.toggle_latest_collapsible();
+        assert!(matches!(st.blocks.last(), Some(Block::Divider { expanded: true, .. })));
 
         st.last_input_tokens = 900;
         st.push_clear(None, true);

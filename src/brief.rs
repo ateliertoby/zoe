@@ -208,16 +208,28 @@ fn is_handoff_message(text: &str) -> bool {
         || text.starts_with(crate::session::COMPACT_SUMMARY_HEADER)
 }
 
-/// Last `max_turns` user↔assistant exchanges of `messages`, verbatim (user text + final
-/// assistant text, or a `[tools: ...]` note for tool-only turns), capped at `max_chars`
-/// characters. When over budget, older turns are dropped first; a single oversized newest
-/// turn is elided in the middle so both the request and the latest answer survive.
-pub fn extract_recent_tail(messages: &[Message], max_turns: usize, max_chars: usize) -> String {
+/// Last `max_turns` user↔assistant exchanges of the session `timeline`, verbatim (user text +
+/// final assistant text, or a `[tools: ...]` note for tool-only turns), capped at `max_chars`
+/// characters. Seamless `/clear` and `/compact` boundaries are crossed, so consecutive clears
+/// keep earlier turns; only a blank `/clear` (no handoff) starts a true clean slate.
+/// When over budget, older turns are dropped first; a single oversized newest turn is elided
+/// in the middle so both the request and the latest answer survive.
+pub fn extract_recent_tail(timeline: &[TimelineEntry], max_turns: usize, max_chars: usize) -> String {
     struct Turn {
         user: String,
         assistant: Option<String>,
         tools: Vec<String>,
     }
+    let start = timeline
+        .iter()
+        .rposition(|e| {
+            matches!(e, TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None })
+        })
+        .map_or(0, |i| i + 1);
+    let messages = timeline[start..].iter().filter_map(|e| match e {
+        TimelineEntry::Message(m) => Some(m),
+        TimelineEntry::Boundary { .. } => None,
+    });
     let mut turns: Vec<Turn> = Vec::new();
     for m in messages {
         match m.role {
@@ -293,7 +305,8 @@ fn elide_middle(s: &str, max_chars: usize) -> String {
 pub const HISTORY_POINTER: &str = "Full searchable conversation log: .zoe/history.md (use Bash/rg \
 or Read if you need exact earlier details or decisions).";
 
-/// Compose the seamless `/clear` handoff: rolling brief, history pointer, and verbatim tail.
+/// Compose the seamless `/clear` handoff, ordered most- to least-stable so the prompt-cache
+/// prefix survives frequent clears: history pointer (static), rolling brief, verbatim tail.
 /// `None` only when all three are empty.
 pub fn compose_clear_handoff(
     brief: Option<&str>,
@@ -301,11 +314,11 @@ pub fn compose_clear_handoff(
     has_history: bool,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(b) = brief.map(str::trim).filter(|b| !b.is_empty()) {
-        parts.push(b.to_string());
-    }
     if has_history {
         parts.push(HISTORY_POINTER.to_string());
+    }
+    if let Some(b) = brief.map(str::trim).filter(|b| !b.is_empty()) {
+        parts.push(b.to_string());
     }
     let tail = recent_tail.trim();
     if !tail.is_empty() {
@@ -328,7 +341,10 @@ Concrete file paths, recent commit hashes, what is done and verified.\n\
 ## Active Thread & Next Step\n\
 What is in progress, open questions, and the concrete next action.\n\
 Keep concrete paths, commit hashes, decisions, and open questions. Drop verbose build/test logs, \
-pleasantries, and superseded details.";
+pleasantries, and superseded details.\n\
+Copy unchanged sections (especially `## Current Goal & Why` and `## Settled Decisions & \
+Constraints`) verbatim from the previous brief without rephrasing; edit only lines where \
+something actually changed, so the brief stays prompt-cache stable across `/clear`s.";
 
 const BRIEF_SYSTEM_PROMPT: &str = "You maintain a concise rolling project brief for a coding \
 agent. You merge the latest turn into the previous brief and output only the updated brief.";
@@ -656,6 +672,46 @@ mod tests {
         assert!(!elsewhere.join("history.md").exists());
     }
 
+    fn tl(msgs: Vec<Message>) -> Vec<TimelineEntry> {
+        msgs.into_iter().map(TimelineEntry::Message).collect()
+    }
+
+    fn exchange(i: usize) -> Vec<TimelineEntry> {
+        tl(vec![
+            Message::user_text(format!("question {i}")),
+            assistant(vec![text(&format!("answer {i}"))]),
+        ])
+    }
+
+    #[test]
+    fn recent_tail_crosses_seamless_boundaries_but_stops_at_blank_clear() {
+        let handoff = |s: &str| TimelineEntry::Message(Message::user_text(format!(
+            "{}\n{s}",
+            crate::session::CLEAR_BRIEF_HEADER
+        )));
+        let mut t = exchange(1);
+        t.extend(exchange(2));
+        t.push(TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some("b1".into()) });
+        t.push(handoff("b1"));
+        t.extend(exchange(3));
+        // Consecutive seamless clears with no new turns in between.
+        t.push(TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some("b2".into()) });
+        t.push(TimelineEntry::Boundary { kind: BoundaryKind::Compact, summary: Some("s".into()) });
+        let tail = extract_recent_tail(&t, 3, 4000);
+        assert!(tail.starts_with("**User:** question 1\n\n**Assistant:** answer 1"), "{tail}");
+        assert!(tail.ends_with("**User:** question 3\n\n**Assistant:** answer 3"));
+        assert!(!tail.contains("b1") && !tail.contains(crate::session::CLEAR_BRIEF_HEADER));
+
+        // `/clear --blank` is a true clean slate.
+        t.push(TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None });
+        assert_eq!(extract_recent_tail(&t, 3, 4000), "");
+        t.extend(exchange(4));
+        assert_eq!(
+            extract_recent_tail(&t, 3, 4000),
+            "**User:** question 4\n\n**Assistant:** answer 4"
+        );
+    }
+
     #[test]
     fn recent_tail_keeps_last_turns_verbatim_without_noise() {
         let mut msgs = vec![Message::user_text(format!(
@@ -672,7 +728,7 @@ mod tests {
         msgs.push(assistant(vec![tool_use("t", "cargo build")]));
         msgs.push(tool_result("t", "RAW OUTPUT"));
 
-        let tail = extract_recent_tail(&msgs, 3, 4000);
+        let tail = extract_recent_tail(&tl(msgs), 3, 4000);
         assert!(!tail.contains("question 2") && !tail.contains("old brief"));
         assert!(tail.starts_with("**User:** question 3\n\n**Assistant:** answer 3"));
         assert!(tail.contains("**User:** question 4\n\n**Assistant:** answer 4"));
@@ -689,7 +745,7 @@ mod tests {
             Message::user_text("newest 你好"),
             assistant(vec![text("ok")]),
         ];
-        let tail = extract_recent_tail(&msgs, 3, 100);
+        let tail = extract_recent_tail(&tl(msgs), 3, 100);
         assert_eq!(tail, "**User:** newest 你好\n\n**Assistant:** ok");
 
         // A single oversized newest turn is elided in the middle on char boundaries.
@@ -697,7 +753,7 @@ mod tests {
             Message::user_text(format!("ask {}", "界".repeat(500))),
             assistant(vec![text(&format!("{} final words", "é".repeat(500)))]),
         ];
-        let tail = extract_recent_tail(&msgs, 3, 120);
+        let tail = extract_recent_tail(&tl(msgs), 3, 120);
         assert!(tail.chars().count() <= 120);
         assert!(tail.starts_with("**User:** ask 界"));
         assert!(tail.ends_with("final words"));
@@ -708,13 +764,20 @@ mod tests {
     fn clear_handoff_combines_layers() {
         let h = compose_clear_handoff(Some("## Current Goal & Why\nship"), "**User:** hi", true)
             .unwrap();
+        // Most-stable -> least-stable: pointer, brief, sliding tail.
         assert_eq!(
             h,
             format!(
-                "## Current Goal & Why\nship\n\n{HISTORY_POINTER}\n\n\
+                "{HISTORY_POINTER}\n\n## Current Goal & Why\nship\n\n\
                  ## Recent Conversation (verbatim)\n**User:** hi"
             )
         );
+        let (p, b, r) = (
+            h.find(HISTORY_POINTER).unwrap(),
+            h.find("## Current Goal").unwrap(),
+            h.find("## Recent Conversation").unwrap(),
+        );
+        assert!(p < b && b < r);
         assert!(h.contains("Full searchable conversation log: .zoe/history.md"));
         assert_eq!(compose_clear_handoff(Some("  "), "", false), None);
         assert_eq!(compose_clear_handoff(None, "", true).as_deref(), Some(HISTORY_POINTER));
