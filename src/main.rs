@@ -1,15 +1,25 @@
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
+use zoe::agent::{Agent, AgentEvent};
+use zoe::config::{ModelOverrides, ProviderKind, load_file_config, resolve_model};
 use zoe::physics::PhysicsRuntime;
 use zoe::physics::proxy::{ApprovalCallback, Decision, MitmProxy, OutboundRequest, terminal_approver};
 use zoe::physics::sandbox::{SandboxConfig, build_shell_command};
 use zoe::physics::snapshot::{DiffContent, SnapshotEngine};
+use zoe::provider::build_provider;
+use zoe::session::Session;
 
 #[derive(Parser)]
-#[command(name = "zoe", version, about = "Minimal trust-first agent harness backed by 3 OS physics laws")]
+#[command(
+    name = "zoe",
+    version,
+    about = "Minimal trust-first agent harness backed by 3 OS physics laws"
+)]
 struct Cli {
     /// Target workspace directory (default: current directory)
     #[arg(short = 'C', long, global = true)]
@@ -20,11 +30,59 @@ struct Cli {
     store: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliProvider {
+    Openai,
+    Anthropic,
+}
+
+impl From<CliProvider> for ProviderKind {
+    fn from(v: CliProvider) -> Self {
+        match v {
+            CliProvider::Openai => ProviderKind::OpenAi,
+            CliProvider::Anthropic => ProviderKind::Anthropic,
+        }
+    }
+}
+
+#[derive(Args, Default)]
+struct AgentFlags {
+    /// Model profile name from ~/.config/zoe/config.toml or raw model id
+    #[arg(short = 'm', long)]
+    model: Option<String>,
+    /// Override provider kind (openai | anthropic)
+    #[arg(long, value_enum)]
+    provider: Option<CliProvider>,
+    /// Override API base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:1234/v1)
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Resume a previous session (`latest` or session id)
+    #[arg(long)]
+    resume: Option<String>,
+    /// Show thinking/reasoning tokens live in CLI output
+    #[arg(long)]
+    show_thinking: bool,
+    /// Disable OS process sandbox (for debugging / nested sandboxes)
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Start an interactive agent chat session (default when no subcommand is given)
+    Chat(AgentFlags),
+    /// Run a single one-shot prompt and exit
+    Ask {
+        #[command(flatten)]
+        flags: AgentFlags,
+        /// Prompt text to send to the agent
+        prompt: Vec<String>,
+    },
+    /// List saved sessions in this workspace
+    Sessions,
     /// Execute a shell command under the 3 physics laws and snapshot its changes
     Run {
         /// Disable OS process sandbox (for debugging / nested sandboxes)
@@ -67,11 +125,280 @@ fn resolve_paths(workdir: Option<PathBuf>, store: Option<PathBuf>) -> Result<(Pa
     Ok((wd, st))
 }
 
+fn sessions_dir(workdir: &Path) -> PathBuf {
+    workdir.join(".zoe").join("sessions")
+}
+
+async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<Agent> {
+    let file_cfg = load_file_config(None)?;
+    let overrides = ModelOverrides {
+        model: flags.model.clone(),
+        provider: flags.provider.map(Into::into),
+        base_url: flags.base_url.clone(),
+        api_key: None,
+    };
+    let resolved = resolve_model(&file_cfg, &overrides)?;
+    let provider = build_provider(&resolved);
+
+    let sdir = sessions_dir(workdir);
+    let session = match flags.resume.as_deref() {
+        Some("latest") => match Session::open_latest(&sdir)? {
+            Some(s) => s,
+            None => Session::create(&sdir, workdir, &resolved.model)?,
+        },
+        Some(id) => {
+            let p = sdir.join(format!("{id}.jsonl"));
+            Session::open(&p).with_context(|| format!("resume session {id}"))?
+        }
+        None => Session::create(&sdir, workdir, &resolved.model)?,
+    };
+
+    let physics =
+        PhysicsRuntime::start(workdir, store, !flags.no_sandbox, terminal_approver()).await?;
+
+    Ok(Agent::new(workdir.to_path_buf(), provider, session, physics))
+}
+
+async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let printer = tokio::spawn(async move {
+        let mut in_thinking = false;
+        let mut in_text = false;
+        let mut thinking_chars = 0usize;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::ThinkingDelta(d) => {
+                    thinking_chars += d.chars().count();
+                    if show_thinking {
+                        if !in_thinking {
+                            eprint!("\x1b[2m[thinking] ");
+                            in_thinking = true;
+                        }
+                        eprint!("{d}");
+                        let _ = io::stderr().flush();
+                    }
+                }
+                AgentEvent::TextDelta(d) => {
+                    if in_thinking {
+                        eprintln!("\x1b[0m");
+                        in_thinking = false;
+                    } else if thinking_chars > 0 && !in_text && !show_thinking {
+                        eprintln!("\x1b[2m[thought: {thinking_chars} chars — pass --show-thinking to expand]\x1b[0m");
+                        thinking_chars = 0;
+                    }
+                    in_text = true;
+                    print!("{d}");
+                    let _ = io::stdout().flush();
+                }
+                AgentEvent::ToolStart { name, summary, .. } => {
+                    if in_thinking {
+                        eprintln!("\x1b[0m");
+                        in_thinking = false;
+                    }
+                    if in_text {
+                        println!();
+                        in_text = false;
+                    }
+                    eprintln!("\x1b[36m▸ {name}\x1b[0m {summary}");
+                }
+                AgentEvent::ToolDone {
+                    name,
+                    is_error,
+                    snapshot_step,
+                    diff_summary,
+                    ..
+                } => {
+                    let status = if is_error { "\x1b[31merr\x1b[0m" } else { "\x1b[32mok\x1b[0m" };
+                    let snap_note = match (snapshot_step, diff_summary) {
+                        (Some(step), Some(d)) => format!(" \x1b[2m[snap #{step}: {d}]\x1b[0m"),
+                        (Some(step), None) => format!(" \x1b[2m[snap #{step}]\x1b[0m"),
+                        _ => String::new(),
+                    };
+                    eprintln!("  \x1b[2m└ {name}: {status}{snap_note}\x1b[0m");
+                }
+                AgentEvent::Usage(u) => {
+                    if in_text {
+                        println!();
+                        in_text = false;
+                    }
+                    let cache = if u.cached_tokens > 0 {
+                        format!(", cached={}", u.cached_tokens)
+                    } else {
+                        String::new()
+                    };
+                    eprintln!(
+                        "\x1b[2m[tokens: in={}, out={}{cache}]\x1b[0m",
+                        u.input_tokens, u.output_tokens
+                    );
+                }
+                AgentEvent::TurnFinished => {
+                    if in_thinking {
+                        eprintln!("\x1b[0m");
+                    }
+                    if in_text {
+                        println!();
+                    }
+                }
+            }
+        }
+    });
+
+    let res = agent.send_turn(prompt, tx).await;
+    let _ = printer.await;
+    res
+}
+
+fn print_timeline(eng: &SnapshotEngine) {
+    let tl = eng.timeline();
+    for s in &tl.snapshots {
+        let marker = if s.step == tl.current_step { "*" } else { " " };
+        println!(
+            "{marker} #{:<3} (+{} ~{} -{}, {}ms)  {}",
+            s.step,
+            s.diff.added.len(),
+            s.diff.modified.len(),
+            s.diff.deleted.len(),
+            s.duration_ms,
+            s.label
+        );
+    }
+}
+
+fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, bytes: bool) -> Result<()> {
+    let cur = eng.timeline().current_step;
+    let to_step = to.unwrap_or(cur);
+    let from_step = from.unwrap_or_else(|| to_step.saturating_sub(1));
+    let diffs = eng.diff(from_step, to_step, bytes)?;
+    if diffs.is_empty() {
+        println!("(no changes between step #{from_step} and #{to_step})");
+        return Ok(());
+    }
+    for d in diffs {
+        println!("=== [{}] {} ===", d.status, d.path);
+        match d.content {
+            DiffContent::Text(t) => print!("{t}"),
+            DiffContent::MetadataOnly(m) => println!("  {m}"),
+            DiffContent::Bytes {
+                old_len,
+                new_len,
+                total_differing_bytes,
+                hunks,
+            } => {
+                println!(
+                    "  binary/byte diff: {old_len}B -> {new_len}B ({total_differing_bytes} bytes differ, showing {} hunks)",
+                    hunks.len()
+                );
+                for h in hunks {
+                    println!(
+                        "  @0x{:08x}: old={:02x?}  new={:02x?}",
+                        h.offset, h.old_bytes, h.new_bytes
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_chat(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
+    let mut agent = init_agent(workdir, store, &flags).await?;
+    eprintln!(
+        "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
+        agent.model_name(),
+        agent.session().id(),
+        agent.physics().proxy_port()
+    );
+    eprintln!("\x1b[2mcommands: /timeline  /diff [--bytes]  /rewind <step>  /quit\x1b[0m");
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    loop {
+        eprint!("\n\x1b[1;32m>\x1b[0m ");
+        let _ = io::stderr().flush();
+        let Some(Ok(line)) = lines.next() else {
+            break;
+        };
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "/quit" || input == "/exit" {
+            break;
+        }
+        if input == "/timeline" {
+            print_timeline(agent.physics().snapshots());
+            continue;
+        }
+        if input.starts_with("/diff") {
+            let parts: Vec<&str> = input.split_whitespace().collect();
+            let bytes = parts.iter().any(|p| *p == "--bytes");
+            let nums: Vec<usize> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+            let (from, to) = match nums.as_slice() {
+                [a, b] => (Some(*a), Some(*b)),
+                [a] => (Some(a.saturating_sub(1)), Some(*a)),
+                _ => (None, None),
+            };
+            if let Err(e) = print_diff(agent.physics().snapshots(), from, to, bytes) {
+                eprintln!("[zoe] diff error: {e}");
+            }
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/rewind") {
+            match rest.trim().parse::<usize>() {
+                Ok(step) => match agent.physics_mut().snapshots_mut().rewind(step) {
+                    Ok(rep) => eprintln!(
+                        "[zoe] rewound disk to step #{} (restored={}, removed={}, {}ms)",
+                        rep.target_step, rep.restored, rep.removed, rep.duration_ms
+                    ),
+                    Err(e) => eprintln!("[zoe] rewind error: {e}"),
+                },
+                Err(_) => eprintln!("usage: /rewind <step>"),
+            }
+            continue;
+        }
+
+        if let Err(e) = run_turn_cli(&mut agent, input, flags.show_thinking).await {
+            eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or_else(|| Commands::Chat(AgentFlags::default()));
 
-    match cli.command {
+    match command {
+        Commands::Chat(flags) => {
+            let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
+            run_chat(&wd, &st, flags).await?;
+        }
+        Commands::Ask { flags, prompt } => {
+            let prompt_text = prompt.join(" ");
+            if prompt_text.trim().is_empty() {
+                bail!("prompt cannot be empty");
+            }
+            let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
+            let mut agent = init_agent(&wd, &st, &flags).await?;
+            run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
+        }
+        Commands::Sessions => {
+            let (wd, _) = resolve_paths(cli.workdir, cli.store)?;
+            let list = Session::list(&sessions_dir(&wd))?;
+            if list.is_empty() {
+                println!("(no sessions in {})", wd.display());
+            } else {
+                for s in list {
+                    println!(
+                        "{}  [{}, {} msgs]  {}",
+                        s.id, s.model, s.message_count, s.first_prompt
+                    );
+                }
+            }
+        }
         Commands::Run { no_sandbox, cmd } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
             let mut rt = PhysicsRuntime::start(&wd, &st, !no_sandbox, terminal_approver()).await?;
@@ -97,55 +424,12 @@ async fn main() -> Result<()> {
         Commands::Timeline => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
             let eng = SnapshotEngine::open_or_init(&wd, &st)?;
-            let tl = eng.timeline();
-            for s in &tl.snapshots {
-                let marker = if s.step == tl.current_step { "*" } else { " " };
-                println!(
-                    "{marker} #{:<3} (+{} ~{} -{}, {}ms)  {}",
-                    s.step,
-                    s.diff.added.len(),
-                    s.diff.modified.len(),
-                    s.diff.deleted.len(),
-                    s.duration_ms,
-                    s.label
-                );
-            }
+            print_timeline(&eng);
         }
         Commands::Diff { from, to, bytes } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
             let eng = SnapshotEngine::open_or_init(&wd, &st)?;
-            let cur = eng.timeline().current_step;
-            let to_step = to.unwrap_or(cur);
-            let from_step = from.unwrap_or_else(|| to_step.saturating_sub(1));
-            let diffs = eng.diff(from_step, to_step, bytes)?;
-            if diffs.is_empty() {
-                println!("(no changes between step #{from_step} and #{to_step})");
-                return Ok(());
-            }
-            for d in diffs {
-                println!("=== [{}] {} ===", d.status, d.path);
-                match d.content {
-                    DiffContent::Text(t) => print!("{t}"),
-                    DiffContent::MetadataOnly(m) => println!("  {m}"),
-                    DiffContent::Bytes {
-                        old_len,
-                        new_len,
-                        total_differing_bytes,
-                        hunks,
-                    } => {
-                        println!(
-                            "  binary/byte diff: {old_len}B -> {new_len}B ({total_differing_bytes} bytes differ, showing {} hunks)",
-                            hunks.len()
-                        );
-                        for h in hunks {
-                            println!(
-                                "  @0x{:08x}: old={:02x?}  new={:02x?}",
-                                h.offset, h.old_bytes, h.new_bytes
-                            );
-                        }
-                    }
-                }
-            }
+            print_diff(&eng, from, to, bytes)?;
         }
         Commands::Rewind { step } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
@@ -215,7 +499,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
         enabled: true,
     };
 
-    // Quick probe for nested sandbox
     let (mut probe, _) = build_shell_command("echo probe-ok", work, &cfg);
     let probe_out = probe.output().await?;
     if !probe_out.status.success() {
@@ -230,7 +513,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     assert_eq!(String::from_utf8_lossy(&probe_out.stdout).trim(), "probe-ok");
     println!("[PASS] Law 2.0: (allow default) runs normal commands freely");
 
-    // Red Line 1: Cannot kill parent process (zoe itself)
     let my_pid = std::process::id();
     let (mut kill_cmd, _) = build_shell_command(&format!("kill -0 {my_pid}"), work, &cfg);
     let kill_out = kill_cmd.output().await?;
@@ -240,7 +522,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     );
     println!("[PASS] Law 2.1 (Red Line 1): Cannot signal/kill outside process (PID {my_pid})");
 
-    // Red Line 2: Cannot exec sudo
     let (mut sudo_cmd, _) = build_shell_command("/usr/bin/sudo -V", work, &cfg);
     let sudo_out = sudo_cmd.output().await?;
     assert!(
@@ -249,7 +530,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     );
     println!("[PASS] Law 2.2 (Red Line 2): Privilege escalation (/usr/bin/sudo) blocked");
 
-    // Red Line 3: Cannot write or delete inside snapshot store
     let poison = store.join("poison.txt");
     let (mut write_cmd, _) =
         build_shell_command(&format!("touch '{}'", poison.display()), work, &cfg);
@@ -260,7 +540,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     );
     println!("[PASS] Law 2.3 (Red Line 3): Snapshot store write-protected from agent");
 
-    // Red Line 4: Direct external IP connection (bypassing proxy) is blocked by kernel
     let (mut direct_cmd, _) = build_shell_command(
         "curl --noproxy '*' -sS --max-time 3 https://1.1.1.1/",
         work,
@@ -273,7 +552,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     );
     println!("[PASS] Law 2.4 (Red Line 4): Direct external IP blocked (must use MITM proxy)");
 
-    // End-to-end MITM: POST through proxy is intercepted & denied with 403!
     let (mut post_cmd, _) = build_shell_command(
         "curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'test=1' https://example.com/",
         work,
@@ -285,7 +563,6 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
     assert!(hits.load(Ordering::SeqCst) >= 1, "Expected approver callback to fire");
     println!("[PASS] Law 3 E2E: Sandboxed `curl -X POST https://example.com/` intercepted -> 403");
 
-    // End-to-end MITM: GET through proxy transparently succeeds!
     let (mut get_cmd, _) = build_shell_command(
         "curl -sS -o /dev/null -w '%{http_code}' https://example.com/",
         work,
