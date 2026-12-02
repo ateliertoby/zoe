@@ -52,7 +52,7 @@ compact_at_tokens = 300000     # ask the model to wrap up, then auto-compact aft
 compact_buffer_tokens = 50000  # hard ceiling = at + buffer: compact immediately mid-turn
 
 [cache]
-keepwarm_secs = 240            # idle prompt-cache keepwarm interval (0 = off)
+keepwarm_secs = 0              # opt-in idle keepwarm (e.g. 240 for Anthropic 5m TTL; 0 = off for Gemini implicit cache)
 
 [models.gemini]
 provider = "gemini"
@@ -92,7 +92,7 @@ model = "anthropic/claude-sonnet-4"
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
 - **Fail-fast Network Guard**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Add the host to `[guard].allow_hosts` to permit it.
 - **Harness auto-compact**: Past `compact_at_tokens` the model is told to finish its current step, then the context is compacted into a handoff note (original goal & why, decisions & constraints, current state & files, exact next step) after the turn. Hitting the hard ceiling compacts mid-turn and the turn continues. Shown as a foldable `auto-compacted context` divider; `/compact` and `/clear` work as before.
-- **Idle cache keepwarm**: While idle, zoe re-sends the context prefix with a tiny 16-token ping every `keepwarm_secs` to keep the provider's prompt cache warm. There is no time cap; it stops only when a ping shows the cache already cold (zero cached tokens) or after 2 consecutive errors, and resumes after your next turn. The header shows a `warm` / `cold` pill.
+- **Idle cache keepwarm (opt-in)**: Set `[cache] keepwarm_secs = 240` for fixed-TTL providers (such as Anthropic's 5-minute prompt cache) to re-send the exact context prefix while idle without mutating session history. Off (`0`) by default since providers like Gemini 4 use server-managed implicit RAM caching where keep-alive pings do not guarantee retention. There is no time cap; when enabled it stops only if a ping observes zero cached tokens or after 2 consecutive errors, and resumes after your next turn.
 
 ## Instructions (`AGENTS.md`)
 
