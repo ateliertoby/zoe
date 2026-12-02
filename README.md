@@ -77,7 +77,23 @@ model = "anthropic/claude-sonnet-4"
 
 ## TUI Controls
 
-- **Reading-first scroll**: Streaming anchors at the start of the active turn and never yanks your viewport to the bottom. Use mouse wheel, `PgUp`/`PgDn`, or `End` to jump down.
-- **Folded thinking & tool calls**: Click any `▸ Thinking` / `▸ Bash` header with the mouse, or press `Ctrl+O` (toggle latest), `Ctrl+T` (toggle all), or `Esc` to enter Browse mode (`↑/↓` + `Enter`/`Space`).
+- **Reading-first scroll**: Streaming anchors at the start of the active turn and never yanks your viewport to the bottom. Use mouse wheel, `PgUp`/`PgDn`, or `End` in Browse mode to jump down.
+- **Drag-to-copy & click-to-fold**: Drag across conversation text to highlight and copy automatically (`pbcopy` / `wl-copy` / `xclip`, with OSC 52 fallback over SSH). Click any `▸ Thinking` / `▸ Bash` header (or press `Ctrl+O` / `Ctrl+T` / `Esc` Browse mode) to toggle folded blocks.
+- **Multi-line & CJK input**: Bracketed paste keeps multi-line pastes in the prompt box; `Shift+Enter`, `Option+Enter`, or `Ctrl+J` inserts a newline. Wide characters (CJK/emoji) wrap and track the cursor accurately.
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
 - **Inline Network Guard**: When a command sends an irreversible `POST`/`DELETE`/`git push`, press `a` (allow once), `s` (allow host this session), or `d` (deny).
+
+## Instructions (`AGENTS.md`)
+
+`zoe` loads instructions from two explicit files only (no hidden memory injection or background hooks):
+1. `~/.config/zoe/AGENTS.md` — personal cross-project preferences (local only).
+2. `<repo>/AGENTS.md` — project-specific conventions (checked into git).
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
