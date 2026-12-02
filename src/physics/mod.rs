@@ -1,0 +1,104 @@
+pub mod proxy;
+pub mod sandbox;
+pub mod snapshot;
+
+use anyhow::Result;
+use proxy::{ApprovalCallback, MitmProxy};
+use sandbox::{SandboxBackend, SandboxConfig, build_shell_command};
+use snapshot::{Snapshot, SnapshotEngine};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub backend: SandboxBackend,
+    pub step: usize,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+    pub snapshot_ms: u128,
+}
+
+/// Unified runtime composing the three OS physics laws:
+/// - Law 1 (Disk): Per-command APFS CoW snapshot + diff + rewind
+/// - Law 2 (Process): `(allow default)` sandbox + 4 physical red lines
+/// - Law 3 (Network): Local MITM HTTP/HTTPS guard (GET allow, mutating ask)
+pub struct PhysicsRuntime {
+    workdir: PathBuf,
+    snapshots: SnapshotEngine,
+    proxy: MitmProxy,
+    sandbox_enabled: bool,
+}
+
+impl PhysicsRuntime {
+    pub async fn start(
+        workdir: impl AsRef<Path>,
+        store_dir: impl AsRef<Path>,
+        sandbox_enabled: bool,
+        approver: ApprovalCallback,
+    ) -> Result<Self> {
+        let workdir = std::fs::canonicalize(workdir.as_ref())?;
+        let snapshots = SnapshotEngine::open_or_init(&workdir, store_dir.as_ref())?;
+        let ca_path = snapshots.store_dir().join("ca.pem");
+        let proxy = MitmProxy::start(ca_path, approver).await?;
+
+        Ok(Self {
+            workdir,
+            snapshots,
+            proxy,
+            sandbox_enabled,
+        })
+    }
+
+    pub fn snapshots(&self) -> &SnapshotEngine {
+        &self.snapshots
+    }
+
+    pub fn snapshots_mut(&mut self) -> &mut SnapshotEngine {
+        &mut self.snapshots
+    }
+
+    pub fn proxy_port(&self) -> u16 {
+        self.proxy.port()
+    }
+
+    pub fn ca_cert_path(&self) -> &Path {
+        self.proxy.ca_cert_path()
+    }
+
+    /// Execute one shell command under all 3 physics laws and record its post-command snapshot.
+    pub async fn run_command(&mut self, shell_cmd: &str) -> Result<RunOutcome> {
+        let sandbox_cfg = SandboxConfig {
+            protected_write_paths: vec![self.snapshots.store_dir().to_path_buf()],
+            proxy_port: Some(self.proxy.port()),
+            ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
+            enabled: self.sandbox_enabled,
+        };
+
+        let (mut cmd, backend) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = cmd.output().await?;
+        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+        let snap: &Snapshot = self.snapshots.capture(shell_cmd)?;
+        Ok(RunOutcome {
+            exit_code,
+            stdout,
+            stderr,
+            backend,
+            step: snap.step,
+            added: snap.diff.added.clone(),
+            modified: snap.diff.modified.clone(),
+            deleted: snap.diff.deleted.clone(),
+            snapshot_ms: snap.duration_ms,
+        })
+    }
+}
