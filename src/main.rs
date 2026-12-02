@@ -2,13 +2,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use zoe::agent::{Agent, AgentEvent};
-use zoe::config::{ModelOverrides, ProviderKind, load_file_config, resolve_model};
+use zoe::config::{
+    FileConfig, ModelOverrides, ProviderKind, default_config_path, load_file_config, resolve_model,
+};
 use zoe::physics::PhysicsRuntime;
-use zoe::physics::proxy::{ApprovalCallback, Decision, MitmProxy, OutboundRequest, terminal_approver};
+use zoe::physics::proxy::MitmProxy;
 use zoe::physics::sandbox::{SandboxConfig, build_shell_command};
 use zoe::physics::snapshot::{DiffContent, SnapshotEngine};
 use zoe::provider::build_provider;
@@ -194,12 +194,8 @@ fn sessions_dir(workdir: &Path) -> PathBuf {
     workdir.join(".zoe").join("sessions")
 }
 
-async fn init_agent(
-    workdir: &Path,
-    store: &Path,
-    flags: &AgentFlags,
-    approver: ApprovalCallback,
-) -> Result<Agent> {
+/// Build the agent from config + flags. Returns the loaded config for frontend settings.
+async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<(Agent, FileConfig)> {
     let file_cfg = load_file_config(None)?;
     let overrides = ModelOverrides {
         model: flags.model.clone(),
@@ -224,16 +220,21 @@ async fn init_agent(
         None => Session::create(&sdir, workdir, &resolved.model)?,
     };
 
-    let physics = PhysicsRuntime::start_with_allow_hosts(
+    let physics = PhysicsRuntime::start_with_guard(
         workdir,
         store,
         !flags.no_sandbox,
         &file_cfg.guard.allow_hosts,
-        approver,
+        default_config_path(),
     )
     .await?;
 
-    Ok(Agent::new(workdir.to_path_buf(), provider, session, physics))
+    let mut agent = Agent::new(workdir.to_path_buf(), provider, session, physics);
+    agent.set_context_limits(
+        file_cfg.context.compact_at_tokens,
+        file_cfg.context.compact_buffer_tokens,
+    );
+    Ok((agent, file_cfg))
 }
 
 async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> Result<()> {
@@ -312,6 +313,17 @@ async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> R
                 AgentEvent::QuotaInfo(q) => {
                     eprintln!("\x1b[2m[{q}]\x1b[0m");
                 }
+                AgentEvent::Compacted { summary, auto } => {
+                    if in_text {
+                        println!();
+                        in_text = false;
+                    }
+                    let how = if auto { "auto-compacted" } else { "compacted" };
+                    eprintln!(
+                        "\x1b[35m─── {how} context ({} chars) ───\x1b[0m",
+                        summary.chars().count()
+                    );
+                }
                 AgentEvent::TurnFinished => {
                     if in_thinking {
                         eprintln!("\x1b[0m");
@@ -382,7 +394,7 @@ fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, byte
 }
 
 async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
-    let mut agent = init_agent(workdir, store, &flags, terminal_approver()).await?;
+    let (mut agent, _) = init_agent(workdir, store, &flags).await?;
     eprintln!(
         "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
         agent.model_name(),
@@ -459,10 +471,9 @@ async fn main() -> Result<()> {
             if flags.plain {
                 run_chat_plain(&wd, &st, flags).await?;
             } else {
-                let (approver, guard_rx) = zoe::tui::tui_approver();
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
-                let agent = init_agent(&wd, &st, &flags, approver).await?;
+                let (agent, file_cfg) = init_agent(&wd, &st, &flags).await?;
                 // Active profile for live `/effort` re-resolution: explicit `-m`, else the
                 // built-in preset matching `--provider`, else config default / auto-detect.
                 let profile = flags.model.clone().or_else(|| {
@@ -479,7 +490,7 @@ async fn main() -> Result<()> {
                     profile,
                     wd.display().to_string(),
                     sandbox_active,
-                    guard_rx,
+                    file_cfg.cache.keepwarm_secs,
                 )
                 .await?;
             }
@@ -491,7 +502,7 @@ async fn main() -> Result<()> {
                 bail!("prompt cannot be empty");
             }
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let mut agent = init_agent(&wd, &st, &flags, terminal_approver()).await?;
+            let (mut agent, _) = init_agent(&wd, &st, &flags).await?;
             run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
         }
         Commands::Auth { action } => match action {
@@ -547,7 +558,17 @@ async fn main() -> Result<()> {
         }
         Commands::Run { no_sandbox, cmd } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let mut rt = PhysicsRuntime::start(&wd, &st, !no_sandbox, terminal_approver()).await?;
+            let allow_hosts = load_file_config(None)
+                .map(|c| c.guard.allow_hosts)
+                .unwrap_or_default();
+            let mut rt = PhysicsRuntime::start_with_guard(
+                &wd,
+                &st,
+                !no_sandbox,
+                &allow_hosts,
+                default_config_path(),
+            )
+            .await?;
             let out = rt.run_command(&cmd).await?;
             if !out.stdout.is_empty() {
                 print!("{}", out.stdout);
@@ -665,15 +686,10 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
     assert_eq!(std::fs::read(work.join("blob.bin"))?, vec![0x01, 0x02, 0x03, 0x04]);
     println!("[PASS] Law 1 (Disk): APFS clonefile snapshot, byte diff & instant rewind");
 
-    // --- Law 3: Network (MITM Proxy GET allow vs POST deny) ---
+    // --- Law 3: Network (MITM Proxy GET allow vs POST fail-fast 403) ---
     let ca_path = store.join("ca.pem");
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_c = Arc::clone(&hits);
-    let approver: ApprovalCallback = Arc::new(move |_req: OutboundRequest| {
-        hits_c.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Decision::Deny })
-    });
-    let proxy = MitmProxy::start(ca_path.clone(), approver).await?;
+    // Empty allow list and no config hot-reload: the probe must not depend on operator config.
+    let proxy = MitmProxy::start(ca_path.clone(), &[], None).await?;
     println!(
         "[PASS] Law 3 (Network): Local MITM proxy listening on 127.0.0.1:{}",
         proxy.port()
@@ -788,15 +804,21 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
     }
 
     let (mut post_cmd, _) = build_shell_command(
-        "curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'test=1' https://example.com/",
+        "curl -sS -w '\n%{http_code}' -X POST -d 'test=1' https://example.com/",
         work,
         &cfg,
     );
     let post_out = post_cmd.output().await?;
-    let code = String::from_utf8_lossy(&post_out.stdout).trim().to_string();
-    assert_eq!(code, "403", "Expected MITM proxy to return 403 on denied POST, got: {code}");
-    assert!(hits.load(Ordering::SeqCst) >= 1, "Expected approver callback to fire");
-    println!("[PASS] Law 3 E2E: Sandboxed `curl -X POST https://example.com/` intercepted -> 403");
+    let post_body = String::from_utf8_lossy(&post_out.stdout).trim().to_string();
+    assert!(
+        post_body.ends_with("403"),
+        "Expected MITM proxy to return 403 on unapproved POST, got: {post_body}"
+    );
+    assert!(
+        post_body.contains("[zoe-guard] Blocked irreversible outbound request: POST https://example.com/"),
+        "Expected actionable [zoe-guard] 403 body, got: {post_body}"
+    );
+    println!("[PASS] Law 3 E2E: Sandboxed `curl -X POST https://example.com/` failed fast -> 403 (no prompt)");
 
     let (mut get_cmd, _) = build_shell_command(
         "curl -sS -o /dev/null -w '%{http_code}' https://example.com/",

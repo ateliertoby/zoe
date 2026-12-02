@@ -7,9 +7,8 @@ use crate::config::{
     FileConfig, available_profile_names, default_config_path, load_file_config,
     overrides_for_profile, resolve_model,
 };
-use crate::provider::{LlmProvider, build_provider};
+use crate::provider::{LlmProvider, Usage, build_provider};
 use crate::session::BoundaryKind;
-use crate::physics::proxy::{ApprovalCallback, Decision, OutboundRequest};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use anyhow::Result;
 use crossterm::event::{
@@ -24,10 +23,11 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::{AppState, FocusMode, Overlay, PendingGuard, RewindModal};
+use state::{AppState, FocusMode, KeepwarmState, Overlay, RewindModal};
 use std::io;
-use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 enum WorkerCmd {
     SendTurn(String),
@@ -67,6 +67,87 @@ enum WorkerEvent {
     ReviewDone(Result<(String, String), String>),
     ContextCleared(Result<(), String>),
     Compacted(Result<String, String>),
+    /// Keepwarm status change, with the ping's usage when one was just sent.
+    Keepwarm(KeepwarmState, Option<Usage>),
+}
+
+/// Pause keepwarm after this many consecutive ping failures.
+const KEEPWARM_MAX_ERRORS: u32 = 2;
+
+/// Idle prompt-cache keepwarm bookkeeping owned by the TUI worker.
+///
+/// There is deliberately no maximum duration: pings continue for as long as zoe is open and
+/// stop only once a ping proves the cache already cold (paying full-input price to re-warm a
+/// cold cache would defeat the purpose) or the provider is repeatedly unreachable.
+struct Keepwarm {
+    interval: Option<Duration>,
+    armed: bool,
+    errors: u32,
+    deadline: Instant,
+}
+
+impl Keepwarm {
+    fn new(secs: u64) -> Self {
+        let interval = (secs > 0).then(|| Duration::from_secs(secs));
+        Self {
+            interval,
+            armed: false,
+            errors: 0,
+            deadline: Instant::now(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.interval.is_some()
+    }
+
+    /// Restart the idle countdown (after any worker command completes).
+    fn reset_timer(&mut self) {
+        if let Some(iv) = self.interval {
+            self.deadline = Instant::now() + iv;
+        }
+    }
+
+    /// A normal turn just sent the full context: the cache is warm, keep it that way.
+    fn arm(&mut self) -> Option<KeepwarmState> {
+        self.enabled().then(|| {
+            self.armed = true;
+            self.errors = 0;
+            KeepwarmState::Warm
+        })
+    }
+
+    /// The context changed without being sent (`/clear`, `/compact`, model switch): wait for
+    /// the next user turn to warm it.
+    fn pause(&mut self) -> Option<KeepwarmState> {
+        self.enabled().then(|| {
+            self.armed = false;
+            KeepwarmState::Off
+        })
+    }
+
+    /// Fold a ping result into the state; returns the status to display.
+    fn on_ping(&mut self, res: &Result<Usage>) -> KeepwarmState {
+        match res {
+            Ok(u) if u.cached_tokens > 0 => {
+                self.errors = 0;
+                KeepwarmState::Warm
+            }
+            Ok(_) => {
+                self.armed = false;
+                KeepwarmState::Cold
+            }
+            Err(_) => {
+                self.errors += 1;
+                if self.errors >= KEEPWARM_MAX_ERRORS {
+                    self.armed = false;
+                    KeepwarmState::Cold
+                } else {
+                    KeepwarmState::Warm
+                }
+            }
+        }
+    }
 }
 
 const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -110,22 +191,6 @@ async fn run_review_cmd(agent: &mut Agent, profile: Option<String>) -> Result<(S
     Ok((label, review))
 }
 
-/// Build an `ApprovalCallback` that forwards outbound guard requests into the TUI event loop.
-pub fn tui_approver() -> (ApprovalCallback, mpsc::UnboundedReceiver<PendingGuard>) {
-    let (tx, rx) = mpsc::unbounded_channel::<PendingGuard>();
-    let cb: ApprovalCallback = Arc::new(move |request: OutboundRequest| {
-        let tx = tx.clone();
-        Box::pin(async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(PendingGuard { request, reply: reply_tx }).is_err() {
-                return Decision::Deny;
-            }
-            reply_rx.await.unwrap_or(Decision::Deny)
-        })
-    });
-    (cb, rx)
-}
-
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -165,7 +230,7 @@ pub async fn run_tui(
     profile: Option<String>,
     workdir: String,
     sandbox_active: bool,
-    mut guard_rx: mpsc::UnboundedReceiver<PendingGuard>,
+    keepwarm_secs: u64,
 ) -> Result<()> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
@@ -184,7 +249,29 @@ pub async fn run_tui(
     tokio::spawn(async move {
         let mut agent = agent;
         let mut profile = profile;
-        while let Some(cmd) = cmd_rx.recv().await {
+        let mut keepwarm = Keepwarm::new(keepwarm_secs);
+        loop {
+            // The worker runs one command at a time, so a keepwarm tick can only fire while
+            // idle (no turn, compaction, or review in flight).
+            let cmd = tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(keepwarm.deadline),
+                    if keepwarm.enabled() && keepwarm.armed => {
+                    if agent.session().context_messages().is_empty() {
+                        keepwarm.armed = false;
+                        continue;
+                    }
+                    let res = agent.keepwarm_ping().await;
+                    let ks = keepwarm.on_ping(&res);
+                    let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, res.ok()));
+                    keepwarm.reset_timer();
+                    continue;
+                }
+            };
+            let mut keepwarm_change: Option<KeepwarmState> = None;
             match cmd {
                 WorkerCmd::SendTurn(prompt) => {
                     let (atx, mut arx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -196,8 +283,16 @@ pub async fn run_tui(
                     });
                     let res = agent.send_turn(&prompt, atx).await;
                     let _ = fwd.await;
-                    if let Err(e) = res {
-                        let _ = ev_tx.send(WorkerEvent::TurnError(format!("{e:#}")));
+                    match res {
+                        // An end-of-turn auto-compact leaves a context that was never sent
+                        // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
+                        Ok(()) if agent.last_input_tokens() > 0 => {
+                            keepwarm_change = keepwarm.arm()
+                        }
+                        Ok(()) => keepwarm_change = keepwarm.pause(),
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::TurnError(format!("{e:#}")));
+                        }
                     }
                 }
                 WorkerCmd::LoadTimeline => {
@@ -247,6 +342,8 @@ pub async fn run_tui(
                         Ok(p) => {
                             agent.set_provider(p);
                             profile = Some(name.clone());
+                            // Prompt caches are per model: the old cache cannot be kept warm.
+                            keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
@@ -269,6 +366,7 @@ pub async fn run_tui(
                     let ev = match build_for_profile(profile.as_deref(), Some(level.clone())) {
                         Ok(p) => {
                             agent.set_provider(p);
+                            keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
@@ -295,6 +393,9 @@ pub async fn run_tui(
                 }
                 WorkerCmd::ClearContext => {
                     let res = agent.clear_context().map_err(|e| format!("{e:#}"));
+                    if res.is_ok() {
+                        keepwarm_change = keepwarm.pause();
+                    }
                     let _ = ev_tx.send(WorkerEvent::ContextCleared(res));
                 }
                 WorkerCmd::CompactContext(focus) => {
@@ -302,9 +403,16 @@ pub async fn run_tui(
                         .compact_context(focus.as_deref())
                         .await
                         .map_err(|e| format!("{e:#}"));
+                    if res.is_ok() {
+                        keepwarm_change = keepwarm.pause();
+                    }
                     let _ = ev_tx.send(WorkerEvent::Compacted(res));
                 }
             }
+            if let Some(ks) = keepwarm_change {
+                let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None));
+            }
+            keepwarm.reset_timer();
         }
     });
 
@@ -323,11 +431,6 @@ pub async fn run_tui(
         }
 
         tokio::select! {
-            maybe_guard = guard_rx.recv() => {
-                if let Some(pending) = maybe_guard {
-                    state.enqueue_guard(pending);
-                }
-            }
             maybe_wev = ev_rx.recv() => {
                 if let Some(wev) = maybe_wev {
                     handle_worker_event(&mut state, wev, &cmd_tx);
@@ -428,6 +531,13 @@ fn handle_worker_event(
                     state.set_status_notice("context compacted (Ctrl+O to view summary)");
                 }
                 Err(e) => state.push_notice(format!("[compact error] {e}"), true),
+            }
+        }
+        WorkerEvent::Keepwarm(ks, usage) => {
+            state.keepwarm = ks;
+            if let Some(u) = usage.filter(|u| u.input_tokens > 0) {
+                state.last_input_tokens = u.input_tokens;
+                state.last_cached_tokens = u.cached_tokens;
             }
         }
     }
@@ -538,22 +648,7 @@ fn handle_key(
         return;
     }
 
-    // 1. Active Guard Overlay has absolute priority
-    if matches!(state.overlay, Overlay::Guard(_)) {
-        match key.code {
-            KeyCode::Char('a') | KeyCode::Char('y') => {
-                state.resolve_active_guard(Decision::AllowOnce)
-            }
-            KeyCode::Char('s') => state.resolve_active_guard(Decision::AllowHostSession),
-            KeyCode::Char('d') | KeyCode::Char('n') | KeyCode::Esc => {
-                state.resolve_active_guard(Decision::Deny)
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    // 2. Active Rewind Modal
+    // 1. Active Rewind Modal
     if let Overlay::Rewind(ref mut modal) = state.overlay {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -592,7 +687,7 @@ fn handle_key(
         return;
     }
 
-    // 3. Global shortcuts available in both Input & Browse modes
+    // 2. Global shortcuts available in both Input & Browse modes
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('o') => {
@@ -624,7 +719,7 @@ fn handle_key(
         _ => {}
     }
 
-    // 4. Mode-specific keys
+    // 3. Mode-specific keys
     match state.focus {
         FocusMode::Browse => match key.code {
             KeyCode::Esc | KeyCode::Char('i') => {
@@ -785,7 +880,39 @@ fn request_modal_diff(modal: &RewindModal, cmd_tx: &mpsc::UnboundedSender<Worker
 
 #[cfg(test)]
 mod tests {
-    use super::slash_arg;
+    use super::{Keepwarm, KeepwarmState, Usage, slash_arg};
+
+    #[test]
+    fn keepwarm_pauses_on_cold_cache_and_after_two_errors() {
+        let warm = || Ok(Usage { input_tokens: 10_000, output_tokens: 1, cached_tokens: 9_000 });
+        let mut kw = Keepwarm::new(240);
+        assert!(kw.enabled() && !kw.armed, "off until the first turn finishes");
+        assert_eq!(kw.arm(), Some(KeepwarmState::Warm));
+        assert_eq!(kw.on_ping(&warm()), KeepwarmState::Warm);
+        assert!(kw.armed);
+
+        // A ping with zero cache hits proves the cache cold: stop paying full input price.
+        let cold = Ok(Usage { input_tokens: 10_000, output_tokens: 1, cached_tokens: 0 });
+        assert_eq!(kw.on_ping(&cold), KeepwarmState::Cold);
+        assert!(!kw.armed);
+
+        // Errors: one is tolerated, two consecutive pause; a successful turn re-arms.
+        kw.arm();
+        assert_eq!(kw.on_ping(&Err(anyhow::anyhow!("net"))), KeepwarmState::Warm);
+        assert!(kw.armed);
+        assert_eq!(kw.on_ping(&Err(anyhow::anyhow!("net"))), KeepwarmState::Cold);
+        assert!(!kw.armed);
+        kw.arm();
+        assert_eq!(kw.errors, 0);
+        assert_eq!(kw.pause(), Some(KeepwarmState::Off));
+        assert!(!kw.armed);
+
+        // keepwarm_secs = 0 disables everything.
+        let mut off = Keepwarm::new(0);
+        assert!(!off.enabled());
+        assert_eq!(off.arm(), None);
+        assert!(!off.armed);
+    }
 
     #[test]
     fn slash_arg_parses_command_and_optional_argument() {

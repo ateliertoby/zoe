@@ -1,4 +1,6 @@
-use super::state::{AppState, Block, FocusMode, InputLayout, Overlay, compute_input_layout};
+use super::state::{
+    AppState, Block, FocusMode, InputLayout, KeepwarmState, Overlay, compute_input_layout,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -36,7 +38,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     match &state.overlay {
         Overlay::None => {}
-        Overlay::Guard(g) => draw_guard_overlay(frame, area, g),
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
     }
 }
@@ -69,6 +70,10 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(Color::Cyan),
         ));
     }
+    if let Some(pill) = keepwarm_pill(state.keepwarm) {
+        spans.push(Span::raw(" "));
+        spans.push(pill);
+    }
     spans.push(Span::raw("  "));
     spans.push(shield);
     if let Some(q) = state.quota_info.as_deref() {
@@ -78,6 +83,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Compact prompt-cache keepwarm indicator: green `warm`, yellow `cold`, nothing when off.
+fn keepwarm_pill(state: KeepwarmState) -> Option<Span<'static>> {
+    let (label, color) = match state {
+        KeepwarmState::Off => return None,
+        KeepwarmState::Warm => (" warm ", Color::Green),
+        KeepwarmState::Cold => (" cold ", Color::Yellow),
+    };
+    Some(Span::styled(
+        label,
+        Style::default().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD),
+    ))
 }
 
 fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -433,75 +451,6 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLay
         let cy = (area.y + 1 + layout.cursor_row_in_view).min(area.y + area.height.saturating_sub(2));
         frame.set_cursor_position((cx, cy));
     }
-}
-
-fn draw_guard_overlay(frame: &mut Frame, area: Rect, g: &super::state::PendingGuard) {
-    let popup = centered_rect(80, 45, area);
-    frame.render_widget(Clear, popup);
-
-    let tag = if g.request.is_git_push {
-        "GIT PUSH"
-    } else {
-        g.request.method.as_str()
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!("  {tag}  {}", g.request.display_url()),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    if let Some(ct) = &g.request.content_type {
-        lines.push(Line::from(format!(
-            "  Content-Type: {ct} ({} bytes)",
-            g.request.body_len
-        )));
-    } else {
-        lines.push(Line::from(format!("  Body: {} bytes", g.request.body_len)));
-    }
-    if !g.request.body_preview.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Payload preview:",
-            Style::default().fg(Color::DarkGray),
-        )));
-        for l in g.request.body_preview.lines().take(6) {
-            lines.push(Line::from(format!("  {l}")));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  [a] Allow once   ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "[s] Allow host this session   ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "[d / Esc] Deny",
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-
-    let widget = Paragraph::new(lines)
-        .block(
-            RBlock::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" [zoe-guard] Irreversible Outbound Request "),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(widget, popup);
 }
 
 fn draw_rewind_overlay(frame: &mut Frame, area: Rect, r: &super::state::RewindModal) {
