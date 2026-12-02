@@ -1,0 +1,568 @@
+use super::state::{AppState, Block, FocusMode, Overlay};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block as RBlock, Borders, Clear, Paragraph, Wrap};
+
+/// Visual line paired with the conversation block index (if clickable/toggleable).
+struct VisualLine<'a> {
+    line: Line<'a>,
+    clickable_block: Option<usize>,
+}
+
+pub fn draw(frame: &mut Frame, state: &mut AppState) {
+    let area = frame.area();
+    let input_lines = state.input.lines().count().clamp(1, 5) as u16;
+    let input_height = input_lines + 2;
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),            // Header
+            Constraint::Min(5),               // Conversation viewport
+            Constraint::Length(1),            // Status / scroll hint line
+            Constraint::Length(input_height), // Input box
+        ])
+        .split(area);
+
+    draw_header(frame, chunks[0], state);
+    draw_conversation(frame, chunks[1], state);
+    draw_status_bar(frame, chunks[2], state);
+    draw_input(frame, chunks[3], state);
+
+    match &state.overlay {
+        Overlay::None => {}
+        Overlay::Guard(g) => draw_guard_overlay(frame, area, g),
+        Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
+    let shield = if state.sandbox_active {
+        Span::styled("shield:on", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("shield:off", Style::default().fg(Color::Yellow))
+    };
+    let tok = if state.total_usage.input_tokens > 0 || state.total_usage.output_tokens > 0 {
+        format!(
+            "  tok:{}/{}",
+            state.total_usage.input_tokens, state.total_usage.output_tokens
+        )
+    } else {
+        String::new()
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            " zoe ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("  {}  ", state.model)),
+        shield,
+        Span::styled(
+            format!("  proxy:127.0.0.1:{}{tok}", state.proxy_port),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    let width = area.width.saturating_sub(2).max(10) as usize;
+    let mut vlines: Vec<VisualLine> = Vec::new();
+    let mut block_start_lines: Vec<usize> = Vec::with_capacity(state.blocks.len());
+
+    if state.blocks.is_empty() {
+        vlines.push(VisualLine {
+            line: Line::from(Span::styled(
+                format!("Workspace: {}", state.workdir),
+                Style::default().fg(Color::DarkGray),
+            )),
+            clickable_block: None,
+        });
+        vlines.push(VisualLine {
+            line: Line::from(Span::styled(
+                "Type a message below. Thinking & tool outputs stay folded until you click or toggle them.",
+                Style::default().fg(Color::DarkGray),
+            )),
+            clickable_block: None,
+        });
+    }
+
+    for (idx, blk) in state.blocks.iter().enumerate() {
+        block_start_lines.push(vlines.len());
+        let is_selected = state.focus == FocusMode::Browse && state.selected_block == Some(idx);
+
+        match blk {
+            Block::User { text } => {
+                if !vlines.is_empty() {
+                    vlines.push(blank_line());
+                }
+                for (i, raw_line) in text.lines().enumerate() {
+                    let prefix = if i == 0 { "❯ " } else { "  " };
+                    for wrapped in wrap_text(raw_line, width.saturating_sub(2)) {
+                        vlines.push(VisualLine {
+                            line: Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(Color::Green)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    wrapped,
+                                    Style::default()
+                                        .fg(Color::White)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]),
+                            clickable_block: None,
+                        });
+                    }
+                }
+            }
+            Block::Thinking { text, expanded } => {
+                let arrow = if *expanded { "▾" } else { "▸" };
+                let chars = text.chars().count();
+                let hdr_style = if is_selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC)
+                };
+                vlines.push(VisualLine {
+                    line: Line::from(Span::styled(
+                        format!("{arrow} Thinking ({chars} chars)"),
+                        hdr_style,
+                    )),
+                    clickable_block: Some(idx),
+                });
+                if *expanded {
+                    for raw_line in text.lines() {
+                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                            vlines.push(VisualLine {
+                                line: Line::from(vec![
+                                    Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
+                                    Span::styled(wrapped, Style::default().fg(Color::Gray)),
+                                ]),
+                                clickable_block: Some(idx),
+                            });
+                        }
+                    }
+                }
+            }
+            Block::Tool {
+                name,
+                summary,
+                input,
+                output,
+                done,
+                is_error,
+                snapshot_step,
+                diff_summary,
+                expanded,
+                ..
+            } => {
+                let arrow = if *expanded { "▾" } else { "▸" };
+                let status_span = if !*done {
+                    Span::styled(" [running...]", Style::default().fg(Color::Yellow))
+                } else if *is_error {
+                    Span::styled(" [err]", Style::default().fg(Color::Red))
+                } else {
+                    Span::styled(" [ok]", Style::default().fg(Color::Green))
+                };
+                let snap_span = match (snapshot_step, diff_summary) {
+                    (Some(s), Some(d)) => Span::styled(
+                        format!(" snap #{s} ({d})"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    (Some(s), None) => {
+                        Span::styled(format!(" snap #{s}"), Style::default().fg(Color::DarkGray))
+                    }
+                    _ => Span::raw(""),
+                };
+                let name_style = if is_selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                };
+
+                vlines.push(VisualLine {
+                    line: Line::from(vec![
+                        Span::styled(format!("{arrow} {name}"), name_style),
+                        Span::raw(format!(" {summary}")),
+                        status_span,
+                        snap_span,
+                    ]),
+                    clickable_block: Some(idx),
+                });
+
+                if *expanded {
+                    for raw_line in input.lines().take(20) {
+                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                            vlines.push(VisualLine {
+                                line: Line::from(vec![
+                                    Span::styled("  in│ ", Style::default().fg(Color::Cyan)),
+                                    Span::styled(wrapped, Style::default().fg(Color::Gray)),
+                                ]),
+                                clickable_block: Some(idx),
+                            });
+                        }
+                    }
+                    if !output.is_empty() {
+                        for raw_line in output.lines().take(60) {
+                            for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                                vlines.push(VisualLine {
+                                    line: Line::from(vec![
+                                        Span::styled("  out│ ", Style::default().fg(Color::DarkGray)),
+                                        Span::raw(wrapped),
+                                    ]),
+                                    clickable_block: Some(idx),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Block::Assistant { text } => {
+                for raw_line in text.lines() {
+                    if raw_line.is_empty() {
+                        vlines.push(blank_line());
+                        continue;
+                    }
+                    for wrapped in wrap_text(raw_line, width) {
+                        vlines.push(VisualLine {
+                            line: Line::from(wrapped),
+                            clickable_block: None,
+                        });
+                    }
+                }
+            }
+            Block::Notice { text, is_error } => {
+                let color = if *is_error { Color::Red } else { Color::Yellow };
+                for wrapped in wrap_text(text, width) {
+                    vlines.push(VisualLine {
+                        line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
+                        clickable_block: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let viewport_height = area.height as usize;
+    let total_lines = vlines.len();
+    let scroll_top = state.resolve_scroll(total_lines, viewport_height, &block_start_lines);
+
+    let end = (scroll_top + viewport_height).min(total_lines);
+    let mut visible_lines: Vec<Line> = Vec::with_capacity(viewport_height);
+    state.visible_row_blocks.clear();
+
+    for vl in vlines.into_iter().skip(scroll_top).take(end - scroll_top) {
+        visible_lines.push(vl.line);
+        state.visible_row_blocks.push(vl.clickable_block);
+    }
+
+    let para = Paragraph::new(visible_lines).block(RBlock::default().borders(Borders::NONE));
+    frame.render_widget(para, area);
+}
+
+fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let below = state.lines_below_viewport();
+    let mut spans: Vec<Span> = Vec::new();
+
+    if state.streaming {
+        spans.push(Span::styled(
+            " ● streaming ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    } else if state.focus == FocusMode::Browse {
+        spans.push(Span::styled(
+            " BROWSE ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
+    if below > 0 {
+        spans.push(Span::styled(
+            format!("↓ {below} more lines [End/PgDn]  "),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let hints = match state.focus {
+        FocusMode::Input => {
+            "Enter:send  Ctrl+O:toggle latest  Ctrl+T:toggle all  Esc:browse  Ctrl+R:rewind  Ctrl+C:quit"
+        }
+        FocusMode::Browse => {
+            "↑/↓:select block  Enter/Space:toggle  PgUp/PgDn:scroll  End:bottom  Esc/i:input"
+        }
+    };
+    spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, state: &AppState) {
+    let border_style = match state.focus {
+        FocusMode::Input => Style::default().fg(Color::Cyan),
+        FocusMode::Browse => Style::default().fg(Color::DarkGray),
+    };
+    let title = if state.streaming {
+        " Prompt (waiting for turn...) "
+    } else {
+        " Prompt (/rewind · /expand · /collapse · /quit) "
+    };
+    let block = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title);
+
+    let para = Paragraph::new(state.input.as_str())
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(para, area);
+
+    if state.focus == FocusMode::Input && matches!(state.overlay, Overlay::None) {
+        let prefix = &state.input[..state.cursor_byte.min(state.input.len())];
+        let row = prefix.matches('\n').count() as u16;
+        let col = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .count() as u16;
+        let cx = (area.x + 1 + col).min(area.x + area.width.saturating_sub(2));
+        let cy = (area.y + 1 + row).min(area.y + area.height.saturating_sub(2));
+        frame.set_cursor_position((cx, cy));
+    }
+}
+
+fn draw_guard_overlay(frame: &mut Frame, area: Rect, g: &super::state::PendingGuard) {
+    let popup = centered_rect(80, 45, area);
+    frame.render_widget(Clear, popup);
+
+    let tag = if g.request.is_git_push {
+        "GIT PUSH"
+    } else {
+        g.request.method.as_str()
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("  {tag}  {}", g.request.display_url()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if let Some(ct) = &g.request.content_type {
+        lines.push(Line::from(format!(
+            "  Content-Type: {ct} ({} bytes)",
+            g.request.body_len
+        )));
+    } else {
+        lines.push(Line::from(format!("  Body: {} bytes", g.request.body_len)));
+    }
+    if !g.request.body_preview.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Payload preview:",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for l in g.request.body_preview.lines().take(6) {
+            lines.push(Line::from(format!("  {l}")));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "  [a] Allow once   ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "[s] Allow host this session   ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "[d / Esc] Deny",
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            RBlock::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" [zoe-guard] Irreversible Outbound Request "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, popup);
+}
+
+fn draw_rewind_overlay(frame: &mut Frame, area: Rect, r: &super::state::RewindModal) {
+    let popup = centered_rect(90, 80, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(
+            " Rewind Timeline — ↑/↓:select  b:{}  Enter:rewind  Esc:close ",
+            if r.byte_mode { "text diff" } else { "byte diff" }
+        ));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(inner);
+
+    let step_lines: Vec<Line> = r
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let cur = if row.is_current { "*" } else { " " };
+            let txt = format!(
+                "{cur} #{:<2} (+{} ~{} -{}) {}",
+                row.step, row.added, row.modified, row.deleted, row.label
+            );
+            let style = if idx == r.selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(txt, style))
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(step_lines).block(RBlock::default().borders(Borders::RIGHT).title(" Steps ")),
+        cols[0],
+    );
+
+    let diff_lines: Vec<Line> = r
+        .diff_lines
+        .iter()
+        .skip(r.diff_scroll)
+        .map(|l| {
+            let style = if l.starts_with('+') && !l.starts_with("+++") {
+                Style::default().fg(Color::Green)
+            } else if l.starts_with('-') && !l.starts_with("---") {
+                Style::default().fg(Color::Red)
+            } else if l.starts_with("===") || l.starts_with("@@") {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(l.as_str(), style))
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(diff_lines)
+            .block(RBlock::default().title(if r.byte_mode {
+                " Byte Diff "
+            } else {
+                " Diff "
+            }))
+            .wrap(Wrap { trim: false }),
+        cols[1],
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn blank_line<'a>() -> VisualLine<'a> {
+    VisualLine {
+        line: Line::from(""),
+        clickable_block: None,
+    }
+}
+
+fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || s.is_empty() {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for ch in s.chars() {
+        // Rough CJK/wide character width estimate (2 cols for non-ASCII wide ranges, 1 otherwise).
+        let w = char_display_width(ch);
+        if cur_w + w > max_width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += w;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}

@@ -62,9 +62,12 @@ struct AgentFlags {
     /// Resume a previous session (`latest` or session id)
     #[arg(long)]
     resume: Option<String>,
-    /// Show thinking/reasoning tokens live in CLI output
+    /// Show thinking/reasoning tokens live in plain CLI output
     #[arg(long)]
     show_thinking: bool,
+    /// Use plain line-by-line REPL instead of the full-screen TUI
+    #[arg(long)]
+    plain: bool,
     /// Disable OS process sandbox (for debugging / nested sandboxes)
     #[arg(long)]
     no_sandbox: bool,
@@ -129,7 +132,12 @@ fn sessions_dir(workdir: &Path) -> PathBuf {
     workdir.join(".zoe").join("sessions")
 }
 
-async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<Agent> {
+async fn init_agent(
+    workdir: &Path,
+    store: &Path,
+    flags: &AgentFlags,
+    approver: ApprovalCallback,
+) -> Result<Agent> {
     let file_cfg = load_file_config(None)?;
     let overrides = ModelOverrides {
         model: flags.model.clone(),
@@ -153,8 +161,7 @@ async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<
         None => Session::create(&sdir, workdir, &resolved.model)?,
     };
 
-    let physics =
-        PhysicsRuntime::start(workdir, store, !flags.no_sandbox, terminal_approver()).await?;
+    let physics = PhysicsRuntime::start(workdir, store, !flags.no_sandbox, approver).await?;
 
     Ok(Agent::new(workdir.to_path_buf(), provider, session, physics))
 }
@@ -301,8 +308,8 @@ fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, byte
     Ok(())
 }
 
-async fn run_chat(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
-    let mut agent = init_agent(workdir, store, &flags).await?;
+async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
+    let mut agent = init_agent(workdir, store, &flags, terminal_approver()).await?;
     eprintln!(
         "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
         agent.model_name(),
@@ -374,7 +381,14 @@ async fn main() -> Result<()> {
     match command {
         Commands::Chat(flags) => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            run_chat(&wd, &st, flags).await?;
+            if flags.plain {
+                run_chat_plain(&wd, &st, flags).await?;
+            } else {
+                let (approver, guard_rx) = zoe::tui::tui_approver();
+                let sandbox_active = !flags.no_sandbox && cfg!(target_os = "macos");
+                let agent = init_agent(&wd, &st, &flags, approver).await?;
+                zoe::tui::run_tui(agent, wd.display().to_string(), sandbox_active, guard_rx).await?;
+            }
         }
         Commands::Ask { flags, prompt } => {
             let prompt_text = prompt.join(" ");
@@ -382,7 +396,7 @@ async fn main() -> Result<()> {
                 bail!("prompt cannot be empty");
             }
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let mut agent = init_agent(&wd, &st, &flags).await?;
+            let mut agent = init_agent(&wd, &st, &flags, terminal_approver()).await?;
             run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
         }
         Commands::Sessions => {
