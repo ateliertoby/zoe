@@ -82,8 +82,13 @@ impl Message {
     }
 }
 
-/// Header of the user message that carries `.zoe/brief.md` after a seamless `/clear`.
-pub const CLEAR_BRIEF_HEADER: &str = "[Project brief (.zoe/brief.md) — seamless context reset]";
+/// Header of the user message that carries the seamless `/clear` handoff (`.zoe/brief.md`,
+/// a pointer to `.zoe/history.md`, and the verbatim recent conversation tail).
+pub const CLEAR_BRIEF_HEADER: &str =
+    "[Project brief (.zoe/brief.md) + recent conversation — seamless context reset]";
+
+/// Header of the user message that carries a `/compact` summary.
+pub const COMPACT_SUMMARY_HEADER: &str = "[Compacted conversation summary]";
 
 /// Kind of context boundary appended by `/clear` or `/compact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +342,7 @@ impl Session {
         let mut out = Vec::with_capacity(tail.len() + 1);
         match (b.kind, b.summary.as_deref()) {
             (BoundaryKind::Compact, summary) => out.push(Message::user_text(format!(
-                "[Compacted conversation summary]\n{}",
+                "{COMPACT_SUMMARY_HEADER}\n{}",
                 summary.unwrap_or_default()
             ))),
             (BoundaryKind::Clear, Some(brief)) => out.push(Message::user_text(format!(
@@ -493,9 +498,8 @@ mod tests {
         s.push_boundary(BoundaryKind::Clear, Some("## Current Goal & Why\nship".into()))
             .unwrap();
 
-        let brief_msg = Message::user_text(
-            "[Project brief (.zoe/brief.md) — seamless context reset]\n## Current Goal & Why\nship",
-        );
+        let brief_msg =
+            Message::user_text(format!("{CLEAR_BRIEF_HEADER}\n## Current Goal & Why\nship"));
         assert_eq!(s.context_messages(), vec![brief_msg.clone()]);
         s.push(Message::user_text("c")).unwrap();
         let expected = vec![brief_msg, Message::user_text("c")];

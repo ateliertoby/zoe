@@ -70,7 +70,7 @@ enum WorkerEvent {
         notice: String,
     },
     ReviewDone(Result<(String, String), String>),
-    /// `/clear` finished: `Ok(brief)` carries the brief the new context starts from.
+    /// `/clear` finished: `Ok(handoff)` carries the handoff the new context starts from.
     ContextCleared {
         res: Result<Option<String>, String>,
         blank: bool,
@@ -187,6 +187,10 @@ fn build_for_profile(
     build_provider(&resolved)
 }
 
+/// Verbatim recent exchanges carried by a seamless `/clear`, and their character budget.
+const CLEAR_TAIL_TURNS: usize = 3;
+const CLEAR_TAIL_MAX_CHARS: usize = 4000;
+
 /// Max time `/clear` and `/brief` wait for an in-flight background brief update.
 const BRIEF_WAIT: Duration = Duration::from_secs(90);
 
@@ -210,6 +214,26 @@ async fn ensure_brief(agent: &Agent, max_chars: usize) -> Result<Option<(String,
     let text = agent.generate_brief(&git, max_chars).await?;
     let written = brief::write_brief_atomic(agent.workdir(), &text, max_chars)?;
     Ok(Some((written, true)))
+}
+
+/// Regenerate `.zoe/history.md` from the full session timeline (deterministic, no LLM call).
+/// Returns whether the log is in place; failures surface only as a status-bar note.
+fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) -> bool {
+    let timeline = agent.session().timeline();
+    if timeline.is_empty() {
+        return false;
+    }
+    match brief::write_history_atomic(agent.workdir(), &timeline) {
+        Ok(()) => true,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = ev_tx.send(WorkerEvent::BriefStatus(format!(
+                "history update skipped: {}",
+                brief::truncate_chars(msg.lines().next().unwrap_or_default(), 80)
+            )));
+            false
+        }
+    }
 }
 
 /// Spawn the non-blocking end-of-turn brief rewrite. Tasks are chained so each one reads the
@@ -324,6 +348,8 @@ pub async fn run_tui(
         let mut profile = profile;
         let mut keepwarm = Keepwarm::new(keepwarm_secs);
         let mut brief_task: Option<tokio::task::JoinHandle<()>> = None;
+        // Startup / `--resume`: a resumed session gets a complete log from Turn 1 at once.
+        refresh_history(&agent, &ev_tx);
         loop {
             // The worker runs one command at a time, so a keepwarm tick can only fire while
             // idle (no turn, compaction, or review in flight).
@@ -368,6 +394,7 @@ pub async fn run_tui(
                     let turn_start = agent.session().messages().len();
                     let res = agent.send_turn(&prompt, atx).await;
                     let _ = fwd.await;
+                    refresh_history(&agent, &ev_tx);
                     if res.is_ok() && brief_cfg.enabled {
                         let msgs = agent.session().messages();
                         let turn = brief::turn_snapshot(&msgs[turn_start.min(msgs.len())..]);
@@ -492,20 +519,30 @@ pub async fn run_tui(
                 }
                 WorkerCmd::ClearContext { blank } => {
                     let res = async {
-                        let brief = if blank || !brief_cfg.enabled {
+                        let handoff = if blank || !brief_cfg.enabled {
                             None
                         } else {
+                            // 3-layer handoff: brief + pointer to the full log + verbatim tail,
+                            // all captured before the boundary is pushed.
+                            let history_written = refresh_history(&agent, &ev_tx);
+                            let recent_tail = brief::extract_recent_tail(
+                                &agent.session().context_messages(),
+                                CLEAR_TAIL_TURNS,
+                                CLEAR_TAIL_MAX_CHARS,
+                            );
                             await_brief_task(&mut brief_task).await;
-                            ensure_brief(&agent, brief_cfg.max_chars)
+                            let brief = ensure_brief(&agent, brief_cfg.max_chars)
                                 .await
                                 .map_err(|e| e.context("bootstrap .zoe/brief.md (use `/clear --blank` to skip)"))?
-                                .map(|(b, _)| b)
+                                .map(|(b, _)| b);
+                            brief::compose_clear_handoff(brief.as_deref(), &recent_tail, history_written)
                         };
-                        agent.clear_context(brief.clone())?;
-                        anyhow::Ok(brief)
+                        agent.clear_context(handoff.clone())?;
+                        anyhow::Ok(handoff)
                     }
                     .await
                     .map_err(|e| format!("{e:#}"));
+                    refresh_history(&agent, &ev_tx);
                     if res.is_ok() {
                         keepwarm_change = keepwarm.pause();
                     }
@@ -525,6 +562,7 @@ pub async fn run_tui(
                         .compact_context(focus.as_deref())
                         .await
                         .map_err(|e| format!("{e:#}"));
+                    refresh_history(&agent, &ev_tx);
                     if res.is_ok() {
                         keepwarm_change = keepwarm.pause();
                     }
@@ -643,7 +681,7 @@ fn handle_worker_event(
             match res {
                 Ok(brief) => {
                     let note = if brief.is_some() {
-                        "fresh context with .zoe/brief.md (Ctrl+O to view brief)"
+                        "fresh context with brief + recent conversation (Ctrl+O to view handoff)"
                     } else {
                         "context cleared"
                     };
@@ -936,7 +974,7 @@ fn handle_key(
                         match slash_arg(trimmed, "/clear").flatten() {
                             None => {
                                 state.streaming = true;
-                                state.set_status_notice("clearing context (picking up .zoe/brief.md)...");
+                                state.set_status_notice("clearing context (handing off brief + recent conversation)...");
                                 let _ = cmd_tx.send(WorkerCmd::ClearContext { blank: false });
                             }
                             Some("--blank" | "blank") => {
