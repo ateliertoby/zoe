@@ -102,7 +102,7 @@ pub struct CacheConfig {
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        Self { keepwarm_secs: 240 }
+        Self { keepwarm_secs: 0 }
     }
 }
 
@@ -655,15 +655,15 @@ api_key = "k"
         let cfg = FileConfig::default();
         assert_eq!(cfg.context.compact_at_tokens, 300_000);
         assert_eq!(cfg.context.compact_buffer_tokens, 50_000);
-        assert_eq!(cfg.cache.keepwarm_secs, 240);
+        assert_eq!(cfg.cache.keepwarm_secs, 0);
 
         let parsed: FileConfig = toml::from_str("[context]\ncompact_at_tokens = 0\n").unwrap();
         assert_eq!(parsed.context.compact_at_tokens, 0);
         assert_eq!(parsed.context.compact_buffer_tokens, 50_000);
-        assert_eq!(parsed.cache.keepwarm_secs, 240);
-
-        let parsed: FileConfig = toml::from_str("[cache]\nkeepwarm_secs = 0\n").unwrap();
         assert_eq!(parsed.cache.keepwarm_secs, 0);
+
+        let parsed: FileConfig = toml::from_str("[cache]\nkeepwarm_secs = 240\n").unwrap();
+        assert_eq!(parsed.cache.keepwarm_secs, 240);
         assert_eq!(parsed.context.compact_at_tokens, 300_000);
     }
 

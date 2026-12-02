@@ -41,8 +41,6 @@ pub enum AgentEvent {
 /// Defaults mirrored from `config::ContextConfig`.
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
 pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
-/// Output cap for keepwarm pings: just enough to get a usage report back.
-const KEEPWARM_MAX_TOKENS: u32 = 64;
 
 pub struct Agent {
     workdir: PathBuf,
@@ -289,9 +287,9 @@ impl Agent {
         }
         match messages.last_mut() {
             Some(last) if last.role == Role::User => last.content.push(ContentBlock::Text {
-                text: "ping".into(),
+                text: "Reply with a single dot: .".into(),
             }),
-            _ => messages.push(Message::user_text("ping")),
+            _ => messages.push(Message::user_text("Reply with a single dot: .")),
         }
         let tools = tool_definitions();
         let req = CompletionRequest {
@@ -299,7 +297,9 @@ impl Agent {
             messages: &messages,
             tools: &tools,
             session_id: self.session.id(),
-            max_tokens_override: Some(KEEPWARM_MAX_TOKENS),
+            // Keep max_tokens identical to normal turns so providers whose prefix hash
+            // includes model configuration do not bust the prompt cache.
+            max_tokens_override: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
         let collector = tokio::spawn(async move {
@@ -1000,9 +1000,9 @@ mod tests {
             let seen = seen.lock().unwrap();
             let req = seen.last().unwrap();
             assert!(req.has_tools, "same tool prefix as normal turns so the cache can hit");
-            assert_eq!(req.max_tokens_override, Some(64));
+            assert_eq!(req.max_tokens_override, None);
             assert_eq!(req.messages.len(), 3);
-            assert_eq!(req.messages[2].text_summary(), "ping");
+            assert!(req.messages[2].text_summary().contains("single dot"));
         }
 
         // Trailing user message: ping merges into it to keep strict alternation.
