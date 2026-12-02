@@ -1,6 +1,6 @@
 use crate::physics::PhysicsRuntime;
 use crate::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage};
-use crate::session::{ContentBlock, Message, Role, Session};
+use crate::session::{BoundaryKind, ContentBlock, Message, Role, Session};
 use crate::tools::{execute_tool, summarize_call, tool_definitions};
 use anyhow::Result;
 use serde_json::Value;
@@ -183,6 +183,44 @@ impl Agent {
         &mut self.physics
     }
 
+    /// Start a fresh model context (`/clear`); the on-disk timeline is preserved.
+    pub fn clear_context(&mut self) -> Result<()> {
+        self.session.push_boundary(BoundaryKind::Clear, None)
+    }
+
+    /// Summarize the current context into a handoff note (`/compact [focus]`) with a
+    /// single tool-free request, then append a `Compact` boundary carrying that summary.
+    pub async fn compact_context(&mut self, focus: Option<&str>) -> Result<String> {
+        let mut messages = self.session.context_messages();
+        if messages.is_empty() {
+            anyhow::bail!("nothing to compact in current context");
+        }
+        let mut instruction = String::from(COMPACT_PROMPT);
+        if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+            instruction.push_str(&format!("\n\nPay particular attention to: {f}"));
+        }
+        // Keep strict user/assistant alternation for providers that require it.
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => {
+                last.content.push(ContentBlock::Text { text: instruction })
+            }
+            _ => messages.push(Message::user_text(instruction)),
+        }
+        let req = CompletionRequest {
+            system: &self.system_prompt,
+            messages: &messages,
+            tools: &[],
+            session_id: self.session.id(),
+        };
+        let summary = collect_text(self.provider.as_ref(), req).await?;
+        if summary.is_empty() {
+            anyhow::bail!("compaction returned no text");
+        }
+        self.session
+            .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
+        Ok(summary)
+    }
+
     /// Run one full user turn (including multi-round tool calls) and emit events to `events`.
     pub async fn send_turn(
         &mut self,
@@ -194,9 +232,10 @@ impl Agent {
 
         for _round in 0..MAX_TOOL_ROUNDS {
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let context = self.session.context_messages();
             let req = CompletionRequest {
                 system: &self.system_prompt,
-                messages: self.session.messages(),
+                messages: &context,
                 tools: &tools,
                 session_id: self.session.id(),
             };
@@ -331,6 +370,31 @@ impl Agent {
     }
 }
 
+const COMPACT_PROMPT: &str = "Context compaction: write a concise, structured handoff summary of \
+this conversation so a fresh model instance can continue the work seamlessly. Do not call tools. \
+Use exactly these sections:\n\
+## Current Goal\n\
+## Key Decisions\n\
+## Files & State (paths touched, what changed, build/test status)\n\
+## Next Steps\n\
+Be specific (exact paths, commands, identifiers) and omit pleasantries.";
+
+/// Stream a tool-free request and return its trimmed text output.
+async fn collect_text(provider: &dyn LlmProvider, req: CompletionRequest<'_>) -> Result<String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let collector = tokio::spawn(async move {
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::TextDelta(d) = ev {
+                text.push_str(&d);
+            }
+        }
+        text
+    });
+    provider.stream(req, tx).await?;
+    Ok(collector.await?.trim().to_string())
+}
+
 const REVIEW_MAX_BYTES: usize = 64 * 1024;
 const REVIEW_UNTRACKED_BUDGET: usize = 16 * 1024;
 
@@ -361,22 +425,11 @@ pub async fn run_review(reviewer: &dyn LlmProvider, payload: &str) -> Result<Str
         tools: &[],
         session_id: &session_id,
     };
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
-    let collector = tokio::spawn(async move {
-        let mut text = String::new();
-        while let Some(ev) = rx.recv().await {
-            if let StreamEvent::TextDelta(d) = ev {
-                text.push_str(&d);
-            }
-        }
-        text
-    });
-    reviewer.stream(req, tx).await?;
-    let text = collector.await?;
-    if text.trim().is_empty() {
+    let text = collect_text(reviewer, req).await?;
+    if text.is_empty() {
         anyhow::bail!("reviewer returned no text");
     }
-    Ok(text.trim().to_string())
+    Ok(text)
 }
 
 /// Truncate `s` to at most `max` bytes on a UTF-8 char boundary, appending a note if cut.
@@ -535,6 +588,39 @@ mod tests {
         let last = agent.session().messages().last().unwrap();
         assert!(matches!(last.role, Role::User));
         assert!(last.text_summary().starts_with("[Independent review by sol (high)]:\nLooks fine."));
+    }
+
+    #[tokio::test]
+    async fn compact_and_clear_context_append_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
+            Box::pin(async { crate::physics::proxy::Decision::Deny })
+        });
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false, approver)
+            .await
+            .unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        let mut agent = Agent::new(
+            workdir,
+            Box::new(MockProvider { model: "m", effort: None }),
+            session,
+            physics,
+        );
+        let err = agent.compact_context(None).await.unwrap_err();
+        assert!(err.to_string().contains("nothing to compact"));
+
+        agent.session_mut().push(Message::user_text("hi")).unwrap();
+        let summary = agent.compact_context(Some("tests")).await.unwrap();
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 1);
+        assert!(ctx[0].text_summary().ends_with(&summary));
+
+        agent.clear_context().unwrap();
+        assert!(agent.session().context_messages().is_empty());
+        let err = agent.compact_context(None).await.unwrap_err();
+        assert!(err.to_string().contains("nothing to compact"));
     }
 
     #[tokio::test]

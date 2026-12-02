@@ -260,6 +260,45 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     }
                 }
             }
+            Block::Divider {
+                label,
+                summary,
+                expanded,
+            } => {
+                if !vlines.is_empty() {
+                    vlines.push(blank_line());
+                }
+                let title = match summary {
+                    Some(_) => format!(" {} {label} ", if *expanded { "▾" } else { "▸" }),
+                    None => format!(" {label} "),
+                };
+                let text = format!("───{title}───");
+                let style = if is_selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Magenta)
+                };
+                vlines.push(VisualLine {
+                    line: Line::from(Span::styled(text, style)),
+                    clickable_block: summary.as_ref().map(|_| idx),
+                });
+                if let (Some(sum), true) = (summary, *expanded) {
+                    for raw_line in sum.lines() {
+                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                            vlines.push(VisualLine {
+                                line: Line::from(vec![
+                                    Span::styled("  │ ", Style::default().fg(Color::Magenta)),
+                                    Span::styled(wrapped, Style::default().fg(Color::Gray)),
+                                ]),
+                                clickable_block: Some(idx),
+                            });
+                        }
+                    }
+                }
+            }
             Block::Notice { text, is_error } => {
                 let color = if *is_error { Color::Red } else { Color::Yellow };
                 for wrapped in wrap_text(text, width) {
@@ -374,7 +413,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLay
     let title = if state.streaming {
         " Prompt (waiting for turn...) "
     } else {
-        " Prompt (/model · /effort · /review · /rewind · /quit) "
+        " Prompt (/model · /review · /compact · /clear · /rewind) "
     };
     let block = RBlock::default()
         .borders(Borders::ALL)

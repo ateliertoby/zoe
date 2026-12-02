@@ -82,6 +82,32 @@ impl Message {
     }
 }
 
+/// Kind of context boundary appended by `/clear` or `/compact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    Clear,
+    Compact,
+}
+
+/// One item of the continuous, human-visible session timeline (messages + context boundaries).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineEntry {
+    Message(Message),
+    Boundary {
+        kind: BoundaryKind,
+        summary: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Boundary {
+    /// Number of messages that precede this boundary in the active timeline.
+    at: usize,
+    kind: BoundaryKind,
+    summary: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEntry {
@@ -100,6 +126,15 @@ pub enum SessionEntry {
         keep_messages: usize,
         snapshot_step: usize,
     },
+    /// Context boundary: the model only sees messages after the latest boundary
+    /// (prefixed by `summary` for compaction). The full timeline is kept on disk.
+    /// The field is `boundary` because `kind` is already the serde tag.
+    ContextBoundary {
+        ts_unix_ms: u64,
+        boundary: BoundaryKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +152,7 @@ pub struct Session {
     id: String,
     path: PathBuf,
     messages: Vec<Message>,
+    boundaries: Vec<Boundary>,
 }
 
 impl Session {
@@ -129,6 +165,7 @@ impl Session {
             id: id.clone(),
             path,
             messages: Vec::new(),
+            boundaries: Vec::new(),
         };
         session.append_entry(&SessionEntry::Meta {
             id,
@@ -150,6 +187,7 @@ impl Session {
             .to_string_lossy()
             .into_owned();
         let mut messages = Vec::new();
+        let mut boundaries = Vec::new();
 
         for line in reader.lines() {
             let line = line?;
@@ -163,11 +201,24 @@ impl Session {
                 SessionEntry::Message { message, .. } => messages.push(message),
                 SessionEntry::Rewind { keep_messages, .. } => {
                     messages.truncate(keep_messages);
+                    truncate_boundaries(&mut boundaries, keep_messages);
                 }
+                SessionEntry::ContextBoundary {
+                    boundary, summary, ..
+                } => boundaries.push(Boundary {
+                    at: messages.len(),
+                    kind: boundary,
+                    summary,
+                }),
             }
         }
 
-        Ok(Self { id, path, messages })
+        Ok(Self {
+            id,
+            path,
+            messages,
+            boundaries,
+        })
     }
 
     pub fn open_latest(sessions_dir: &Path) -> Result<Option<Self>> {
@@ -216,6 +267,7 @@ impl Session {
                         }
                         SessionEntry::Message { message, .. } => msgs.push(message),
                         SessionEntry::Rewind { keep_messages, .. } => msgs.truncate(keep_messages),
+                        SessionEntry::ContextBoundary { .. } => {}
                     }
                 }
             }
@@ -249,6 +301,60 @@ impl Session {
         &self.messages
     }
 
+    /// Full active timeline (messages interleaved with context boundaries) for UI hydration.
+    pub fn timeline(&self) -> Vec<TimelineEntry> {
+        let mut out = Vec::with_capacity(self.messages.len() + self.boundaries.len());
+        let mut bi = self.boundaries.iter().peekable();
+        for (i, m) in self.messages.iter().enumerate() {
+            while let Some(b) = bi.next_if(|b| b.at <= i) {
+                out.push(TimelineEntry::Boundary {
+                    kind: b.kind,
+                    summary: b.summary.clone(),
+                });
+            }
+            out.push(TimelineEntry::Message(m.clone()));
+        }
+        for b in bi {
+            out.push(TimelineEntry::Boundary {
+                kind: b.kind,
+                summary: b.summary.clone(),
+            });
+        }
+        out
+    }
+
+    /// Messages the model should see: everything after the latest context boundary,
+    /// prefixed by the compaction summary if that boundary is a `Compact`.
+    pub fn context_messages(&self) -> Vec<Message> {
+        let Some(b) = self.boundaries.last() else {
+            return self.messages.clone();
+        };
+        let tail = &self.messages[b.at.min(self.messages.len())..];
+        let mut out = Vec::with_capacity(tail.len() + 1);
+        if b.kind == BoundaryKind::Compact {
+            let summary = b.summary.as_deref().unwrap_or_default();
+            out.push(Message::user_text(format!(
+                "[Compacted conversation summary]\n{summary}"
+            )));
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    pub fn push_boundary(&mut self, kind: BoundaryKind, summary: Option<String>) -> Result<()> {
+        self.append_entry(&SessionEntry::ContextBoundary {
+            ts_unix_ms: now_unix_ms(),
+            boundary: kind,
+            summary: summary.clone(),
+        })?;
+        self.boundaries.push(Boundary {
+            at: self.messages.len(),
+            kind,
+            summary,
+        });
+        Ok(())
+    }
+
     pub fn push(&mut self, message: Message) -> Result<()> {
         self.append_entry(&SessionEntry::Message {
             ts_unix_ms: now_unix_ms(),
@@ -266,6 +372,7 @@ impl Session {
             snapshot_step,
         })?;
         self.messages.truncate(keep);
+        truncate_boundaries(&mut self.boundaries, keep);
         Ok(())
     }
 
@@ -278,6 +385,12 @@ impl Session {
         writeln!(f, "{line}")?;
         Ok(())
     }
+}
+
+/// Drop boundaries recorded after message `keep`; a boundary sitting exactly at `keep`
+/// stays, since rewinding to a prompt after it should not undo the boundary itself.
+fn truncate_boundaries(boundaries: &mut Vec<Boundary>, keep: usize) {
+    boundaries.retain(|b| b.at <= keep);
 }
 
 fn now_unix_ms() -> u64 {
@@ -319,5 +432,76 @@ mod tests {
         // Raw JSONL keeps all 5 entries (Meta + 3 Messages + Rewind)
         let lines = fs::read_to_string(s.path()).unwrap().lines().count();
         assert_eq!(lines, 5);
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    #[test]
+    fn clear_boundary_empties_context_persists_and_rewinds() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        s.push(Message::user_text("a")).unwrap();
+        s.push(assistant("b")).unwrap();
+        s.push_boundary(BoundaryKind::Clear, None).unwrap();
+
+        assert!(s.context_messages().is_empty());
+        assert_eq!(s.messages().len(), 2);
+        let tl = s.timeline();
+        assert_eq!(tl.len(), 3);
+        assert_eq!(
+            tl[2],
+            TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None }
+        );
+
+        s.push(Message::user_text("c")).unwrap();
+        assert_eq!(s.context_messages(), vec![Message::user_text("c")]);
+
+        let mut reopened = Session::open(s.path()).unwrap();
+        assert_eq!(reopened.timeline(), s.timeline());
+        assert_eq!(reopened.context_messages(), vec![Message::user_text("c")]);
+
+        // Rewinding to the prompt after the boundary keeps the boundary.
+        reopened.rewind(2, 0).unwrap();
+        assert!(reopened.context_messages().is_empty());
+        // Rewinding before the boundary restores the earlier context, also after reload.
+        reopened.rewind(1, 0).unwrap();
+        assert_eq!(reopened.context_messages(), vec![Message::user_text("a")]);
+        let again = Session::open(s.path()).unwrap();
+        assert_eq!(again.context_messages(), vec![Message::user_text("a")]);
+        assert_eq!(again.timeline().len(), 1);
+    }
+
+    #[test]
+    fn compact_boundary_prepends_summary_and_persists() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        s.push(Message::user_text("a")).unwrap();
+        s.push(assistant("b")).unwrap();
+        s.push_boundary(BoundaryKind::Clear, None).unwrap();
+        s.push(Message::user_text("c")).unwrap();
+        s.push_boundary(BoundaryKind::Compact, Some("goal: X".into())).unwrap();
+        s.push(Message::user_text("d")).unwrap();
+        s.push(assistant("e")).unwrap();
+
+        let expected = vec![
+            Message::user_text("[Compacted conversation summary]\ngoal: X"),
+            Message::user_text("d"),
+            assistant("e"),
+        ];
+        assert_eq!(s.context_messages(), expected);
+        assert_eq!(s.timeline().len(), 7);
+
+        let reopened = Session::open(s.path()).unwrap();
+        assert_eq!(reopened.context_messages(), expected);
+        assert_eq!(reopened.timeline(), s.timeline());
+        assert_eq!(reopened.messages().len(), 5);
+        // Listing still counts only messages.
+        let list = Session::list(&tmp.path().join("sessions")).unwrap();
+        assert_eq!(list[0].message_count, 5);
     }
 }
