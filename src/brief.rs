@@ -6,7 +6,7 @@
 
 use crate::physics::PhysicsRuntime;
 use crate::provider::{CompletionRequest, LlmProvider};
-use crate::session::{ContentBlock, Message, Role};
+use crate::session::{BoundaryKind, ContentBlock, Message, Role, TimelineEntry};
 use crate::tools::summarize_call;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -19,6 +19,11 @@ const GIT_STATUS_MAX_BYTES: usize = 2 * 1024;
 
 pub fn brief_path(workdir: &Path) -> PathBuf {
     workdir.join(".zoe").join("brief.md")
+}
+
+/// Deterministic, grep-friendly log of the full session timeline.
+pub fn history_path(workdir: &Path) -> PathBuf {
+    workdir.join(".zoe").join("history.md")
 }
 
 /// `true` if `p` exists and is a symlink. `.zoe/` sits in the agent-writable workdir, so the
@@ -59,19 +64,14 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-/// Write the brief atomically (`brief.md.tmp` then rename), capped at `max_chars` characters.
-/// Returns the text actually written.
-pub fn write_brief_atomic(workdir: &Path, text: &str, max_chars: usize) -> Result<String> {
+/// Symlink-safe atomic write of `<workdir>/.zoe/<name>` via `<name>.tmp` + rename.
+fn write_zoe_file_atomic(workdir: &Path, name: &str, body: &str) -> Result<()> {
     let dir = workdir.join(".zoe");
     if is_symlink(&dir) {
-        bail!("refusing to write brief: {} is a symlink", dir.display());
+        bail!("refusing to write {name}: {} is a symlink", dir.display());
     }
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let body = truncate_chars(text.trim(), max_chars).trim_end().to_string();
-    if body.is_empty() {
-        bail!("refusing to write an empty brief");
-    }
-    let tmp = dir.join("brief.md.tmp");
+    let tmp = dir.join(format!("{name}.tmp"));
     // `create_new` (O_EXCL) never follows a pre-planted symlink at the temp path.
     let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new()
@@ -80,12 +80,238 @@ pub fn write_brief_atomic(workdir: &Path, text: &str, max_chars: usize) -> Resul
         .open(&tmp)
         .with_context(|| format!("create {}", tmp.display()))?;
     f.write_all(body.as_bytes())?;
-    f.write_all(b"\n")?;
+    if !body.ends_with('\n') {
+        f.write_all(b"\n")?;
+    }
     f.sync_all()?;
     drop(f);
     // rename(2) replaces the destination entry itself, never a symlink's target.
-    fs::rename(&tmp, brief_path(workdir)).context("rename brief.md.tmp -> brief.md")?;
+    fs::rename(&tmp, dir.join(name)).with_context(|| format!("rename {name}.tmp -> {name}"))?;
+    Ok(())
+}
+
+/// Write the brief atomically (`brief.md.tmp` then rename), capped at `max_chars` characters.
+/// Returns the text actually written.
+pub fn write_brief_atomic(workdir: &Path, text: &str, max_chars: usize) -> Result<String> {
+    let body = truncate_chars(text.trim(), max_chars).trim_end().to_string();
+    if body.is_empty() {
+        bail!("refusing to write an empty brief");
+    }
+    write_zoe_file_atomic(workdir, "brief.md", &body)?;
     Ok(body)
+}
+
+/// Render the full session timeline (from Turn 1, across every `/clear` and `/compact`) as
+/// deterministic Markdown: verbatim user/assistant text, one-line tool call bullets, and
+/// boundary dividers. Thinking, reasoning items, images, and raw tool outputs are omitted.
+pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
+    let mut out = String::from(
+        "# zoe session history\n\n\
+         Deterministic log of this session (verbatim user/assistant text, tool calls as one-line \
+         summaries; thinking and raw tool output omitted). Regenerated automatically.\n",
+    );
+    let mut turn = 0usize;
+    // (turn, role) of the last emitted header, so a multi-step tool loop stays one section.
+    let mut last_header: Option<(usize, Role)> = None;
+    for entry in timeline {
+        let m = match entry {
+            TimelineEntry::Boundary { kind, .. } => {
+                let k = match kind {
+                    BoundaryKind::Clear => "clear",
+                    BoundaryKind::Compact => "compact",
+                };
+                out.push_str(&format!("\n--- [boundary: {k}] ---\n"));
+                last_header = None;
+                continue;
+            }
+            TimelineEntry::Message(m) => m,
+        };
+        let mut body = String::new();
+        match m.role {
+            Role::User => {
+                let text = user_text(m);
+                if text.is_empty() {
+                    continue; // pure tool-result message
+                }
+                turn += 1;
+                body.push_str(&text);
+                body.push('\n');
+            }
+            Role::Assistant => {
+                for b in &m.content {
+                    match b {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
+                            body.push_str(text.trim());
+                            body.push_str("\n\n");
+                        }
+                        ContentBlock::ToolUse { name, input, .. } => {
+                            body.push_str(&format!(
+                                "- [tool] {name}: {}\n",
+                                one_line(&summarize_call(name, input), 200)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if body.is_empty() {
+                    continue;
+                }
+                if !body.ends_with("\n\n") {
+                    body.push('\n');
+                }
+            }
+        }
+        let header = (turn.max(1), m.role);
+        if last_header != Some(header) {
+            let who = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+            };
+            out.push_str(&format!("\n### Turn {} — {who}\n\n", header.0));
+            last_header = Some(header);
+        }
+        out.push_str(body.trim_end());
+        out.push_str("\n\n");
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
+}
+
+/// Verbatim user-typed text of a message (tool results dropped; images noted).
+fn user_text(m: &Message) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for b in &m.content {
+        match b {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                parts.push(text.trim().to_string())
+            }
+            ContentBlock::Image { source_path, .. } => parts.push(match source_path {
+                Some(p) => format!("[image: {p}]"),
+                None => "[image]".to_string(),
+            }),
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+/// Rewrite `.zoe/history.md` from the full timeline (symlink-safe, atomic).
+pub fn write_history_atomic(workdir: &Path, timeline: &[TimelineEntry]) -> Result<()> {
+    write_zoe_file_atomic(workdir, "history.md", &render_history_markdown(timeline))
+}
+
+/// `true` for the synthetic first message of a post-`/clear` or post-`/compact` context.
+fn is_handoff_message(text: &str) -> bool {
+    text.starts_with(crate::session::CLEAR_BRIEF_HEADER)
+        || text.starts_with(crate::session::COMPACT_SUMMARY_HEADER)
+}
+
+/// Last `max_turns` user↔assistant exchanges of `messages`, verbatim (user text + final
+/// assistant text, or a `[tools: ...]` note for tool-only turns), capped at `max_chars`
+/// characters. When over budget, older turns are dropped first; a single oversized newest
+/// turn is elided in the middle so both the request and the latest answer survive.
+pub fn extract_recent_tail(messages: &[Message], max_turns: usize, max_chars: usize) -> String {
+    struct Turn {
+        user: String,
+        assistant: Option<String>,
+        tools: Vec<String>,
+    }
+    let mut turns: Vec<Turn> = Vec::new();
+    for m in messages {
+        match m.role {
+            Role::User => {
+                let text = user_text(m);
+                if text.is_empty() || is_handoff_message(&text) {
+                    continue;
+                }
+                turns.push(Turn { user: text, assistant: None, tools: Vec::new() });
+            }
+            Role::Assistant => {
+                let Some(t) = turns.last_mut() else { continue };
+                let text = m.text_summary();
+                if !text.trim().is_empty() {
+                    t.assistant = Some(text.trim().to_string());
+                }
+                for b in &m.content {
+                    if let ContentBlock::ToolUse { name, .. } = b
+                        && !t.tools.contains(name)
+                    {
+                        t.tools.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let rendered: Vec<String> = turns
+        .iter()
+        .map(|t| {
+            let reply = match (&t.assistant, t.tools.is_empty()) {
+                (Some(a), _) => a.clone(),
+                (None, false) => format!("[tools: {}]", t.tools.join(", ")),
+                (None, true) => "(no reply)".to_string(),
+            };
+            format!("**User:** {}\n\n**Assistant:** {reply}", t.user)
+        })
+        .collect();
+    const SEP: &str = "\n\n";
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for r in rendered.iter().rev().take(max_turns) {
+        let extra = r.chars().count() + if kept.is_empty() { 0 } else { SEP.len() };
+        if used + extra <= max_chars {
+            used += extra;
+            kept.push(r.clone());
+        } else {
+            if kept.is_empty() {
+                kept.push(elide_middle(r, max_chars));
+            }
+            break;
+        }
+    }
+    kept.reverse();
+    kept.join(SEP)
+}
+
+/// Keep the head and tail of `s` within `max_chars` characters, marking the cut.
+fn elide_middle(s: &str, max_chars: usize) -> String {
+    const MARK: &str = "\n[… truncated …]\n";
+    let mark = MARK.chars().count();
+    if max_chars <= mark {
+        return truncate_chars(s, max_chars).to_string();
+    }
+    let budget = max_chars - mark;
+    let head = truncate_chars(s, budget / 2);
+    let tail_n = budget - head.chars().count();
+    let total = s.chars().count();
+    let tail_start = s.char_indices().nth(total - tail_n).map_or(s.len(), |(i, _)| i);
+    format!("{head}{MARK}{}", &s[tail_start..])
+}
+
+/// Pointer line to the searchable log, carried in the `/clear` handoff.
+pub const HISTORY_POINTER: &str = "Full searchable conversation log: .zoe/history.md (use Bash/rg \
+or Read if you need exact earlier details or decisions).";
+
+/// Compose the seamless `/clear` handoff: rolling brief, history pointer, and verbatim tail.
+/// `None` only when all three are empty.
+pub fn compose_clear_handoff(
+    brief: Option<&str>,
+    recent_tail: &str,
+    has_history: bool,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(b) = brief.map(str::trim).filter(|b| !b.is_empty()) {
+        parts.push(b.to_string());
+    }
+    if has_history {
+        parts.push(HISTORY_POINTER.to_string());
+    }
+    let tail = recent_tail.trim();
+    if !tail.is_empty() {
+        parts.push(format!("## Recent Conversation (verbatim)\n{tail}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Instruction for (re)writing the brief. Rewrites, never appends.
@@ -323,6 +549,177 @@ mod tests {
         let snap = turn_snapshot(&big);
         assert!(snap.len() <= TURN_SNAPSHOT_MAX_BYTES + 40);
         assert!(snap.ends_with("[turn snapshot truncated]"));
+    }
+
+    fn tool_use(id: &str, cmd: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": cmd }),
+            extra_content: None,
+        }
+    }
+
+    fn tool_result(id: &str, content: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                name: "Bash".into(),
+                content: content.into(),
+                is_error: false,
+                snapshot_step: None,
+            }],
+        }
+    }
+
+    fn assistant(blocks: Vec<ContentBlock>) -> Message {
+        Message { role: Role::Assistant, content: blocks }
+    }
+
+    fn text(t: &str) -> ContentBlock {
+        ContentBlock::Text { text: t.into() }
+    }
+
+    fn thinking(t: &str) -> ContentBlock {
+        ContentBlock::Thinking { text: t.into(), signature: None }
+    }
+
+    #[test]
+    fn history_markdown_keeps_text_and_tool_summaries_and_boundaries() {
+        let tl = vec![
+            TimelineEntry::Message(Message::user_text("fix the parser\nkeep it fast")),
+            TimelineEntry::Message(assistant(vec![
+                thinking("secret thoughts"),
+                text("Running tests."),
+                tool_use("t1", "cargo test"),
+            ])),
+            TimelineEntry::Message(tool_result("t1", "BUILD LOG line 1\nline 2")),
+            TimelineEntry::Message(assistant(vec![text("All green.")])),
+            TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some("brief body".into()) },
+            TimelineEntry::Message(Message::user_text("next: docs")),
+            TimelineEntry::Message(assistant(vec![text("Done.")])),
+            TimelineEntry::Boundary { kind: BoundaryKind::Compact, summary: Some("sum".into()) },
+        ];
+        let md = render_history_markdown(&tl);
+        assert!(md.contains("### Turn 1 — User\n\nfix the parser\nkeep it fast"));
+        assert!(md.contains("### Turn 1 — Assistant\n\nRunning tests.\n\n- [tool] Bash: "));
+        assert!(md.contains("cargo test"));
+        assert!(md.contains("All green."));
+        // A multi-step tool loop stays under one assistant header.
+        assert_eq!(md.matches("### Turn 1 — Assistant").count(), 1);
+        assert!(md.contains("--- [boundary: clear] ---"));
+        assert!(md.contains("### Turn 2 — User\n\nnext: docs"));
+        assert!(md.contains("### Turn 2 — Assistant\n\nDone."));
+        assert!(md.ends_with("--- [boundary: compact] ---\n"));
+        for gone in ["secret thoughts", "BUILD LOG", "brief body"] {
+            assert!(!md.contains(gone), "{gone} must not be in history");
+        }
+        assert_eq!(md, render_history_markdown(&tl), "deterministic");
+    }
+
+    #[test]
+    fn write_history_atomic_writes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let tl = vec![TimelineEntry::Message(Message::user_text("hello"))];
+        write_history_atomic(dir.path(), &tl).unwrap();
+        let got = fs::read_to_string(history_path(dir.path())).unwrap();
+        assert_eq!(got, render_history_markdown(&tl));
+        assert!(got.contains("### Turn 1 — User\n\nhello"));
+        assert!(!dir.path().join(".zoe/history.md.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_history_atomic_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let tl = vec![TimelineEntry::Message(Message::user_text("hello"))];
+        let secret = dir.path().join("secret.key");
+        fs::write(&secret, "sk-secret").unwrap();
+
+        // Planted links at the target and temp path are replaced, never followed.
+        let wd = dir.path().join("wd");
+        fs::create_dir_all(wd.join(".zoe")).unwrap();
+        std::os::unix::fs::symlink(&secret, history_path(&wd)).unwrap();
+        std::os::unix::fs::symlink(&secret, wd.join(".zoe/history.md.tmp")).unwrap();
+        write_history_atomic(&wd, &tl).unwrap();
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "sk-secret");
+        assert!(fs::symlink_metadata(history_path(&wd)).unwrap().file_type().is_file());
+
+        // A symlinked `.zoe/` directory is refused outright.
+        let wd2 = dir.path().join("wd2");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&wd2).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, wd2.join(".zoe")).unwrap();
+        assert!(write_history_atomic(&wd2, &tl).is_err());
+        assert!(!elsewhere.join("history.md").exists());
+    }
+
+    #[test]
+    fn recent_tail_keeps_last_turns_verbatim_without_noise() {
+        let mut msgs = vec![Message::user_text(format!(
+            "{}\nold brief",
+            crate::session::CLEAR_BRIEF_HEADER
+        ))];
+        for i in 1..=4 {
+            msgs.push(Message::user_text(format!("question {i}")));
+            msgs.push(assistant(vec![thinking("hmm"), tool_use("t", "ls")]));
+            msgs.push(tool_result("t", "RAW OUTPUT"));
+            msgs.push(assistant(vec![text(&format!("answer {i}"))]));
+        }
+        msgs.push(Message::user_text("question 5"));
+        msgs.push(assistant(vec![tool_use("t", "cargo build")]));
+        msgs.push(tool_result("t", "RAW OUTPUT"));
+
+        let tail = extract_recent_tail(&msgs, 3, 4000);
+        assert!(!tail.contains("question 2") && !tail.contains("old brief"));
+        assert!(tail.starts_with("**User:** question 3\n\n**Assistant:** answer 3"));
+        assert!(tail.contains("**User:** question 4\n\n**Assistant:** answer 4"));
+        assert!(tail.ends_with("**User:** question 5\n\n**Assistant:** [tools: Bash]"));
+        assert!(!tail.contains("RAW OUTPUT") && !tail.contains("hmm"));
+        assert_eq!(extract_recent_tail(&[], 3, 4000), "");
+    }
+
+    #[test]
+    fn recent_tail_respects_utf8_budget_keeping_newest() {
+        let msgs = vec![
+            Message::user_text("older"),
+            assistant(vec![text(&"é".repeat(300))]),
+            Message::user_text("newest 你好"),
+            assistant(vec![text("ok")]),
+        ];
+        let tail = extract_recent_tail(&msgs, 3, 100);
+        assert_eq!(tail, "**User:** newest 你好\n\n**Assistant:** ok");
+
+        // A single oversized newest turn is elided in the middle on char boundaries.
+        let msgs = vec![
+            Message::user_text(format!("ask {}", "界".repeat(500))),
+            assistant(vec![text(&format!("{} final words", "é".repeat(500)))]),
+        ];
+        let tail = extract_recent_tail(&msgs, 3, 120);
+        assert!(tail.chars().count() <= 120);
+        assert!(tail.starts_with("**User:** ask 界"));
+        assert!(tail.ends_with("final words"));
+        assert!(tail.contains("[… truncated …]"));
+    }
+
+    #[test]
+    fn clear_handoff_combines_layers() {
+        let h = compose_clear_handoff(Some("## Current Goal & Why\nship"), "**User:** hi", true)
+            .unwrap();
+        assert_eq!(
+            h,
+            format!(
+                "## Current Goal & Why\nship\n\n{HISTORY_POINTER}\n\n\
+                 ## Recent Conversation (verbatim)\n**User:** hi"
+            )
+        );
+        assert!(h.contains("Full searchable conversation log: .zoe/history.md"));
+        assert_eq!(compose_clear_handoff(Some("  "), "", false), None);
+        assert_eq!(compose_clear_handoff(None, "", true).as_deref(), Some(HISTORY_POINTER));
+        let only_tail = compose_clear_handoff(None, "x", false).unwrap();
+        assert_eq!(only_tail, "## Recent Conversation (verbatim)\nx");
     }
 
     struct Fixed(&'static str);

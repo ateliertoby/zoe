@@ -223,9 +223,11 @@ impl Agent {
     }
 
     /// Start a fresh model context (`/clear`); the on-disk timeline is preserved. With a
-    /// `brief`, the new context starts from `.zoe/brief.md`; without, it is truly empty.
-    pub fn clear_context(&mut self, brief: Option<String>) -> Result<()> {
-        self.session.push_boundary(BoundaryKind::Clear, brief)?;
+    /// `handoff` (brief + history pointer + recent tail, see `brief::compose_clear_handoff`),
+    /// the new context starts from it as a user message; without, it is truly empty. The
+    /// system prompt is never touched.
+    pub fn clear_context(&mut self, handoff: Option<String>) -> Result<()> {
+        self.session.push_boundary(BoundaryKind::Clear, handoff)?;
         self.last_input_tokens = 0;
         Ok(())
     }
@@ -816,7 +818,7 @@ mod tests {
         agent.clear_context(Some("## Current Goal & Why\nship".into())).unwrap();
         let ctx = agent.session().context_messages();
         assert_eq!(ctx.len(), 1);
-        assert!(ctx[0].text_summary().starts_with("[Project brief (.zoe/brief.md)"));
+        assert!(ctx[0].text_summary().starts_with(crate::session::CLEAR_BRIEF_HEADER));
         assert_eq!(agent.last_input_tokens(), 0);
         assert_eq!(agent.system_prompt(), prompt_before, "brief never enters the system prompt");
     }
