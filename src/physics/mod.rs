@@ -40,10 +40,20 @@ impl PhysicsRuntime {
         sandbox_enabled: bool,
         approver: ApprovalCallback,
     ) -> Result<Self> {
+        Self::start_with_allow_hosts(workdir, store_dir, sandbox_enabled, &[], approver).await
+    }
+
+    pub async fn start_with_allow_hosts(
+        workdir: impl AsRef<Path>,
+        store_dir: impl AsRef<Path>,
+        sandbox_enabled: bool,
+        allow_hosts: &[String],
+        approver: ApprovalCallback,
+    ) -> Result<Self> {
         let workdir = std::fs::canonicalize(workdir.as_ref())?;
         let snapshots = SnapshotEngine::open_or_init(&workdir, store_dir.as_ref())?;
         let ca_path = snapshots.store_dir().join("ca.pem");
-        let proxy = MitmProxy::start(ca_path, approver).await?;
+        let proxy = MitmProxy::start_with_allow_hosts(ca_path, approver, allow_hosts).await?;
 
         Ok(Self {
             workdir,

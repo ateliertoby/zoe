@@ -170,13 +170,30 @@ pub struct MitmProxy {
 
 impl MitmProxy {
     pub async fn start(ca_cert_path: PathBuf, approver: ApprovalCallback) -> Result<Self> {
-        Self::start_with_extra_roots(ca_cert_path, approver, Vec::new()).await
+        Self::start_with_options(ca_cert_path, approver, &[], Vec::new()).await
+    }
+
+    pub async fn start_with_allow_hosts(
+        ca_cert_path: PathBuf,
+        approver: ApprovalCallback,
+        allow_hosts: &[String],
+    ) -> Result<Self> {
+        Self::start_with_options(ca_cert_path, approver, allow_hosts, Vec::new()).await
     }
 
     /// Start the proxy, optionally trusting extra upstream root CAs (used by offline tests).
     pub async fn start_with_extra_roots(
         ca_cert_path: PathBuf,
         approver: ApprovalCallback,
+        extra_upstream_roots: Vec<CertificateDer<'static>>,
+    ) -> Result<Self> {
+        Self::start_with_options(ca_cert_path, approver, &[], extra_upstream_roots).await
+    }
+
+    pub async fn start_with_options(
+        ca_cert_path: PathBuf,
+        approver: ApprovalCallback,
+        allow_hosts: &[String],
         extra_upstream_roots: Vec<CertificateDer<'static>>,
     ) -> Result<Self> {
         install_crypto_provider();
@@ -194,11 +211,17 @@ impl MitmProxy {
             .with_no_client_auth();
         upstream_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
+        let allowed: HashSet<String> = allow_hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
             approver,
-            session_allowed_hosts: RwLock::new(HashSet::new()),
+            session_allowed_hosts: RwLock::new(allowed),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;

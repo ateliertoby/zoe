@@ -11,13 +11,11 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
 
 ## The 3 Physics Laws
 
-1. **Disk (`src/physics/snapshot.rs`)**: Per-command APFS `clonefile(2)` CoW snapshots (macOS; Linux `overlayfs` in M4). Records exact unified text and binary byte-offset diffs between commands and rewinds instantaneously.
-2. **Process (`src/physics/sandbox.rs`)**: `(allow default)` isolation with only 4 physical red lines:
-   - Cannot signal/kill processes outside the sandbox
-   - Cannot escalate privileges (`sudo`/`su`/`tmutil`)
-   - Cannot tamper with `zoe`'s snapshot store
-   - Cannot bypass `zoe`'s local MITM proxy for external IP traffic
-3. **Network (`src/physics/proxy.rs`)**: Local MITM HTTP/HTTPS proxy with an ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
+1. **Disk (`src/physics/snapshot.rs`)**: Per-command Copy-on-Write snapshots — macOS APFS `clonefile(2)`, Linux `FICLONE` reflinks (Btrfs/XFS) with ext4 fallback. Records exact unified text and binary byte-offset diffs between commands and rewinds instantaneously.
+2. **Process (`src/physics/sandbox.rs`)**: `(allow default)` isolation with physical red lines:
+   - **macOS**: Seatbelt `(allow default)` blocking outside `signal`, `sudo`/`su`/`tmutil`, snapshot store writes, and direct non-localhost IP bypass
+   - **Linux (Ubuntu/Debian)**: `bwrap` (`sudo apt install bubblewrap`) with `--dev-bind / /`, `--unshare-pid`, `--ro-bind <store>`, plus kernel `PR_SET_NO_NEW_PRIVS` (enforced even without `bwrap`)
+3. **Network (`src/physics/proxy.rs`)**: Cross-platform local MITM HTTP/HTTPS proxy with an ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
    - `GET` / `HEAD` / `OPTIONS` and `git fetch` (`POST .../git-upload-pack`) pass transparently
    - `POST` / `PUT` / `PATCH` / `DELETE` and `git push` (`POST .../git-receive-pack`) pause for one-key operator approval (`[a]` allow once / `[s]` allow host this session / `[d]` deny)
 
@@ -34,15 +32,24 @@ cargo build --release
 ./target/release/zoe verify           # Live self-test of all 3 physics laws
 ```
 
-Or define named model profiles in `~/.config/zoe/config.toml` (keys are read automatically from `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, or a custom `api_key_env` field):
+Or define named model profiles and sub-agent guard exceptions in `~/.config/zoe/config.toml` (supports `reasoning_effort`, custom `headers` for OpenCode Go, and `[guard] allow_hosts` so sub-agents like `claude -p` or `codex exec` invoked via `Bash` don't trigger repeated prompts while all their disk edits remain snapshotted):
 
 ```toml
 default_model = "deepseek"
+
+[guard]
+allow_hosts = ["api.anthropic.com", "chatgpt.com"]
 
 [models.deepseek]
 provider = "openai"
 base_url = "https://api.deepseek.com/v1"
 model = "deepseek-reasoner"
+
+[models.opencode]
+provider = "openai"
+base_url = "https://opencode.ai/zen/go/v1"
+model = "glm-5"
+reasoning_effort = "medium"
 
 [models.claude]
 provider = "anthropic"

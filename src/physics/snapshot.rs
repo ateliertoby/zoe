@@ -1,9 +1,13 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,7 +19,9 @@ use walkdir::WalkDir;
 pub enum CloneBackend {
     /// macOS APFS `clonefile(2)` — zero-byte Copy-on-Write block sharing.
     ApfsCow,
-    /// Portable file copy fallback (non-APFS volume or non-macOS).
+    /// Linux `FICLONE` ioctl (Btrfs / XFS) — zero-byte Copy-on-Write reflink.
+    LinuxReflink,
+    /// Portable file copy fallback (e.g. Linux ext4 or cross-volume).
     CopyFallback,
 }
 
@@ -678,6 +684,31 @@ pub fn clone_file(src: &Path, dst: &Path) -> Result<CloneBackend> {
                 dst.display(),
                 err
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Linux kernel FICLONE = _IOW(0x94, 9, int) = 0x40049409
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        if let (Ok(src_file), Ok(dst_file)) = (
+            fs::File::open(src),
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dst),
+        ) {
+            let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
+            if rc == 0 {
+                if let Ok(meta) = src_file.metadata() {
+                    let _ = dst_file.set_permissions(meta.permissions());
+                }
+                return Ok(CloneBackend::LinuxReflink);
+            }
+            // Remove empty target before falling back to ordinary copy.
+            let _ = fs::remove_file(dst);
         }
     }
 

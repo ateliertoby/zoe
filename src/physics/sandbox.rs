@@ -29,6 +29,10 @@ impl Default for SandboxConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxBackend {
     MacOsSeatbelt,
+    /// Linux `bwrap` (bubblewrap): `--dev-bind / /` + `--unshare-pid` + `--ro-bind <store>` + `PR_SET_NO_NEW_PRIVS`.
+    LinuxBubblewrap,
+    /// Linux fallback without `bwrap`: enforces kernel `PR_SET_NO_NEW_PRIVS` (blocks sudo/su/setuid).
+    LinuxNoNewPrivs,
     Disabled,
     UnsupportedOs,
 }
@@ -113,6 +117,48 @@ pub fn proxy_env_vars(proxy_port: u16, ca_cert_path: Option<&Path>) -> Vec<(&'st
     vars
 }
 
+/// Build the Linux `bwrap` (bubblewrap) argument list matching zoe's `(allow default)` + red lines:
+/// - `--dev-bind / /`: allow default full access to workspace, tools, Unix sockets, localhost
+/// - `--unshare-pid --proc /proc --die-with-parent`: Red Line 1 (cannot see/kill host processes)
+/// - `bwrap` sets `PR_SET_NO_NEW_PRIVS` in kernel: Red Line 2 (blocks sudo/su/setuid forever)
+/// - `--ro-bind <store> <store>`: Red Line 3 (snapshot store mounted read-only at kernel level)
+pub fn linux_bwrap_args(cfg: &SandboxConfig, workdir: &Path, shell_cmd: &str) -> Vec<String> {
+    let mut args = vec![
+        "--dev-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+        "--unshare-pid".to_string(),
+        "--proc".to_string(),
+        "/proc".to_string(),
+        "--die-with-parent".to_string(),
+    ];
+    for path in &cfg.protected_write_paths {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let p = resolved.to_string_lossy().into_owned();
+        args.push("--ro-bind".to_string());
+        args.push(p.clone());
+        args.push(p);
+    }
+    args.push("--chdir".to_string());
+    args.push(workdir.to_string_lossy().into_owned());
+    args.push("--".to_string());
+    args.push("/bin/sh".to_string());
+    args.push("-c".to_string());
+    args.push(shell_cmd.to_string());
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn find_bwrap() -> Option<PathBuf> {
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Build a `tokio::process::Command` wrapped in Law 2 confinement + proxy env vars.
 pub fn build_shell_command(
     shell_cmd: &str,
@@ -133,10 +179,34 @@ pub fn build_shell_command(
             .arg(shell_cmd);
         (c, SandboxBackend::MacOsSeatbelt)
     } else {
-        // M4 will add Linux unprivileged user/pid/net namespace + Landlock backend.
-        let mut c = Command::new("/bin/sh");
-        c.arg("-c").arg(shell_cmd);
-        (c, SandboxBackend::UnsupportedOs)
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(bwrap) = find_bwrap() {
+                let mut c = Command::new(bwrap);
+                c.args(linux_bwrap_args(cfg, workdir, shell_cmd));
+                (c, SandboxBackend::LinuxBubblewrap)
+            } else {
+                // Fallback without bwrap: irreversibly set PR_SET_NO_NEW_PRIVS in child kernel state
+                // so sudo/su/setuid privilege escalation is still impossible.
+                let mut c = Command::new("/bin/sh");
+                c.arg("-c").arg(shell_cmd);
+                unsafe {
+                    c.pre_exec(|| {
+                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                (c, SandboxBackend::LinuxNoNewPrivs)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(shell_cmd);
+            (c, SandboxBackend::UnsupportedOs)
+        }
     };
 
     cmd.current_dir(workdir);
@@ -168,6 +238,21 @@ mod tests {
         assert!(profile.contains("(deny file-write*"));
         assert!(profile.contains("(deny network-outbound (remote ip \"*:*\"))"));
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+    }
+
+    #[test]
+    fn linux_bwrap_enforces_default_allow_pid_and_ro_store() {
+        let cfg = SandboxConfig {
+            protected_write_paths: vec![PathBuf::from("/var/zoe-store")],
+            proxy_port: Some(18080),
+            ca_cert_path: None,
+            enabled: true,
+        };
+        let args = linux_bwrap_args(&cfg, Path::new("/work"), "echo hi");
+        assert!(args.windows(3).any(|w| w == ["--dev-bind", "/", "/"]));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--die-with-parent".to_string()));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/var/zoe-store", "/var/zoe-store"]));
     }
 
     #[test]

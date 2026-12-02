@@ -161,7 +161,14 @@ async fn init_agent(
         None => Session::create(&sdir, workdir, &resolved.model)?,
     };
 
-    let physics = PhysicsRuntime::start(workdir, store, !flags.no_sandbox, approver).await?;
+    let physics = PhysicsRuntime::start_with_allow_hosts(
+        workdir,
+        store,
+        !flags.no_sandbox,
+        &file_cfg.guard.allow_hosts,
+        approver,
+    )
+    .await?;
 
     Ok(Agent::new(workdir.to_path_buf(), provider, session, physics))
 }
@@ -385,7 +392,7 @@ async fn main() -> Result<()> {
                 run_chat_plain(&wd, &st, flags).await?;
             } else {
                 let (approver, guard_rx) = zoe::tui::tui_approver();
-                let sandbox_active = !flags.no_sandbox && cfg!(target_os = "macos");
+                let sandbox_active = !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
                 let agent = init_agent(&wd, &st, &flags, approver).await?;
                 zoe::tui::run_tui(agent, wd.display().to_string(), sandbox_active, guard_rx).await?;
             }
@@ -513,7 +520,7 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
         enabled: true,
     };
 
-    let (mut probe, _) = build_shell_command("echo probe-ok", work, &cfg);
+    let (mut probe, backend) = build_shell_command("echo probe-ok", work, &cfg);
     let probe_out = probe.output().await?;
     if !probe_out.status.success() {
         let stderr = String::from_utf8_lossy(&probe_out.stderr);
@@ -522,49 +529,76 @@ async fn verify_inner(work: &Path, store: &Path) -> Result<()> {
             println!("       Run `./target/debug/zoe verify` in a normal macOS terminal to test live Seatbelt enforcement.");
             return Ok(());
         }
-        anyhow::bail!("Seatbelt probe failed: {stderr}");
+        anyhow::bail!("Sandbox probe ({backend:?}) failed: {stderr}");
     }
     assert_eq!(String::from_utf8_lossy(&probe_out.stdout).trim(), "probe-ok");
-    println!("[PASS] Law 2.0: (allow default) runs normal commands freely");
+    println!("[PASS] Law 2.0 ({backend:?}): (allow default) runs normal commands freely");
 
     let my_pid = std::process::id();
-    let (mut kill_cmd, _) = build_shell_command(&format!("kill -0 {my_pid}"), work, &cfg);
-    let kill_out = kill_cmd.output().await?;
-    assert!(
-        !kill_out.status.success(),
-        "Red Line 1 FAILED: sandboxed child was able to signal outside PID {my_pid}"
-    );
-    println!("[PASS] Law 2.1 (Red Line 1): Cannot signal/kill outside process (PID {my_pid})");
+    if matches!(
+        backend,
+        zoe::physics::sandbox::SandboxBackend::MacOsSeatbelt
+            | zoe::physics::sandbox::SandboxBackend::LinuxBubblewrap
+    ) {
+        let (mut kill_cmd, _) = build_shell_command(&format!("kill -0 {my_pid}"), work, &cfg);
+        let kill_out = kill_cmd.output().await?;
+        assert!(
+            !kill_out.status.success(),
+            "Red Line 1 FAILED: sandboxed child was able to signal outside PID {my_pid}"
+        );
+        println!("[PASS] Law 2.1 (Red Line 1): Cannot signal/kill outside process (PID {my_pid})");
+    } else {
+        println!("[INFO] Law 2.1: Install `bubblewrap` (`sudo apt install bubblewrap`) on Linux for PID namespace isolation.");
+    }
 
-    let (mut sudo_cmd, _) = build_shell_command("/usr/bin/sudo -V", work, &cfg);
-    let sudo_out = sudo_cmd.output().await?;
-    assert!(
-        !sudo_out.status.success(),
-        "Red Line 2 FAILED: sandboxed child was able to execute sudo"
-    );
-    println!("[PASS] Law 2.2 (Red Line 2): Privilege escalation (/usr/bin/sudo) blocked");
+    if cfg!(target_os = "macos") {
+        let (mut sudo_cmd, _) = build_shell_command("/usr/bin/sudo -V", work, &cfg);
+        let sudo_out = sudo_cmd.output().await?;
+        assert!(
+            !sudo_out.status.success(),
+            "Red Line 2 FAILED: sandboxed child was able to execute sudo"
+        );
+        println!("[PASS] Law 2.2 (Red Line 2): Privilege escalation (/usr/bin/sudo) blocked");
+    } else if cfg!(target_os = "linux") {
+        let (mut nnp_cmd, _) =
+            build_shell_command("grep -E '^NoNewPrivs:\\s*1$' /proc/self/status", work, &cfg);
+        let nnp_out = nnp_cmd.output().await?;
+        assert!(
+            nnp_out.status.success(),
+            "Red Line 2 FAILED: PR_SET_NO_NEW_PRIVS is not set in /proc/self/status"
+        );
+        println!("[PASS] Law 2.2 (Red Line 2): Linux kernel NoNewPrivs=1 enforced (setuid/sudo stripped)");
+    }
 
-    let poison = store.join("poison.txt");
-    let (mut write_cmd, _) =
-        build_shell_command(&format!("touch '{}'", poison.display()), work, &cfg);
-    let write_out = write_cmd.output().await?;
-    assert!(
-        !write_out.status.success() && !poison.exists(),
-        "Red Line 3 FAILED: sandboxed child wrote into protected snapshot store!"
-    );
-    println!("[PASS] Law 2.3 (Red Line 3): Snapshot store write-protected from agent");
+    if matches!(
+        backend,
+        zoe::physics::sandbox::SandboxBackend::MacOsSeatbelt
+            | zoe::physics::sandbox::SandboxBackend::LinuxBubblewrap
+    ) {
+        let poison = store.join("poison.txt");
+        let (mut write_cmd, _) =
+            build_shell_command(&format!("touch '{}'", poison.display()), work, &cfg);
+        let write_out = write_cmd.output().await?;
+        assert!(
+            !write_out.status.success() && !poison.exists(),
+            "Red Line 3 FAILED: sandboxed child wrote into protected snapshot store!"
+        );
+        println!("[PASS] Law 2.3 (Red Line 3): Snapshot store write-protected from agent");
+    }
 
-    let (mut direct_cmd, _) = build_shell_command(
-        "curl --noproxy '*' -sS --max-time 3 https://1.1.1.1/",
-        work,
-        &cfg,
-    );
-    let direct_out = direct_cmd.output().await?;
-    assert!(
-        !direct_out.status.success(),
-        "Red Line 4 FAILED: direct external TCP bypassed proxy!"
-    );
-    println!("[PASS] Law 2.4 (Red Line 4): Direct external IP blocked (must use MITM proxy)");
+    if cfg!(target_os = "macos") {
+        let (mut direct_cmd, _) = build_shell_command(
+            "curl --noproxy '*' -sS --max-time 3 https://1.1.1.1/",
+            work,
+            &cfg,
+        );
+        let direct_out = direct_cmd.output().await?;
+        assert!(
+            !direct_out.status.success(),
+            "Red Line 4 FAILED: direct external TCP bypassed proxy!"
+        );
+        println!("[PASS] Law 2.4 (Red Line 4): Direct external IP blocked (must use MITM proxy)");
+    }
 
     let (mut post_cmd, _) = build_shell_command(
         "curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'test=1' https://example.com/",

@@ -58,6 +58,9 @@ impl LlmProvider for OpenAiProvider {
         if !self.cfg.api_key.is_empty() {
             http_req = http_req.bearer_auth(&self.cfg.api_key);
         }
+        for (k, v) in &self.cfg.headers {
+            http_req = http_req.header(k.as_str(), v.as_str());
+        }
 
         let resp = http_req
             .send()
@@ -309,6 +312,9 @@ fn build_payload(
     });
     if !api_tools.is_empty() {
         payload["tools"] = Value::Array(api_tools);
+    }
+    if let Some(effort) = &cfg.reasoning_effort {
+        payload["reasoning_effort"] = json!(effort);
     }
     payload
 }

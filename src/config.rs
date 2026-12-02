@@ -25,12 +25,28 @@ pub struct ModelProfile {
     /// Optional thinking token budget (used by Anthropic extended thinking).
     #[serde(default)]
     pub thinking_budget: Option<u32>,
+    /// Optional reasoning effort (`low`, `medium`, `high` — used by OpenAI / OpenCode Go).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Extra HTTP headers sent on every request (e.g. `x-opencode-session` for OpenCode Go).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GuardConfig {
+    /// Hosts pre-approved for outbound mutating requests (e.g. LLM endpoints for sub-agents
+    /// like `claude -p` or `codex exec`: `api.anthropic.com`, `chatgpt.com`).
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub guard: GuardConfig,
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -45,6 +61,8 @@ pub struct ResolvedModel {
     pub api_key: String,
     pub max_tokens: u32,
     pub thinking_budget: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub headers: BTreeMap<String, String>,
 }
 
 /// CLI override options for model resolution.
@@ -112,6 +130,8 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 api_key,
                 max_tokens: prof.max_tokens.unwrap_or(8192),
                 thinking_budget: prof.thinking_budget,
+                reasoning_effort: prof.reasoning_effort.clone(),
+                headers: prof.headers.clone(),
             });
         }
     }
@@ -211,6 +231,8 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         api_key,
         max_tokens: 8192,
         thinking_budget: None,
+        reasoning_effort: None,
+        headers: BTreeMap::new(),
     })
 }
 
