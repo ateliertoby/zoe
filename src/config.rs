@@ -104,6 +104,7 @@ pub struct ModelOverrides {
     pub provider: Option<ProviderKind>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -167,9 +168,14 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 model: prof.model.clone(),
                 base_url,
                 api_key,
-                max_tokens: prof.max_tokens.unwrap_or(8192),
+                max_tokens: prof
+                    .max_tokens
+                    .unwrap_or_else(|| default_max_tokens(provider)),
                 thinking_budget: prof.thinking_budget,
-                reasoning_effort: prof.reasoning_effort.clone(),
+                reasoning_effort: ov
+                    .reasoning_effort
+                    .clone()
+                    .or_else(|| prof.reasoning_effort.clone()),
                 headers: prof.headers.clone(),
                 session_header,
                 reasoning_passback,
@@ -263,9 +269,12 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         model,
         base_url,
         api_key,
-        max_tokens: 8192,
+        max_tokens: default_max_tokens(provider),
         thinking_budget: None,
-        reasoning_effort: None,
+        reasoning_effort: ov
+            .reasoning_effort
+            .clone()
+            .or_else(|| default_reasoning_effort(provider).map(str::to_string)),
         headers: BTreeMap::new(),
         session_header,
         reasoning_passback,
@@ -341,10 +350,25 @@ pub fn default_model_id(p: ProviderKind) -> &'static str {
     match p {
         ProviderKind::OpenAi => "gpt-4.1",
         ProviderKind::Anthropic => "claude-sonnet-4-20250514",
-        ProviderKind::Gemini => "gemini-2.5-pro",
+        ProviderKind::Gemini => "gemini-4-neon",
         ProviderKind::OpenCodeGo => "glm-5",
         ProviderKind::OpenRouter => "anthropic/claude-sonnet-4",
         ProviderKind::Codex => "gpt-5.3-codex",
+    }
+}
+
+fn default_reasoning_effort(p: ProviderKind) -> Option<&'static str> {
+    match p {
+        ProviderKind::Gemini | ProviderKind::OpenCodeGo | ProviderKind::Codex => Some("medium"),
+        _ => None,
+    }
+}
+
+fn default_max_tokens(p: ProviderKind) -> u32 {
+    match p {
+        ProviderKind::Gemini => 32768,
+        ProviderKind::OpenCodeGo => 16384,
+        _ => 8192,
     }
 }
 
@@ -497,9 +521,24 @@ reasoning_effort = "high"
             provider: Some(ProviderKind::OpenAi),
             base_url: Some("http://127.0.0.1:1234/v1".into()),
             api_key: None,
+            reasoning_effort: None,
         };
         let resolved = resolve_model(&cfg, &ov).unwrap();
         assert_eq!(resolved.model, "qwen3-coder");
         assert!(resolved.api_key.is_empty());
+    }
+
+    #[test]
+    fn gemini_zero_config_defaults_to_gemini_4_neon_medium() {
+        let cfg = FileConfig::default();
+        let ov = ModelOverrides {
+            provider: Some(ProviderKind::Gemini),
+            api_key: Some("k-test".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_model(&cfg, &ov).unwrap();
+        assert_eq!(resolved.model, "gemini-4-neon");
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(resolved.max_tokens, 32768);
     }
 }

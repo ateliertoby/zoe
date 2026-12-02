@@ -71,6 +71,9 @@ struct AgentFlags {
     /// Override API base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:1234/v1)
     #[arg(long)]
     base_url: Option<String>,
+    /// Override reasoning effort (`low`, `medium`, `high`, etc.)
+    #[arg(long)]
+    effort: Option<String>,
     /// Resume a previous session (`latest` or session id)
     #[arg(long)]
     resume: Option<String>,
@@ -91,6 +94,7 @@ impl AgentFlags {
             model: self.model.or(fallback.model),
             provider: self.provider.or(fallback.provider),
             base_url: self.base_url.or(fallback.base_url),
+            effort: self.effort.or(fallback.effort),
             resume: self.resume.or(fallback.resume),
             show_thinking: self.show_thinking || fallback.show_thinking,
             plain: self.plain || fallback.plain,
@@ -202,6 +206,7 @@ async fn init_agent(
         provider: flags.provider.map(Into::into),
         base_url: flags.base_url.clone(),
         api_key: None,
+        reasoning_effort: flags.effort.clone(),
     };
     let resolved = resolve_model(&file_cfg, &overrides)?;
     let provider = build_provider(&resolved)?;
