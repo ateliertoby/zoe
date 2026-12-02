@@ -3,8 +3,9 @@ pub mod render;
 pub mod state;
 
 use crate::agent::{Agent, AgentEvent, run_review};
+use crate::brief;
 use crate::config::{
-    FileConfig, available_profile_names, default_config_path, load_file_config,
+    BriefConfig, FileConfig, available_profile_names, default_config_path, load_file_config,
     overrides_for_profile, resolve_model,
 };
 use crate::provider::{LlmProvider, Usage, build_provider};
@@ -42,8 +43,12 @@ enum WorkerCmd {
     SwitchModel(String),
     SetEffort(String),
     Review(Option<String>),
-    ClearContext,
+    /// `/clear` (`blank = false`: seamless pickup from `.zoe/brief.md`) or `/clear --blank`.
+    ClearContext {
+        blank: bool,
+    },
     CompactContext(Option<String>),
+    ShowBrief,
 }
 
 enum WorkerEvent {
@@ -65,7 +70,15 @@ enum WorkerEvent {
         notice: String,
     },
     ReviewDone(Result<(String, String), String>),
-    ContextCleared(Result<(), String>),
+    /// `/clear` finished: `Ok(brief)` carries the brief the new context starts from.
+    ContextCleared {
+        res: Result<Option<String>, String>,
+        blank: bool,
+    },
+    /// `/brief` result: `(brief, freshly generated)`, or `None` if there is nothing to show.
+    Brief(Result<Option<(String, bool)>, String>),
+    /// Non-intrusive status-bar note from the background brief updater.
+    BriefStatus(String),
     Compacted(Result<String, String>),
     /// Keepwarm status change, with the ping's usage and optional diagnostic notice.
     Keepwarm(KeepwarmState, Option<Usage>, Option<String>),
@@ -174,6 +187,65 @@ fn build_for_profile(
     build_provider(&resolved)
 }
 
+/// Max time `/clear` and `/brief` wait for an in-flight background brief update.
+const BRIEF_WAIT: Duration = Duration::from_secs(90);
+
+/// Wait (bounded) for the in-flight background brief update so readers see the freshest brief.
+async fn await_brief_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(t) = task.take() {
+        let _ = tokio::time::timeout(BRIEF_WAIT, t).await;
+    }
+}
+
+/// Current `.zoe/brief.md`, bootstrapping it from the live context with the active provider
+/// (warm prompt cache) when missing. `Ok(None)` if there is no brief and nothing to brief.
+async fn ensure_brief(agent: &Agent, max_chars: usize) -> Result<Option<(String, bool)>> {
+    if let Some(b) = brief::read_brief(agent.workdir()) {
+        return Ok(Some((b, false)));
+    }
+    if agent.session().context_messages().is_empty() {
+        return Ok(None);
+    }
+    let git = brief::git_snapshot(agent.physics()).await;
+    let text = agent.generate_brief(&git, max_chars).await?;
+    let written = brief::write_brief_atomic(agent.workdir(), &text, max_chars)?;
+    Ok(Some((written, true)))
+}
+
+/// Spawn the non-blocking end-of-turn brief rewrite. Tasks are chained so each one reads the
+/// brief its predecessor wrote; failures surface only as a transient status-bar note.
+fn spawn_brief_update(
+    agent: &Agent,
+    turn: String,
+    git: String,
+    active_profile: Option<String>,
+    max_chars: usize,
+    prev: Option<tokio::task::JoinHandle<()>>,
+    ev_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> tokio::task::JoinHandle<()> {
+    let workdir = agent.workdir().to_path_buf();
+    tokio::spawn(async move {
+        if let Some(p) = prev {
+            let _ = p.await;
+        }
+        let res = async {
+            let cfg = reload_config()?;
+            let name = cfg.brief.resolve_profile(&cfg).or(active_profile);
+            let provider = build_for_profile(name.as_deref(), None)?;
+            brief::update_brief(provider.as_ref(), &workdir, &git, &turn, max_chars).await
+        }
+        .await;
+        if let Err(e) = res {
+            let first = format!("{e:#}");
+            let first = first.lines().next().unwrap_or_default();
+            let _ = ev_tx.send(WorkerEvent::BriefStatus(format!(
+                "brief update skipped: {}",
+                brief::truncate_chars(first, 80)
+            )));
+        }
+    })
+}
+
 /// Run `/review [profile]` end-to-end in the main (unsandboxed-for-secrets) process.
 /// Returns `(reviewer_label, review_text)` after recording the note into the session.
 async fn run_review_cmd(agent: &mut Agent, profile: Option<String>) -> Result<(String, String)> {
@@ -231,6 +303,7 @@ pub async fn run_tui(
     workdir: String,
     sandbox_active: bool,
     keepwarm_secs: u64,
+    brief_cfg: BriefConfig,
 ) -> Result<()> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
@@ -250,6 +323,7 @@ pub async fn run_tui(
         let mut agent = agent;
         let mut profile = profile;
         let mut keepwarm = Keepwarm::new(keepwarm_secs);
+        let mut brief_task: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             // The worker runs one command at a time, so a keepwarm tick can only fire while
             // idle (no turn, compaction, or review in flight).
@@ -291,8 +365,23 @@ pub async fn run_tui(
                             let _ = ev_fwd.send(WorkerEvent::Agent(aev));
                         }
                     });
+                    let turn_start = agent.session().messages().len();
                     let res = agent.send_turn(&prompt, atx).await;
                     let _ = fwd.await;
+                    if res.is_ok() && brief_cfg.enabled {
+                        let msgs = agent.session().messages();
+                        let turn = brief::turn_snapshot(&msgs[turn_start.min(msgs.len())..]);
+                        let git = brief::git_snapshot(agent.physics()).await;
+                        brief_task = Some(spawn_brief_update(
+                            &agent,
+                            turn,
+                            git,
+                            profile.clone(),
+                            brief_cfg.max_chars,
+                            brief_task.take(),
+                            ev_tx.clone(),
+                        ));
+                    }
                     match res {
                         // An end-of-turn auto-compact leaves a context that was never sent
                         // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
@@ -401,12 +490,35 @@ pub async fn run_tui(
                         .map_err(|e| format!("{e:#}"));
                     let _ = ev_tx.send(WorkerEvent::ReviewDone(res));
                 }
-                WorkerCmd::ClearContext => {
-                    let res = agent.clear_context().map_err(|e| format!("{e:#}"));
+                WorkerCmd::ClearContext { blank } => {
+                    let res = async {
+                        let brief = if blank || !brief_cfg.enabled {
+                            None
+                        } else {
+                            await_brief_task(&mut brief_task).await;
+                            ensure_brief(&agent, brief_cfg.max_chars)
+                                .await
+                                .map_err(|e| e.context("bootstrap .zoe/brief.md (use `/clear --blank` to skip)"))?
+                                .map(|(b, _)| b)
+                        };
+                        agent.clear_context(brief.clone())?;
+                        anyhow::Ok(brief)
+                    }
+                    .await
+                    .map_err(|e| format!("{e:#}"));
                     if res.is_ok() {
                         keepwarm_change = keepwarm.pause();
                     }
-                    let _ = ev_tx.send(WorkerEvent::ContextCleared(res));
+                    let _ = ev_tx.send(WorkerEvent::ContextCleared { res, blank });
+                }
+                WorkerCmd::ShowBrief => {
+                    await_brief_task(&mut brief_task).await;
+                    let res = if brief_cfg.enabled {
+                        ensure_brief(&agent, brief_cfg.max_chars).await
+                    } else {
+                        Ok(brief::read_brief(agent.workdir()).map(|b| (b, false)))
+                    };
+                    let _ = ev_tx.send(WorkerEvent::Brief(res.map_err(|e| format!("{e:#}"))));
                 }
                 WorkerCmd::CompactContext(focus) => {
                     let res = agent
@@ -526,13 +638,40 @@ fn handle_worker_event(
                 Err(e) => state.push_notice(format!("[review error] {e}"), true),
             }
         }
-        WorkerEvent::ContextCleared(res) => match res {
-            Ok(()) => {
-                state.push_boundary(BoundaryKind::Clear, None);
-                state.set_status_notice("context cleared");
+        WorkerEvent::ContextCleared { res, blank } => {
+            state.streaming = false;
+            match res {
+                Ok(brief) => {
+                    let note = if brief.is_some() {
+                        "fresh context with .zoe/brief.md (Ctrl+O to view brief)"
+                    } else {
+                        "context cleared"
+                    };
+                    state.push_clear(brief, blank);
+                    state.set_status_notice(note);
+                }
+                Err(e) => state.push_notice(format!("[clear error] {e}"), true),
             }
-            Err(e) => state.push_notice(format!("[clear error] {e}"), true),
-        },
+        }
+        WorkerEvent::Brief(res) => {
+            state.streaming = false;
+            match res {
+                Ok(Some((text, generated))) => state.push_notice(
+                    format!(
+                        "[brief] .zoe/brief.md ({} chars{})\n{text}",
+                        text.chars().count(),
+                        if generated { ", generated from current context" } else { "" }
+                    ),
+                    false,
+                ),
+                Ok(None) => state.push_notice(
+                    "[brief] no .zoe/brief.md yet (it is written after your next turn)",
+                    false,
+                ),
+                Err(e) => state.push_notice(format!("[brief error] {e}"), true),
+            }
+        }
+        WorkerEvent::BriefStatus(msg) => state.set_status_notice(msg),
         WorkerEvent::Compacted(res) => {
             state.streaming = false;
             match res {
@@ -793,8 +932,24 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
-                    "/clear" => {
-                        let _ = cmd_tx.send(WorkerCmd::ClearContext);
+                    _ if slash_arg(trimmed, "/clear").is_some() => {
+                        match slash_arg(trimmed, "/clear").flatten() {
+                            None => {
+                                state.streaming = true;
+                                state.set_status_notice("clearing context (picking up .zoe/brief.md)...");
+                                let _ = cmd_tx.send(WorkerCmd::ClearContext { blank: false });
+                            }
+                            Some("--blank" | "blank") => {
+                                state.streaming = true;
+                                let _ = cmd_tx.send(WorkerCmd::ClearContext { blank: true });
+                            }
+                            Some(_) => state.push_notice("usage: /clear [--blank]", true),
+                        }
+                    }
+                    "/brief" => {
+                        state.streaming = true;
+                        state.set_status_notice("reading .zoe/brief.md...");
+                        let _ = cmd_tx.send(WorkerCmd::ShowBrief);
                     }
                     _ if slash_arg(trimmed, "/compact").is_some() => {
                         let focus = slash_arg(trimmed, "/compact").flatten().map(str::to_string);

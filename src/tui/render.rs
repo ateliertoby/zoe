@@ -431,7 +431,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLay
     let title = if state.streaming {
         " Prompt (waiting for turn...) "
     } else {
-        " Prompt (/model · /review · /compact · /clear · /rewind) "
+        " Prompt (/model · /review · /compact · /clear · /brief · /rewind) "
     };
     let block = RBlock::default()
         .borders(Borders::ALL)

@@ -222,11 +222,44 @@ impl Agent {
         &mut self.physics
     }
 
-    /// Start a fresh model context (`/clear`); the on-disk timeline is preserved.
-    pub fn clear_context(&mut self) -> Result<()> {
-        self.session.push_boundary(BoundaryKind::Clear, None)?;
+    /// Start a fresh model context (`/clear`); the on-disk timeline is preserved. With a
+    /// `brief`, the new context starts from `.zoe/brief.md`; without, it is truly empty.
+    pub fn clear_context(&mut self, brief: Option<String>) -> Result<()> {
+        self.session.push_boundary(BoundaryKind::Clear, brief)?;
         self.last_input_tokens = 0;
         Ok(())
+    }
+
+    /// Bootstrap `.zoe/brief.md` content from the current context with the active provider.
+    /// Sends the same `tools -> system -> messages` prefix as a normal turn so the request
+    /// hits the warm prompt cache; any tool call in the reply is ignored.
+    pub async fn generate_brief(&self, git: &str, max_chars: usize) -> Result<String> {
+        let mut messages = self.session.context_messages();
+        if messages.is_empty() {
+            anyhow::bail!("nothing to brief in current context");
+        }
+        let existing = crate::brief::read_brief(&self.workdir);
+        let instruction =
+            crate::brief::brief_instruction(max_chars, existing.as_deref(), git, None);
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => {
+                last.content.push(ContentBlock::Text { text: instruction })
+            }
+            _ => messages.push(Message::user_text(instruction)),
+        }
+        let tools = tool_definitions();
+        let req = CompletionRequest {
+            system: &self.system_prompt,
+            messages: &messages,
+            tools: &tools,
+            session_id: self.session.id(),
+            max_tokens_override: None,
+        };
+        let text = collect_text(self.provider.as_ref(), req).await?;
+        if text.is_empty() {
+            anyhow::bail!("brief generation returned no text");
+        }
+        Ok(text)
     }
 
     /// Summarize the current context into a handoff note (`/compact [focus]`) with a
@@ -517,7 +550,7 @@ What was in progress right before compaction and the concrete next action (comma
 Be specific (exact paths, commands, identifiers, error messages) and omit pleasantries.";
 
 /// Stream a tool-free request and return its trimmed text output.
-async fn collect_text(provider: &dyn LlmProvider, req: CompletionRequest<'_>) -> Result<String> {
+pub(crate) async fn collect_text(provider: &dyn LlmProvider, req: CompletionRequest<'_>) -> Result<String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     let collector = tokio::spawn(async move {
         let mut text = String::new();
@@ -749,10 +782,43 @@ mod tests {
         assert_eq!(ctx.len(), 1);
         assert!(ctx[0].text_summary().ends_with(&summary));
 
-        agent.clear_context().unwrap();
+        agent.clear_context(None).unwrap();
         assert!(agent.session().context_messages().is_empty());
+        let err = agent.generate_brief("(clean)", 8000).await.unwrap_err();
+        assert!(err.to_string().contains("nothing to brief"));
         let err = agent.compact_context(None).await.unwrap_err();
         assert!(err.to_string().contains("nothing to compact"));
+    }
+
+    #[tokio::test]
+    async fn generate_brief_reuses_cached_prefix_and_clear_carries_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(dir.path(), vec![]).await;
+        agent.session_mut().push(Message::user_text("build it")).unwrap();
+        agent
+            .session_mut()
+            .push(Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "done".into() }] })
+            .unwrap();
+        let prompt_before = agent.system_prompt().to_string();
+
+        // ScriptedProvider replies to tool-bearing requests with the (empty) next round.
+        let err = agent.generate_brief("(clean)", 8000).await.unwrap_err();
+        assert!(err.to_string().contains("no text"));
+        {
+            let seen = seen.lock().unwrap();
+            let req = seen.last().unwrap();
+            assert!(req.has_tools, "same tool prefix as normal turns so the cache can hit");
+            assert_eq!(req.messages.len(), 3);
+            let note = req.messages[2].text_summary();
+            assert!(note.contains("## Current Goal & Why") && note.contains("(clean)"));
+        }
+
+        agent.clear_context(Some("## Current Goal & Why\nship".into())).unwrap();
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 1);
+        assert!(ctx[0].text_summary().starts_with("[Project brief (.zoe/brief.md)"));
+        assert_eq!(agent.last_input_tokens(), 0);
+        assert_eq!(agent.system_prompt(), prompt_before, "brief never enters the system prompt");
     }
 
     #[tokio::test]
