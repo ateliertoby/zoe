@@ -53,6 +53,9 @@ pub struct Agent {
     compact_buffer_tokens: u64,
     /// Prompt size of the most recent request in the current context (0 after a boundary).
     last_input_tokens: u64,
+    /// Skip the end-of-turn soft-threshold auto-compact; the caller hands off instead
+    /// (e.g. a brief-backed auto-clear). The mid-turn hard ceiling still compacts.
+    defer_soft_compact: bool,
 }
 
 impl Agent {
@@ -81,6 +84,7 @@ impl Agent {
             compact_at_tokens: DEFAULT_COMPACT_AT_TOKENS,
             compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
             last_input_tokens: 0,
+            defer_soft_compact: false,
         }
     }
 
@@ -97,7 +101,13 @@ impl Agent {
         self.last_input_tokens
     }
 
-    fn over_soft_limit(&self) -> bool {
+    /// Leave the end-of-turn soft-threshold handoff to the caller (see `over_soft_limit`).
+    pub fn set_defer_soft_compact(&mut self, defer: bool) {
+        self.defer_soft_compact = defer;
+    }
+
+    /// `true` once the last prompt reached the soft auto-compact threshold.
+    pub fn over_soft_limit(&self) -> bool {
         self.compact_at_tokens > 0 && self.last_input_tokens >= self.compact_at_tokens
     }
 
@@ -505,7 +515,7 @@ impl Agent {
                 result_blocks.push(ContentBlock::Text {
                     text: format!(
                         "[harness] Context reached {} tokens (threshold {}). Finish your current \
-                         step cleanly; automatic handoff compaction will run after this turn \
+                         step cleanly; automatic handoff will run after this turn \
                          (hard limit {}).",
                         self.last_input_tokens,
                         self.compact_at_tokens,
@@ -527,7 +537,7 @@ impl Agent {
             }
         }
 
-        if self.over_soft_limit() {
+        if !self.defer_soft_compact && self.over_soft_limit() {
             self.auto_compact(&events).await?;
         }
 
@@ -1025,6 +1035,43 @@ mod tests {
         assert_eq!(ctx.len(), 2);
         assert_eq!(ctx[1].text_summary(), "finished");
         assert_eq!(agent.last_input_tokens(), 300);
+    }
+
+    #[tokio::test]
+    async fn deferred_soft_compact_skips_end_of_turn_but_keeps_hard_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![usage(1200, 0), read_call("t1")],
+                vec![usage(1300, 0), StreamEvent::TextDelta("done".into())],
+            ],
+        )
+        .await;
+        agent.set_context_limits(1000, 500);
+        agent.set_defer_soft_compact(true);
+        let events = run_turn(&mut agent, "go").await;
+        assert!(compacted_positions(&events).is_empty(), "soft handoff is left to the caller");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(seen.lock().unwrap().iter().all(|r| r.has_tools));
+        assert!(agent.over_soft_limit());
+        assert_eq!(agent.last_input_tokens(), 1300);
+
+        // The mid-turn hard ceiling remains a safety fuse.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![usage(1600, 0), read_call("t1")],
+                vec![usage(300, 0), StreamEvent::TextDelta("finished".into())],
+            ],
+        )
+        .await;
+        agent.set_context_limits(1000, 500);
+        agent.set_defer_soft_compact(true);
+        let events = run_turn(&mut agent, "go").await;
+        assert_eq!(compacted_positions(&events).len(), 1);
+        assert!(!seen.lock().unwrap()[1].has_tools, "forced mid-turn compaction");
     }
 
     #[tokio::test]
