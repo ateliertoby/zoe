@@ -463,8 +463,25 @@ async fn main() -> Result<()> {
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
                 let agent = init_agent(&wd, &st, &flags, approver).await?;
-                zoe::tui::run_tui(agent, wd.display().to_string(), sandbox_active, guard_rx)
-                    .await?;
+                // Active profile for live `/effort` re-resolution: explicit `-m`, else the
+                // built-in preset matching `--provider`, else config default / auto-detect.
+                let profile = flags.model.clone().or_else(|| {
+                    flags.provider.and_then(|p| match ProviderKind::from(p) {
+                        ProviderKind::Gemini => Some("gemini".to_string()),
+                        ProviderKind::Codex => Some("codex".to_string()),
+                        ProviderKind::OpenCodeGo => Some("opencode".to_string()),
+                        ProviderKind::OpenRouter => Some("openrouter".to_string()),
+                        _ => None,
+                    })
+                });
+                zoe::tui::run_tui(
+                    agent,
+                    profile,
+                    wd.display().to_string(),
+                    sandbox_active,
+                    guard_rx,
+                )
+                .await?;
             }
         }
         Commands::Ask { flags, prompt } => {

@@ -21,10 +21,12 @@
 <1-2 short paragraphs explaining WHY: root cause, constraint, or trade-off
 for a maintainer reading git log later.>
 
-Co-Authored-By: <Model Display Name> <effort>
+Planned-By: <Model Display Name> <effort>
+Implemented-By: <Model Display Name> <effort>
+Reviewed-By: <Model Display Name> <effort>
 ```
 
 - `type`: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`.
 - `scope`: module or subsystem name (`tui`, `proxy`, `sandbox`, `snapshot`, `openai`, `codex`, `config`, `secrets`, `agent`, `cli`).
-- `Co-Authored-By`: use the human-readable model display name and reasoning effort (no synthetic email, no session URLs). Omit effort if unknown.
+- Trailers: use `Planned-By`, `Implemented-By`, and `Reviewed-By` to credit each participating model role (or `Co-Authored-By` for single-model commits). Always use the human-readable model display name and reasoning effort (no synthetic email, no session URLs). Omit effort if unknown.
 - Never commit local paths, credentials, or private handoff notes into public history.

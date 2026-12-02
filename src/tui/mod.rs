@@ -2,7 +2,12 @@ pub mod clip;
 pub mod render;
 pub mod state;
 
-use crate::agent::{Agent, AgentEvent};
+use crate::agent::{Agent, AgentEvent, run_review};
+use crate::config::{
+    FileConfig, available_profile_names, default_config_path, load_file_config,
+    overrides_for_profile, resolve_model,
+};
+use crate::provider::{LlmProvider, build_provider};
 use crate::physics::proxy::{ApprovalCallback, Decision, OutboundRequest};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use anyhow::Result;
@@ -32,6 +37,10 @@ enum WorkerCmd {
         bytes: bool,
     },
     Rewind(usize),
+    ListModels,
+    SwitchModel(String),
+    SetEffort(String),
+    Review(Option<String>),
 }
 
 enum WorkerEvent {
@@ -43,6 +52,57 @@ enum WorkerEvent {
     },
     Diff(Result<Vec<FileDiff>, String>),
     Rewound(Result<RewindReport, String>),
+    Notice {
+        text: String,
+        is_error: bool,
+    },
+    ModelSwitched {
+        model: String,
+        effort: Option<String>,
+        notice: String,
+    },
+    ReviewDone(Result<(String, String), String>),
+}
+
+const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn reload_config() -> Result<FileConfig> {
+    load_file_config(default_config_path().as_deref())
+}
+
+fn effort_label(model: &str, effort: Option<&str>) -> String {
+    match effort {
+        Some(e) if !e.is_empty() => format!("{model} ({e})"),
+        _ => model.to_string(),
+    }
+}
+
+/// Resolve and build a provider for `profile` (optionally forcing an effort level).
+fn build_for_profile(
+    profile: Option<&str>,
+    effort: Option<String>,
+) -> Result<Box<dyn LlmProvider>> {
+    let cfg = reload_config()?;
+    let ov = overrides_for_profile(&cfg, profile, effort);
+    let resolved = resolve_model(&cfg, &ov)?;
+    build_provider(&resolved)
+}
+
+/// Run `/review [profile]` end-to-end in the main (unsandboxed-for-secrets) process.
+/// Returns `(reviewer_label, review_text)` after recording the note into the session.
+async fn run_review_cmd(agent: &mut Agent, profile: Option<String>) -> Result<(String, String)> {
+    let cfg = reload_config()?;
+    let name = profile.unwrap_or_else(|| {
+        if cfg.models.contains_key("sol") { "sol".into() } else { "codex".into() }
+    });
+    let ov = overrides_for_profile(&cfg, Some(&name), None);
+    let resolved = resolve_model(&cfg, &ov)?;
+    let reviewer = build_provider(&resolved)?;
+    let label = effort_label(reviewer.model_name(), reviewer.reasoning_effort());
+    let payload = agent.collect_review_payload().await?;
+    let review = run_review(reviewer.as_ref(), &payload).await?;
+    agent.record_review_note(&label, &review)?;
+    Ok((label, review))
 }
 
 /// Build an `ApprovalCallback` that forwards outbound guard requests into the TUI event loop.
@@ -97,6 +157,7 @@ impl Drop for TerminalGuard {
 
 pub async fn run_tui(
     agent: Agent,
+    profile: Option<String>,
     workdir: String,
     sandbox_active: bool,
     mut guard_rx: mpsc::UnboundedReceiver<PendingGuard>,
@@ -109,6 +170,7 @@ pub async fn run_tui(
         sandbox_active,
         agent.session().messages(),
     );
+    state.effort = agent.reasoning_effort().map(str::to_string);
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
@@ -116,6 +178,7 @@ pub async fn run_tui(
     // Dedicated background worker owns `Agent` so the TUI stays 100% responsive during turns.
     tokio::spawn(async move {
         let mut agent = agent;
+        let mut profile = profile;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 WorkerCmd::SendTurn(prompt) => {
@@ -154,6 +217,76 @@ pub async fn run_tui(
                         .rewind(step)
                         .map_err(|e| format!("{e:#}"));
                     let _ = ev_tx.send(WorkerEvent::Rewound(res));
+                }
+                WorkerCmd::ListModels => {
+                    let ev = match reload_config() {
+                        Ok(cfg) => WorkerEvent::Notice {
+                            text: format!(
+                                "[model] active: {}  profile: {}\navailable: {}\nusage: /model <name> · /effort <{}>",
+                                effort_label(agent.model_name(), agent.reasoning_effort()),
+                                profile.as_deref().unwrap_or("(default)"),
+                                available_profile_names(&cfg).join(", "),
+                                EFFORT_LEVELS.join("|"),
+                            ),
+                            is_error: false,
+                        },
+                        Err(e) => WorkerEvent::Notice {
+                            text: format!("[model error] {e:#}"),
+                            is_error: true,
+                        },
+                    };
+                    let _ = ev_tx.send(ev);
+                }
+                WorkerCmd::SwitchModel(name) => {
+                    let ev = match build_for_profile(Some(&name), None) {
+                        Ok(p) => {
+                            agent.set_provider(p);
+                            profile = Some(name.clone());
+                            let model = agent.model_name().to_string();
+                            let effort = agent.reasoning_effort().map(str::to_string);
+                            WorkerEvent::ModelSwitched {
+                                notice: format!(
+                                    "[model] switched to `{name}` → {}",
+                                    effort_label(&model, effort.as_deref())
+                                ),
+                                model,
+                                effort,
+                            }
+                        }
+                        Err(e) => WorkerEvent::Notice {
+                            text: format!("[model error] `{name}`: {e:#} (keeping {})", agent.model_name()),
+                            is_error: true,
+                        },
+                    };
+                    let _ = ev_tx.send(ev);
+                }
+                WorkerCmd::SetEffort(level) => {
+                    let ev = match build_for_profile(profile.as_deref(), Some(level.clone())) {
+                        Ok(p) => {
+                            agent.set_provider(p);
+                            let model = agent.model_name().to_string();
+                            let effort = agent.reasoning_effort().map(str::to_string);
+                            WorkerEvent::ModelSwitched {
+                                notice: format!(
+                                    "[effort] set to {level} → {}",
+                                    effort_label(&model, effort.as_deref())
+                                ),
+                                model,
+                                effort,
+                            }
+                        }
+                        Err(e) => WorkerEvent::Notice {
+                            text: format!("[effort error] {e:#}"),
+                            is_error: true,
+                        },
+                    };
+                    let _ = ev_tx.send(ev);
+                }
+                WorkerCmd::Review(name) => {
+                    let res = run_review_cmd(&mut agent, name)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = ev_tx.send(WorkerEvent::ReviewDone(res));
                 }
             }
         }
@@ -239,6 +372,29 @@ fn handle_worker_event(
                     false,
                 ),
                 Err(e) => state.push_notice(format!("[rewind error] {e}"), true),
+            }
+        }
+        WorkerEvent::Notice { text, is_error } => state.push_notice(text, is_error),
+        WorkerEvent::ModelSwitched {
+            model,
+            effort,
+            notice,
+        } => {
+            state.model = model;
+            state.effort = effort;
+            state.push_notice(notice, false);
+        }
+        WorkerEvent::ReviewDone(res) => {
+            state.streaming = false;
+            match res {
+                Ok((label, review)) => {
+                    state.push_notice(
+                        format!("[review via {label}] (recorded for the main model to adjudicate next turn)"),
+                        false,
+                    );
+                    state.blocks.push(state::Block::Assistant { text: review });
+                }
+                Err(e) => state.push_notice(format!("[review error] {e}"), true),
             }
         }
     }
@@ -507,6 +663,39 @@ fn handle_key(
                         *all_expanded = false;
                         state.set_all_collapsible(false);
                     }
+                    _ if slash_arg(trimmed, "/model").is_some() => {
+                        match slash_arg(trimmed, "/model").flatten() {
+                            None => {
+                                let _ = cmd_tx.send(WorkerCmd::ListModels);
+                            }
+                            Some(name) => {
+                                let _ = cmd_tx.send(WorkerCmd::SwitchModel(name.to_string()));
+                            }
+                        }
+                    }
+                    _ if slash_arg(trimmed, "/effort").is_some() => {
+                        match slash_arg(trimmed, "/effort").flatten() {
+                            Some(level) if EFFORT_LEVELS.contains(&level) => {
+                                let _ = cmd_tx.send(WorkerCmd::SetEffort(level.to_string()));
+                            }
+                            _ => state.push_notice(
+                                format!("usage: /effort <{}>", EFFORT_LEVELS.join("|")),
+                                true,
+                            ),
+                        }
+                    }
+                    _ if slash_arg(trimmed, "/review").is_some() => {
+                        let name = slash_arg(trimmed, "/review").flatten().map(str::to_string);
+                        state.streaming = true;
+                        state.push_notice(
+                            format!(
+                                "[review] collecting diff and asking {} for an independent review...",
+                                name.as_deref().unwrap_or("sol/codex")
+                            ),
+                            false,
+                        );
+                        let _ = cmd_tx.send(WorkerCmd::Review(name));
+                    }
                     _ => {
                         state.push_user_turn(trimmed.to_string());
                         let _ = cmd_tx.send(WorkerCmd::SendTurn(trimmed.to_string()));
@@ -529,6 +718,19 @@ fn handle_key(
     }
 }
 
+/// Parse `/cmd` or `/cmd <arg>`: `None` if not this command, `Some(None)` if no argument.
+fn slash_arg<'a>(input: &'a str, cmd: &str) -> Option<Option<&'a str>> {
+    let rest = input.strip_prefix(cmd)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let arg = rest.trim();
+    Some((!arg.is_empty()).then_some(arg))
+}
+
 fn request_modal_diff(modal: &RewindModal, cmd_tx: &mpsc::UnboundedSender<WorkerCmd>) {
     if let Some(step) = modal.selected_step() {
         let _ = cmd_tx.send(WorkerCmd::LoadDiff {
@@ -536,5 +738,18 @@ fn request_modal_diff(modal: &RewindModal, cmd_tx: &mpsc::UnboundedSender<Worker
             to: step,
             bytes: modal.byte_mode,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slash_arg;
+
+    #[test]
+    fn slash_arg_parses_command_and_optional_argument() {
+        assert_eq!(slash_arg("/model", "/model"), Some(None));
+        assert_eq!(slash_arg("/model  sol ", "/model"), Some(Some("sol")));
+        assert_eq!(slash_arg("/modelx", "/model"), None);
+        assert_eq!(slash_arg("hello /model", "/model"), None);
     }
 }
