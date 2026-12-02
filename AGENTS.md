@@ -28,5 +28,5 @@ Reviewed-By: <Model Display Name> <effort>
 
 - `type`: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`.
 - `scope`: module or subsystem name (`tui`, `proxy`, `sandbox`, `snapshot`, `openai`, `codex`, `config`, `secrets`, `agent`, `cli`).
-- Trailers: use `Planned-By`, `Implemented-By`, and `Reviewed-By` to credit each participating model role (or `Co-Authored-By` for single-model commits). Always use the human-readable model display name and reasoning effort (no synthetic email, no session URLs). Omit effort if unknown.
+- Trailers: use `Planned-By`, `Implemented-By`, and `Reviewed-By` to credit each participating model role (or `Co-Authored-By` for single-model commits). Only add `Reviewed-By` when an independent reviewer (different from the planner/implementer) reviewed the change; do not duplicate the same model across `Planned-By` and `Reviewed-By`. Always use the human-readable model display name and reasoning effort (no synthetic email, no session URLs). Omit effort if unknown.
 - Never commit local paths, credentials, or private handoff notes into public history.
