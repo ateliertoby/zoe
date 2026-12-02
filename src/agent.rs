@@ -30,8 +30,19 @@ pub enum AgentEvent {
     },
     Usage(Usage),
     QuotaInfo(String),
+    /// Context was compacted into a handoff summary (`auto` = triggered by the harness).
+    Compacted {
+        summary: String,
+        auto: bool,
+    },
     TurnFinished,
 }
+
+/// Defaults mirrored from `config::ContextConfig`.
+pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
+pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
+/// Output cap for keepwarm pings: just enough to get a usage report back.
+const KEEPWARM_MAX_TOKENS: u32 = 16;
 
 pub struct Agent {
     workdir: PathBuf,
@@ -40,6 +51,10 @@ pub struct Agent {
     physics: PhysicsRuntime,
     system_prompt: String,
     user_agents: Option<PathBuf>,
+    compact_at_tokens: u64,
+    compact_buffer_tokens: u64,
+    /// Prompt size of the most recent request in the current context (0 after a boundary).
+    last_input_tokens: u64,
 }
 
 impl Agent {
@@ -65,7 +80,33 @@ impl Agent {
             physics,
             system_prompt,
             user_agents,
+            compact_at_tokens: DEFAULT_COMPACT_AT_TOKENS,
+            compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
+            last_input_tokens: 0,
         }
+    }
+
+    /// Configure harness auto-compact: soft threshold `at` (0 disables) plus a hard-ceiling
+    /// `buffer` (forced mid-turn compaction at `at + buffer`).
+    pub fn set_context_limits(&mut self, at: u64, buffer: u64) {
+        self.compact_at_tokens = at;
+        self.compact_buffer_tokens = buffer;
+    }
+
+    /// Prompt size of the most recent request; `0` if the context has not been sent since
+    /// the last `/clear` or compaction.
+    pub fn last_input_tokens(&self) -> u64 {
+        self.last_input_tokens
+    }
+
+    fn over_soft_limit(&self) -> bool {
+        self.compact_at_tokens > 0 && self.last_input_tokens >= self.compact_at_tokens
+    }
+
+    fn over_hard_limit(&self) -> bool {
+        self.compact_at_tokens > 0
+            && self.last_input_tokens
+                >= self.compact_at_tokens.saturating_add(self.compact_buffer_tokens)
     }
 
     pub fn model_name(&self) -> &str {
@@ -185,7 +226,9 @@ impl Agent {
 
     /// Start a fresh model context (`/clear`); the on-disk timeline is preserved.
     pub fn clear_context(&mut self) -> Result<()> {
-        self.session.push_boundary(BoundaryKind::Clear, None)
+        self.session.push_boundary(BoundaryKind::Clear, None)?;
+        self.last_input_tokens = 0;
+        Ok(())
     }
 
     /// Summarize the current context into a handoff note (`/compact [focus]`) with a
@@ -211,6 +254,7 @@ impl Agent {
             messages: &messages,
             tools: &[],
             session_id: self.session.id(),
+            max_tokens_override: None,
         };
         let summary = collect_text(self.provider.as_ref(), req).await?;
         if summary.is_empty() {
@@ -218,7 +262,59 @@ impl Agent {
         }
         self.session
             .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
+        self.last_input_tokens = 0;
         Ok(summary)
+    }
+
+    /// Harness-triggered compaction; announces the result on `events`.
+    async fn auto_compact(&mut self, events: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
+        let summary = self
+            .compact_context(None)
+            .await
+            .map_err(|e| e.context("auto-compact failed"))?;
+        let _ = events.send(AgentEvent::Compacted { summary, auto: true });
+        Ok(())
+    }
+
+    /// Re-send the current context prefix with a one-word ping and a tiny output cap so the
+    /// provider's prompt cache stays warm while the operator is idle. Never mutates the session.
+    ///
+    /// The request carries the same system prompt *and tool definitions* as a normal turn:
+    /// providers key the cache on `tools -> system -> messages`, so a tool-free request would
+    /// never hit the cache it is meant to keep warm. Any tool call in the reply is discarded.
+    pub async fn keepwarm_ping(&self) -> Result<Usage> {
+        let mut messages = self.session.context_messages();
+        if messages.is_empty() {
+            anyhow::bail!("empty context");
+        }
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(ContentBlock::Text {
+                text: "ping".into(),
+            }),
+            _ => messages.push(Message::user_text("ping")),
+        }
+        let tools = tool_definitions();
+        let req = CompletionRequest {
+            system: &self.system_prompt,
+            messages: &messages,
+            tools: &tools,
+            session_id: self.session.id(),
+            max_tokens_override: Some(KEEPWARM_MAX_TOKENS),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let collector = tokio::spawn(async move {
+            let mut usage = None;
+            while let Some(ev) = rx.recv().await {
+                if let StreamEvent::Usage(u) = ev {
+                    usage = Some(u);
+                }
+            }
+            usage
+        });
+        self.provider.stream(req, tx).await?;
+        collector
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("keepwarm ping returned no usage"))
     }
 
     /// Run one full user turn (including multi-round tool calls) and emit events to `events`.
@@ -229,6 +325,8 @@ impl Agent {
     ) -> Result<()> {
         self.session.push(Message::user_text(user_prompt))?;
         let tools = tool_definitions();
+        // Whether the soft-threshold wrap-up note was already sent since the last compaction.
+        let mut warned = false;
 
         for _round in 0..MAX_TOOL_ROUNDS {
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -238,6 +336,7 @@ impl Agent {
                 messages: &context,
                 tools: &tools,
                 session_id: self.session.id(),
+                max_tokens_override: None,
             };
 
             let events_fwd = events.clone();
@@ -247,6 +346,7 @@ impl Agent {
                 let mut reasoning_items: Vec<(String, Vec<Value>)> = Vec::new();
                 let mut text = String::new();
                 let mut tool_calls: Vec<(String, String, Value, Option<Value>)> = Vec::new();
+                let mut input_tokens: Option<u64> = None;
 
                 while let Some(ev) = rx.recv().await {
                     match ev {
@@ -278,6 +378,7 @@ impl Agent {
                             tool_calls.push((id, name, input, extra_content));
                         }
                         StreamEvent::Usage(u) => {
+                            input_tokens = Some(u.input_tokens);
                             let _ = events_fwd.send(AgentEvent::Usage(u));
                         }
                         StreamEvent::QuotaInfo(q) => {
@@ -285,11 +386,15 @@ impl Agent {
                         }
                     }
                 }
-                (thinking, thinking_sig, reasoning_items, text, tool_calls)
+                (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens)
             });
 
             self.provider.stream(req, tx).await?;
-            let (thinking, thinking_sig, reasoning_items, text, tool_calls) = collector.await?;
+            let (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens) =
+                collector.await?;
+            if let Some(n) = input_tokens {
+                self.last_input_tokens = n;
+            }
 
             // Assemble and persist the assistant message.
             let mut assistant_blocks = Vec::new();
@@ -359,10 +464,36 @@ impl Agent {
                 result_blocks.extend(exec.extra_blocks);
             }
 
+            let hard = self.over_hard_limit();
+            if !hard && !warned && self.over_soft_limit() {
+                warned = true;
+                result_blocks.push(ContentBlock::Text {
+                    text: format!(
+                        "[harness] Context reached {} tokens (threshold {}). Finish your current \
+                         step cleanly; automatic handoff compaction will run after this turn \
+                         (hard limit {}).",
+                        self.last_input_tokens,
+                        self.compact_at_tokens,
+                        self.compact_at_tokens.saturating_add(self.compact_buffer_tokens),
+                    ),
+                });
+            }
+
             self.session.push(Message {
                 role: Role::User,
                 content: result_blocks,
             })?;
+
+            if hard {
+                // Hard ceiling: compact now (tool results included) and keep going on the
+                // compacted context so the turn continues seamlessly.
+                self.auto_compact(&events).await?;
+                warned = false;
+            }
+        }
+
+        if self.over_soft_limit() {
+            self.auto_compact(&events).await?;
         }
 
         let _ = events.send(AgentEvent::TurnFinished);
@@ -370,14 +501,20 @@ impl Agent {
     }
 }
 
-const COMPACT_PROMPT: &str = "Context compaction: write a concise, structured handoff summary of \
-this conversation so a fresh model instance can continue the work seamlessly. Do not call tools. \
-Use exactly these sections:\n\
-## Current Goal\n\
-## Key Decisions\n\
-## Files & State (paths touched, what changed, build/test status)\n\
-## Next Steps\n\
-Be specific (exact paths, commands, identifiers) and omit pleasantries.";
+const COMPACT_PROMPT: &str = "Context compaction: write a structured handoff note so a fresh model \
+instance that sees ONLY this note can continue the work without losing the goal or drifting \
+off-track. Do not call tools. Use exactly these sections:\n\
+## Original Goal & Why\n\
+What the operator originally asked for and why, as close to their own words as possible. Carry \
+forward any earlier handoff's goal verbatim; this must never be lost or reinterpreted.\n\
+## Decisions & Constraints\n\
+Settled rulings, operator constraints, and approaches explicitly rejected or deferred (with why).\n\
+## Current State & Files\n\
+Exact file paths touched and what changed, commits made, build/test status, and what is \
+already done and verified.\n\
+## Active Task & Exact Next Step\n\
+What was in progress right before compaction and the concrete next action (command, file, edit).\n\
+Be specific (exact paths, commands, identifiers, error messages) and omit pleasantries.";
 
 /// Stream a tool-free request and return its trimmed text output.
 async fn collect_text(provider: &dyn LlmProvider, req: CompletionRequest<'_>) -> Result<String> {
@@ -424,6 +561,7 @@ pub async fn run_review(reviewer: &dyn LlmProvider, payload: &str) -> Result<Str
         messages: &messages,
         tools: &[],
         session_id: &session_id,
+        max_tokens_override: None,
     };
     let text = collect_text(reviewer, req).await?;
     if text.is_empty() {
@@ -485,7 +623,7 @@ fn build_system_prompt(
          - View: inspect images (PNG, JPEG, GIF, WebP).\n\n\
          Safety net:\n\
          - Every Bash command and Edit is automatically snapshotted on disk (CoW) so local changes are always reversible.\n\
-         - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) pause for operator approval.\n\
+         - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) fail fast with 403 unless the host is in the operator's `[guard].allow_hosts`; if one is blocked, report it to the operator instead of retrying or working around it.\n\
          - Work naturally, verify your changes with real builds/tests, and be concise.",
         workdir.display()
     );
@@ -564,10 +702,7 @@ mod tests {
         let workdir = dir.path().join("repo");
         std::fs::create_dir_all(&workdir).unwrap();
         let store = dir.path().join("store");
-        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
-            Box::pin(async { crate::physics::proxy::Decision::Deny })
-        });
-        let physics = PhysicsRuntime::start(&workdir, &store, false, approver).await.unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &store, false).await.unwrap();
         let session = Session::create(&dir.path().join("sessions"), &workdir, "a").unwrap();
         let mut agent = Agent::new(
             workdir.clone(),
@@ -595,10 +730,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().join("repo");
         std::fs::create_dir_all(&workdir).unwrap();
-        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
-            Box::pin(async { crate::physics::proxy::Decision::Deny })
-        });
-        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false, approver)
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false)
             .await
             .unwrap();
         let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
@@ -643,11 +775,8 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
 
-        let approver: crate::physics::proxy::ApprovalCallback = std::sync::Arc::new(|_| {
-            Box::pin(async { crate::physics::proxy::Decision::Deny })
-        });
         let store = workdir.join(".zoe").join("store");
-        let physics = PhysicsRuntime::start(&workdir, &store, false, approver).await.unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &store, false).await.unwrap();
         let session = Session::create(&workdir.join(".zoe").join("sessions"), &workdir, "m").unwrap();
         let agent = Agent::new(
             workdir.clone(),
@@ -667,6 +796,224 @@ mod tests {
         assert!(dirty.contains("-one") && dirty.contains("+two"), "{dirty}");
         assert!(dirty.contains("# untracked file: new it's.txt\nfresh"), "{dirty}");
         assert!(!dirty.contains("# untracked file: bin.dat"), "binary untracked file must be skipped");
+    }
+
+    /// Records what each request looked like so tests can assert on the harness behavior.
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        has_tools: bool,
+        messages: Vec<Message>,
+        max_tokens_override: Option<u32>,
+    }
+
+    /// Replays scripted tool-loop rounds; tool-free requests (compaction) get a fixed summary.
+    struct ScriptedProvider {
+        rounds: std::sync::Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedProvider {
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest<'_>,
+            tx: mpsc::UnboundedSender<StreamEvent>,
+        ) -> Result<()> {
+            self.seen.lock().unwrap().push(SeenRequest {
+                has_tools: !req.tools.is_empty(),
+                messages: req.messages.to_vec(),
+                max_tokens_override: req.max_tokens_override,
+            });
+            if req.tools.is_empty() {
+                let _ = tx.send(StreamEvent::TextDelta("## Original Goal & Why\nship it".into()));
+                return Ok(());
+            }
+            let round = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
+            for ev in round {
+                let _ = tx.send(ev);
+            }
+            Ok(())
+        }
+    }
+
+    fn usage(input: u64, cached: u64) -> StreamEvent {
+        StreamEvent::Usage(Usage { input_tokens: input, output_tokens: 1, cached_tokens: cached })
+    }
+
+    fn read_call(id: &str) -> StreamEvent {
+        StreamEvent::ToolCall {
+            id: id.into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "path": "a.txt" }),
+            extra_content: None,
+        }
+    }
+
+    async fn scripted_agent(
+        dir: &Path,
+        rounds: Vec<Vec<StreamEvent>>,
+    ) -> (Agent, std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>) {
+        let workdir = dir.join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join("a.txt"), "hello\n").unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.join("store"), false).await.unwrap();
+        let session = Session::create(&dir.join("sessions"), &workdir, "scripted").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            rounds: std::sync::Mutex::new(rounds.into()),
+            seen: std::sync::Arc::clone(&seen),
+        };
+        (Agent::new(workdir, Box::new(provider), session, physics), seen)
+    }
+
+    async fn run_turn(agent: &mut Agent, prompt: &str) -> Vec<AgentEvent> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        agent.send_turn(prompt, tx).await.unwrap();
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn compacted_positions(events: &[AgentEvent]) -> Vec<usize> {
+        events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, AgentEvent::Compacted { auto: true, .. }))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn soft_threshold_warns_once_then_compacts_at_end_of_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![usage(1200, 0), read_call("t1")],
+                vec![usage(1250, 0), read_call("t2")],
+                vec![usage(1300, 1000), StreamEvent::TextDelta("done".into())],
+            ],
+        )
+        .await;
+        agent.set_context_limits(1000, 500);
+
+        let events = run_turn(&mut agent, "build the thing").await;
+        let seen = seen.lock().unwrap().clone();
+        // 3 tool-loop rounds + 1 compaction request.
+        assert_eq!(seen.len(), 4);
+        let note = |req: &SeenRequest| req.messages.last().unwrap().text_summary();
+        let round2 = note(&seen[1]);
+        assert!(
+            round2.contains("[harness] Context reached 1200 tokens (threshold 1000).")
+                && round2.contains("hard limit 1500"),
+            "{round2}"
+        );
+        assert!(!note(&seen[2]).contains("[harness]"), "soft warning is sent only once");
+        assert!(!seen[3].has_tools, "compaction is tool-free");
+        assert!(note(&seen[3]).contains("## Original Goal & Why"));
+        assert!(note(&seen[3]).contains("## Active Task & Exact Next Step"));
+
+        let pos = compacted_positions(&events);
+        assert_eq!(pos.len(), 1);
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+        assert_eq!(pos[0], events.len() - 2, "compaction is announced right before TurnFinished");
+
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 1);
+        assert!(ctx[0].text_summary().starts_with("[Compacted conversation summary]\n## Original Goal"));
+        assert_eq!(agent.last_input_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn hard_ceiling_compacts_mid_turn_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![usage(1600, 0), read_call("t1")],
+                vec![usage(300, 0), StreamEvent::TextDelta("finished".into())],
+            ],
+        )
+        .await;
+        agent.set_context_limits(1000, 500);
+
+        let events = run_turn(&mut agent, "go").await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!(!seen[1].has_tools, "second request is the forced compaction");
+        assert!(!seen[1].messages.iter().any(|m| m.text_summary().contains("[harness]")));
+        // The turn continues on the compacted context only.
+        assert_eq!(seen[2].messages.len(), 1);
+        assert!(seen[2].messages[0].text_summary().starts_with("[Compacted conversation summary]"));
+
+        assert_eq!(compacted_positions(&events).len(), 1);
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 2);
+        assert_eq!(ctx[1].text_summary(), "finished");
+        assert_eq!(agent.last_input_tokens(), 300);
+    }
+
+    #[tokio::test]
+    async fn auto_compact_disabled_when_threshold_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![usage(9_000_000, 0), read_call("t1")],
+                vec![usage(9_000_000, 0), StreamEvent::TextDelta("ok".into())],
+            ],
+        )
+        .await;
+        agent.set_context_limits(0, 50_000);
+        let events = run_turn(&mut agent, "go").await;
+        assert!(compacted_positions(&events).is_empty());
+        assert!(seen.lock().unwrap().iter().all(|r| r.has_tools));
+        assert!(!seen.lock().unwrap()[1].messages.last().unwrap().text_summary().contains("[harness]"));
+    }
+
+    #[tokio::test]
+    async fn keepwarm_ping_reuses_prefix_without_mutating_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(dir.path(), vec![vec![usage(5000, 4800)]]).await;
+        let err = agent.keepwarm_ping().await.unwrap_err();
+        assert!(err.to_string().contains("empty context"));
+
+        agent.session_mut().push(Message::user_text("hi")).unwrap();
+        agent
+            .session_mut()
+            .push(Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "hello".into() }] })
+            .unwrap();
+        let before = agent.session().messages().len();
+
+        let u = agent.keepwarm_ping().await.unwrap();
+        assert_eq!((u.input_tokens, u.cached_tokens), (5000, 4800));
+        assert_eq!(agent.session().messages().len(), before, "session history is untouched");
+        assert_eq!(agent.session().context_messages().len(), 2);
+
+        {
+            let seen = seen.lock().unwrap();
+            let req = seen.last().unwrap();
+            assert!(req.has_tools, "same tool prefix as normal turns so the cache can hit");
+            assert_eq!(req.max_tokens_override, Some(16));
+            assert_eq!(req.messages.len(), 3);
+            assert_eq!(req.messages[2].text_summary(), "ping");
+        }
+
+        // Trailing user message: ping merges into it to keep strict alternation.
+        agent.session_mut().push(Message::user_text("pending")).unwrap();
+        let err = agent.keepwarm_ping().await.unwrap_err();
+        assert!(err.to_string().contains("no usage"), "script exhausted -> no usage reported");
+        let seen = seen.lock().unwrap();
+        let req = seen.last().unwrap();
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[2].content.len(), 2);
+        assert_eq!(agent.session().messages().len(), before + 1);
     }
 
     #[test]

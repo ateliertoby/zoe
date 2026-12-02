@@ -3,7 +3,7 @@ pub mod sandbox;
 pub mod snapshot;
 
 use anyhow::Result;
-use proxy::{ApprovalCallback, MitmProxy};
+use proxy::MitmProxy;
 use sandbox::{SandboxBackend, SandboxConfig, build_shell_command};
 use snapshot::{Snapshot, SnapshotEngine};
 use std::path::{Path, PathBuf};
@@ -24,8 +24,9 @@ pub struct RunOutcome {
 
 /// Unified runtime composing the three OS physics laws:
 /// - Law 1 (Disk): Per-command APFS CoW snapshot + diff + rewind
-/// - Law 2 (Process): `(allow default)` sandbox + 4 physical red lines
-/// - Law 3 (Network): Local MITM HTTP/HTTPS guard (GET allow, mutating ask)
+/// - Law 2 (Process): `(allow default)` sandbox + 5 physical red lines
+/// - Law 3 (Network): Local MITM HTTP/HTTPS guard (GET allow, mutating fail-fast 403 unless
+///   the host is in `[guard].allow_hosts`)
 pub struct PhysicsRuntime {
     workdir: PathBuf,
     snapshots: SnapshotEngine,
@@ -34,26 +35,27 @@ pub struct PhysicsRuntime {
 }
 
 impl PhysicsRuntime {
+    /// Start with no pre-approved hosts and no config hot-reload (tests, one-off probes).
     pub async fn start(
         workdir: impl AsRef<Path>,
         store_dir: impl AsRef<Path>,
         sandbox_enabled: bool,
-        approver: ApprovalCallback,
     ) -> Result<Self> {
-        Self::start_with_allow_hosts(workdir, store_dir, sandbox_enabled, &[], approver).await
+        Self::start_with_guard(workdir, store_dir, sandbox_enabled, &[], None).await
     }
 
-    pub async fn start_with_allow_hosts(
+    /// Start with `[guard].allow_hosts`; `config_path` enables hot-reloading that list.
+    pub async fn start_with_guard(
         workdir: impl AsRef<Path>,
         store_dir: impl AsRef<Path>,
         sandbox_enabled: bool,
         allow_hosts: &[String],
-        approver: ApprovalCallback,
+        config_path: Option<PathBuf>,
     ) -> Result<Self> {
         let workdir = std::fs::canonicalize(workdir.as_ref())?;
         let snapshots = SnapshotEngine::open_or_init(&workdir, store_dir.as_ref())?;
         let ca_path = snapshots.store_dir().join("ca.pem");
-        let proxy = MitmProxy::start_with_allow_hosts(ca_path, approver, allow_hosts).await?;
+        let proxy = MitmProxy::start(ca_path, allow_hosts, config_path).await?;
 
         Ok(Self {
             workdir,

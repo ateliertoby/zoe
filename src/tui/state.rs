@@ -1,11 +1,8 @@
 use crate::agent::AgentEvent;
-use crate::physics::proxy::{Decision, OutboundRequest};
 use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
 use crate::provider::Usage;
 use crate::session::{BoundaryKind, ContentBlock, Message, Role, TimelineEntry};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -65,6 +62,18 @@ impl Block {
         }
     }
 
+    /// Divider for a compaction emitted live by the agent (`auto` = harness-triggered).
+    pub fn compact_divider(summary: String, auto: bool) -> Self {
+        if !auto {
+            return Self::divider(BoundaryKind::Compact, Some(summary));
+        }
+        Block::Divider {
+            label: format!("auto-compacted context, {} chars", summary.chars().count()),
+            summary: Some(summary),
+            expanded: false,
+        }
+    }
+
     pub fn is_collapsible(&self) -> bool {
         matches!(
             self,
@@ -118,9 +127,16 @@ pub enum FocusMode {
     Browse,
 }
 
-pub struct PendingGuard {
-    pub request: OutboundRequest,
-    pub reply: oneshot::Sender<Decision>,
+/// Idle prompt-cache keepwarm status shown in the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeepwarmState {
+    /// Disabled, or paused until the next turn warms the context.
+    #[default]
+    Off,
+    /// Last turn or ping hit the prompt cache; pings continue while idle.
+    Warm,
+    /// Cache observed cold (or unreachable); pings paused until the next turn.
+    Cold,
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +228,6 @@ impl RewindModal {
 
 pub enum Overlay {
     None,
-    Guard(PendingGuard),
     Rewind(RewindModal),
 }
 
@@ -232,6 +247,7 @@ pub struct AppState {
     pub last_cached_tokens: u64,
     pub effort: Option<String>,
     pub quota_info: Option<String>,
+    pub keepwarm: KeepwarmState,
 
     pub input: String,
     pub cursor_byte: usize,
@@ -254,11 +270,6 @@ pub struct AppState {
     pub status_notice: Option<(String, Instant)>,
 
     pub overlay: Overlay,
-    /// Queued guard requests if multiple outbound requests arrive concurrently.
-    pub guard_queue: Vec<PendingGuard>,
-    /// Hosts already approved for the session on the UI side so queued/in-flight
-    /// concurrent requests to the same host are auto-approved without re-prompting.
-    pub session_allowed_hosts: HashSet<String>,
     pub should_quit: bool,
 }
 
@@ -291,6 +302,7 @@ impl AppState {
             last_cached_tokens: 0,
             effort: None,
             quota_info: None,
+            keepwarm: KeepwarmState::Off,
             input: String::new(),
             cursor_byte: 0,
             focus: FocusMode::Input,
@@ -306,8 +318,6 @@ impl AppState {
             selection_head: None,
             status_notice: None,
             overlay: Overlay::None,
-            guard_queue: Vec::new(),
-            session_allowed_hosts: HashSet::new(),
             should_quit: false,
         }
     }
@@ -322,10 +332,16 @@ impl AppState {
 
     /// Append a context-boundary divider and reset the header's ctx/cache display.
     pub fn push_boundary(&mut self, kind: BoundaryKind, summary: Option<String>) {
-        self.blocks.push(Block::divider(kind, summary));
+        self.push_divider(Block::divider(kind, summary));
+    }
+
+    fn push_divider(&mut self, divider: Block) {
+        self.blocks.push(divider);
         self.last_input_tokens = 0;
         self.last_cached_tokens = 0;
-        self.scroll_mode = ScrollMode::Bottom;
+        if !self.streaming {
+            self.scroll_mode = ScrollMode::Bottom;
+        }
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -413,63 +429,17 @@ impl AppState {
             AgentEvent::QuotaInfo(q) => {
                 self.quota_info = Some(q);
             }
+            AgentEvent::Compacted { summary, auto } => {
+                self.push_divider(Block::compact_divider(summary, auto));
+                self.set_status_notice(if auto {
+                    "context auto-compacted (Ctrl+O to view handoff)"
+                } else {
+                    "context compacted (Ctrl+O to view summary)"
+                });
+            }
             AgentEvent::TurnFinished => {
                 self.streaming = false;
             }
-        }
-    }
-
-    pub fn enqueue_guard(&mut self, pending: PendingGuard) {
-        let host_key = pending.request.host.to_ascii_lowercase();
-        if self.session_allowed_hosts.contains(&host_key) {
-            let _ = pending.reply.send(Decision::AllowHostSession);
-            return;
-        }
-        if matches!(self.overlay, Overlay::None) {
-            self.overlay = Overlay::Guard(pending);
-        } else {
-            self.guard_queue.push(pending);
-        }
-    }
-
-    pub fn resolve_active_guard(&mut self, decision: Decision) {
-        let prev = std::mem::replace(&mut self.overlay, Overlay::None);
-        if let Overlay::Guard(g) = prev {
-            let host_key = g.request.host.to_ascii_lowercase();
-            if decision == Decision::AllowHostSession {
-                self.session_allowed_hosts.insert(host_key);
-            }
-            let label = match decision {
-                Decision::AllowOnce => "allowed once",
-                Decision::AllowHostSession => "allowed host for session",
-                Decision::Deny => "denied",
-            };
-            let _ = g.reply.send(decision);
-            self.push_notice(
-                format!(
-                    "[guard] {} {} -> {label}",
-                    g.request.method,
-                    g.request.display_url()
-                ),
-                decision == Decision::Deny,
-            );
-        }
-
-        // Auto-approve any already-queued concurrent requests to hosts now allowed for the session.
-        let mut remaining = Vec::with_capacity(self.guard_queue.len());
-        for queued in self.guard_queue.drain(..) {
-            let qhost = queued.request.host.to_ascii_lowercase();
-            if self.session_allowed_hosts.contains(&qhost) {
-                let _ = queued.reply.send(Decision::AllowHostSession);
-            } else {
-                remaining.push(queued);
-            }
-        }
-        self.guard_queue = remaining;
-
-        if !self.guard_queue.is_empty() && matches!(self.overlay, Overlay::None) {
-            let next = self.guard_queue.remove(0);
-            self.overlay = Overlay::Guard(next);
         }
     }
 
@@ -1150,47 +1120,23 @@ mod tests {
     }
 
     #[test]
-    fn allow_host_session_auto_approves_queued_and_inflight_same_host_requests() {
+    fn auto_compacted_event_appends_divider_and_resets_ctx() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        let mk_req = |host: &str, path: &str| {
-            let (tx, rx) = oneshot::channel();
-            let pending = PendingGuard {
-                request: OutboundRequest {
-                    scheme: "https".into(),
-                    method: "POST".into(),
-                    host: host.into(),
-                    port: 443,
-                    path: path.into(),
-                    content_type: None,
-                    body_len: 2,
-                    body_preview: "{}".into(),
-                    is_git_push: false,
-                },
-                reply: tx,
-            };
-            (pending, rx)
-        };
-
-        let (p1, mut rx1) = mk_req("api.anthropic.com", "/v1/messages");
-        let (p2, mut rx2) = mk_req("API.ANTHROPIC.COM", "/api/event_logging");
-        let (p3, mut rx3) = mk_req("other.example.com", "/hook");
-
-        st.enqueue_guard(p1);
-        st.enqueue_guard(p2);
-        st.enqueue_guard(p3);
-
-        // Operator presses 's' on the first api.anthropic.com prompt.
-        st.resolve_active_guard(Decision::AllowHostSession);
-        assert_eq!(rx1.try_recv().unwrap(), Decision::AllowHostSession);
-        assert_eq!(rx2.try_recv().unwrap(), Decision::AllowHostSession);
-        // The different host stays queued and becomes the active overlay.
-        assert!(rx3.try_recv().is_err());
-        assert!(matches!(st.overlay, Overlay::Guard(ref g) if g.request.host == "other.example.com"));
-
-        // Any subsequent in-flight request to api.anthropic.com is auto-approved immediately.
-        let (p4, mut rx4) = mk_req("api.anthropic.com", "/v1/messages");
-        st.enqueue_guard(p4);
-        assert_eq!(rx4.try_recv().unwrap(), Decision::AllowHostSession);
+        st.push_user_turn("go".into());
+        st.apply_agent_event(AgentEvent::Usage(Usage { input_tokens: 310_000, output_tokens: 5, cached_tokens: 300_000 }));
+        st.apply_agent_event(AgentEvent::Compacted { summary: "## Original Goal & Why\nx".into(), auto: true });
+        assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
+        assert!(matches!(
+            st.blocks.last(),
+            Some(Block::Divider { label, summary: Some(_), expanded: false })
+                if label == "auto-compacted context, 24 chars"
+        ));
+        assert!(st.blocks.last().unwrap().is_collapsible());
+        assert!(st.active_status_notice().unwrap().contains("auto-compacted"));
+        // Mid-turn compaction keeps the reading anchor instead of yanking to the bottom.
+        assert!(matches!(st.scroll_mode, ScrollMode::AnchorTurn { .. }));
+        assert!(st.streaming);
+        assert_eq!(st.keepwarm, KeepwarmState::Off);
     }
 
     #[test]

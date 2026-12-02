@@ -49,7 +49,12 @@ impl LlmProvider for AnthropicProvider {
         req: CompletionRequest<'_>,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
-        let body = build_payload(&self.cfg, req.system, req.messages, req.tools);
+        let mut body = build_payload(&self.cfg, req.system, req.messages, req.tools);
+        if let Some(n) = req.max_tokens_override {
+            // `max_tokens` must exceed the thinking budget, and thinking params must stay
+            // unchanged or the cached message prefix is invalidated.
+            body["max_tokens"] = (n + self.cfg.thinking_budget.unwrap_or(0)).into();
+        }
         let resp = self
             .client
             .post(self.endpoint())
@@ -121,11 +126,13 @@ fn process_sse_line(
         }
         "message_start" => {
             if let Some(u) = val.pointer("/message/usage") {
-                usage.input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                usage.cached_tokens = u
-                    .get("cache_read_input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let field = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                usage.cached_tokens = field("cache_read_input_tokens");
+                // Anthropic's `input_tokens` excludes cache reads/writes; report the full prompt
+                // size like the other providers so ctx display and auto-compact see real context.
+                usage.input_tokens = field("input_tokens")
+                    + usage.cached_tokens
+                    + field("cache_creation_input_tokens");
             }
         }
         "message_delta" => {

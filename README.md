@@ -18,7 +18,8 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
    - Built-in `Read`/`Edit`/`View` tools also refuse symlink-resolved access to `secrets/`, and child `Bash` processes scrub LLM API key env vars automatically.
 3. **Network (`src/physics/proxy.rs`)**: Cross-platform local MITM HTTP/HTTPS proxy with an ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
    - `GET` / `HEAD` / `OPTIONS` and `git fetch` (`POST .../git-upload-pack`) pass transparently
-   - `POST` / `PUT` / `PATCH` / `DELETE` and `git push` (`POST .../git-receive-pack`) pause for one-key operator approval (`[a]` allow once / `[s]` allow host this session / `[d]` deny)
+   - `POST` / `PUT` / `PATCH` / `DELETE` and `git push` (`POST .../git-receive-pack`) **fail fast** with `403` and an actionable `[zoe-guard]` message — no permission modals — unless the host is in `[guard].allow_hosts`
+   - `allow_hosts` hot-reloads: add a host to `~/.config/zoe/config.toml` and the next request to it passes, no restart needed
 
 ## Quick Start
 
@@ -42,8 +43,16 @@ cargo build --release
 default_model = "gemini"
 
 [guard]
-# Pre-approve sub-agent APIs (e.g. `claude -p` invoked via Bash); all disk edits stay snapshotted.
+# Hosts allowed to receive mutating requests (e.g. sub-agent APIs like `claude -p` invoked via
+# Bash). Everything else gets a 403. Edits take effect without restarting zoe.
 allow_hosts = ["api.anthropic.com"]
+
+[context]
+compact_at_tokens = 300000     # ask the model to wrap up, then auto-compact after the turn (0 = off)
+compact_buffer_tokens = 50000  # hard ceiling = at + buffer: compact immediately mid-turn
+
+[cache]
+keepwarm_secs = 240            # idle prompt-cache keepwarm interval (0 = off)
 
 [models.gemini]
 provider = "gemini"
@@ -81,7 +90,9 @@ model = "anthropic/claude-sonnet-4"
 - **Drag-to-copy & click-to-fold**: Drag across conversation text to highlight and copy automatically (`pbcopy` / `wl-copy` / `xclip`, with OSC 52 fallback over SSH). Click any `▸ Thinking` / `▸ Bash` header (or press `Ctrl+O` / `Ctrl+T` / `Esc` Browse mode) to toggle folded blocks.
 - **Multi-line & CJK input**: Bracketed paste keeps multi-line pastes in the prompt box; `Shift+Enter`, `Option+Enter`, or `Ctrl+J` inserts a newline. Wide characters (CJK/emoji) wrap and track the cursor accurately.
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
-- **Inline Network Guard**: When a command sends an irreversible `POST`/`DELETE`/`git push`, press `a` (allow once), `s` (allow host this session), or `d` (deny).
+- **Fail-fast Network Guard**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Add the host to `[guard].allow_hosts` to permit it.
+- **Harness auto-compact**: Past `compact_at_tokens` the model is told to finish its current step, then the context is compacted into a handoff note (original goal & why, decisions & constraints, current state & files, exact next step) after the turn. Hitting the hard ceiling compacts mid-turn and the turn continues. Shown as a foldable `auto-compacted context` divider; `/compact` and `/clear` work as before.
+- **Idle cache keepwarm**: While idle, zoe re-sends the context prefix with a tiny 16-token ping every `keepwarm_secs` to keep the provider's prompt cache warm. There is no time cap; it stops only when a ping shows the cache already cold (zero cached tokens) or after 2 consecutive errors, and resumes after your next turn. The header shows a `warm` / `cold` pill.
 
 ## Instructions (`AGENTS.md`)
 

@@ -50,6 +50,9 @@ pub struct CompletionRequest<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [ToolDefinition],
     pub session_id: &'a str,
+    /// Cap output tokens for this request only (e.g. tiny keepwarm pings). `None` uses the
+    /// profile's `max_tokens`. Providers whose API takes no output cap ignore it.
+    pub max_tokens_override: Option<u32>,
 }
 
 #[async_trait]

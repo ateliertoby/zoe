@@ -121,6 +121,7 @@ impl LlmProvider for CodexProvider {
         req: CompletionRequest<'_>,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
+        // `req.max_tokens_override` is ignored: the Codex Responses backend takes no output cap.
         let body = build_body(
             &self.cfg.model,
             self.effective_effort(),

@@ -1,13 +1,11 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use zoe::agent::{Agent, AgentEvent};
 use zoe::physics::PhysicsRuntime;
-use zoe::physics::proxy::{ApprovalCallback, Decision};
 use zoe::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage};
 use zoe::session::Session;
 
@@ -76,8 +74,7 @@ async fn agent_loop_edit_read_snapshot_rewind_and_jsonl_session() {
     let sessions = tmp.path().join("sessions");
     std::fs::create_dir_all(&work).unwrap();
 
-    let approver: ApprovalCallback = Arc::new(|_| Box::pin(async { Decision::Deny }));
-    let physics = PhysicsRuntime::start(&work, &store, false, approver)
+    let physics = PhysicsRuntime::start(&work, &store, false)
         .await
         .unwrap();
     let session = Session::create(&sessions, &work, "mock-reasoner").unwrap();

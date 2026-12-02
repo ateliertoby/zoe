@@ -70,12 +70,52 @@ pub struct GuardConfig {
     pub allow_hosts: Vec<String>,
 }
 
+/// Harness-managed auto-compaction thresholds (`[context]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Prompt size (tokens) at which the harness asks the model to wrap up and compacts after
+    /// the turn. `0` disables auto-compact.
+    pub compact_at_tokens: u64,
+    /// Extra headroom past `compact_at_tokens`; reaching `compact_at_tokens +
+    /// compact_buffer_tokens` mid-turn forces an immediate compaction.
+    pub compact_buffer_tokens: u64,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            compact_at_tokens: 300_000,
+            compact_buffer_tokens: 50_000,
+        }
+    }
+}
+
+/// Idle prompt-cache keepwarm (`[cache]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Idle seconds between keepwarm pings. `0` disables keepwarm. There is no max duration:
+    /// pings stop only once the cache is observed cold or unreachable.
+    pub keepwarm_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self { keepwarm_secs: 240 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
     pub guard: GuardConfig,
+    #[serde(default)]
+    pub context: ContextConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -608,6 +648,23 @@ api_key = "k"
         let raw = overrides_for_profile(&cfg, Some("my-model"), None);
         assert_eq!(raw.model.as_deref(), Some("my-model"));
         assert!(raw.provider.is_none());
+    }
+
+    #[test]
+    fn context_and_cache_defaults_and_overrides() {
+        let cfg = FileConfig::default();
+        assert_eq!(cfg.context.compact_at_tokens, 300_000);
+        assert_eq!(cfg.context.compact_buffer_tokens, 50_000);
+        assert_eq!(cfg.cache.keepwarm_secs, 240);
+
+        let parsed: FileConfig = toml::from_str("[context]\ncompact_at_tokens = 0\n").unwrap();
+        assert_eq!(parsed.context.compact_at_tokens, 0);
+        assert_eq!(parsed.context.compact_buffer_tokens, 50_000);
+        assert_eq!(parsed.cache.keepwarm_secs, 240);
+
+        let parsed: FileConfig = toml::from_str("[cache]\nkeepwarm_secs = 0\n").unwrap();
+        assert_eq!(parsed.cache.keepwarm_secs, 0);
+        assert_eq!(parsed.context.compact_at_tokens, 300_000);
     }
 
     #[test]

@@ -79,7 +79,10 @@ impl LlmProvider for OpenAiProvider {
         req: CompletionRequest<'_>,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
-        let body = build_payload(&self.cfg, req.system, req.messages, req.tools);
+        let mut body = build_payload(&self.cfg, req.system, req.messages, req.tools);
+        if let Some(n) = req.max_tokens_override {
+            body["max_tokens"] = n.into();
+        }
 
         let mut resp_opt = None;
         let mut last_err = None;

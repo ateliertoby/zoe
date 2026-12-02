@@ -19,43 +19,68 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-/// Metadata about an intercepted irreversible outbound HTTP(S) request.
-#[derive(Debug, Clone)]
-pub struct OutboundRequest {
-    pub scheme: String,
-    pub method: String,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
-    pub content_type: Option<String>,
-    pub body_len: usize,
-    pub body_preview: String,
-    pub is_git_push: bool,
+/// Law 3 guard policy: which hosts may receive irreversible (mutating) outbound requests.
+///
+/// There are no interactive prompts: anything not pre-approved in `[guard].allow_hosts` fails
+/// fast with `403`. When a host misses the in-memory set, `config_path` (if any) is re-read once
+/// so operator edits to `config.toml` take effect without restarting zoe.
+pub struct GuardPolicy {
+    allow_hosts: RwLock<HashSet<String>>,
+    config_path: Option<PathBuf>,
 }
 
-impl OutboundRequest {
-    pub fn display_url(&self) -> String {
-        let default_port = (self.scheme == "https" && self.port == 443)
-            || (self.scheme == "http" && self.port == 80);
-        if default_port {
-            format!("{}://{}{}", self.scheme, self.host, self.path)
-        } else {
-            format!("{}://{}:{}{}", self.scheme, self.host, self.port, self.path)
+impl GuardPolicy {
+    pub fn new(allow_hosts: &[String], config_path: Option<PathBuf>) -> Self {
+        Self {
+            allow_hosts: RwLock::new(normalize_hosts(allow_hosts)),
+            config_path,
         }
+    }
+
+    /// Whether `host` may receive mutating requests, hot-reloading `config.toml` on a miss.
+    pub fn is_allowed(&self, host: &str) -> bool {
+        let key = host.trim().to_ascii_lowercase();
+        if self.allow_hosts.read().unwrap().contains(&key) {
+            return true;
+        }
+        let Some(path) = self.config_path.as_deref() else {
+            return false;
+        };
+        // A missing or malformed config simply keeps the current (fail-closed) set.
+        let Ok(cfg) = crate::config::load_file_config(Some(path)) else {
+            return false;
+        };
+        let fresh = normalize_hosts(&cfg.guard.allow_hosts);
+        let allowed = fresh.contains(&key);
+        self.allow_hosts.write().unwrap().extend(fresh);
+        allowed
     }
 }
 
-/// Operator decision when an irreversible outbound request is intercepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    AllowOnce,
-    AllowHostSession,
-    Deny,
+fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
+    hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
 }
 
-/// Callback invoked whenever an irreversible outbound request arrives.
-pub type ApprovalCallback =
-    Arc<dyn Fn(OutboundRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>> + Send + Sync>;
+fn display_url(scheme: &str, host: &str, port: u16, path: &str) -> String {
+    let default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    if default_port {
+        format!("{scheme}://{host}{path}")
+    } else {
+        format!("{scheme}://{host}:{port}{path}")
+    }
+}
+
+/// Plain-text `403` body returned to the sandboxed client for a blocked mutating request.
+pub fn blocked_message(method: &str, url: &str) -> String {
+    format!(
+        "[zoe-guard] Blocked irreversible outbound request: {method} {url} \
+         (host not in [guard].allow_hosts in ~/.config/zoe/config.toml)\n"
+    )
+}
 
 /// Classify whether an HTTP method + path is safe (read-only) vs irreversible.
 pub fn is_safe_readonly(method: &Method, path: &str) -> bool {
@@ -157,8 +182,7 @@ impl CertAuthority {
 struct ProxyState {
     ca: Arc<CertAuthority>,
     upstream_tls: Arc<ClientConfig>,
-    approver: ApprovalCallback,
-    session_allowed_hosts: RwLock<HashSet<String>>,
+    policy: GuardPolicy,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
@@ -169,31 +193,21 @@ pub struct MitmProxy {
 }
 
 impl MitmProxy {
-    pub async fn start(ca_cert_path: PathBuf, approver: ApprovalCallback) -> Result<Self> {
-        Self::start_with_options(ca_cert_path, approver, &[], Vec::new()).await
-    }
-
-    pub async fn start_with_allow_hosts(
+    /// Start the proxy with a pre-approved host list and an optional `config.toml` path used
+    /// to hot-reload `[guard].allow_hosts`.
+    pub async fn start(
         ca_cert_path: PathBuf,
-        approver: ApprovalCallback,
         allow_hosts: &[String],
+        config_path: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::start_with_options(ca_cert_path, approver, allow_hosts, Vec::new()).await
+        Self::start_with_options(ca_cert_path, GuardPolicy::new(allow_hosts, config_path), Vec::new())
+            .await
     }
 
     /// Start the proxy, optionally trusting extra upstream root CAs (used by offline tests).
-    pub async fn start_with_extra_roots(
-        ca_cert_path: PathBuf,
-        approver: ApprovalCallback,
-        extra_upstream_roots: Vec<CertificateDer<'static>>,
-    ) -> Result<Self> {
-        Self::start_with_options(ca_cert_path, approver, &[], extra_upstream_roots).await
-    }
-
     pub async fn start_with_options(
         ca_cert_path: PathBuf,
-        approver: ApprovalCallback,
-        allow_hosts: &[String],
+        policy: GuardPolicy,
         extra_upstream_roots: Vec<CertificateDer<'static>>,
     ) -> Result<Self> {
         install_crypto_provider();
@@ -211,17 +225,10 @@ impl MitmProxy {
             .with_no_client_auth();
         upstream_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-        let allowed: HashSet<String> = allow_hosts
-            .iter()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
-
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
-            approver,
-            session_allowed_hosts: RwLock::new(allowed),
+            policy,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -381,59 +388,11 @@ async fn guard_and_forward(
         }
     };
 
-    if !is_safe_readonly(&method, &path) {
-        let host_key = host.to_ascii_lowercase();
-        let already_allowed = state
-            .session_allowed_hosts
-            .read()
-            .unwrap()
-            .contains(&host_key);
-
-        if !already_allowed {
-            let preview_slice = &body_bytes[..body_bytes.len().min(512)];
-            let body_preview = match std::str::from_utf8(preview_slice) {
-                Ok(s) => s.to_string(),
-                Err(_) => format!("<binary {} bytes>", body_bytes.len()),
-            };
-            let is_git_push = method == Method::POST
-                && path
-                    .split('?')
-                    .next()
-                    .unwrap_or(&path)
-                    .ends_with("/git-receive-pack");
-
-            let info = OutboundRequest {
-                scheme: scheme.to_string(),
-                method: method.as_str().to_string(),
-                host: host.clone(),
-                port,
-                path: path.clone(),
-                content_type: headers
-                    .get(http::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string()),
-                body_len: body_bytes.len(),
-                body_preview,
-                is_git_push,
-            };
-
-            match (state.approver)(info.clone()).await {
-                Decision::AllowOnce => {}
-                Decision::AllowHostSession => {
-                    state.session_allowed_hosts.write().unwrap().insert(host_key);
-                }
-                Decision::Deny => {
-                    return text_response(
-                        StatusCode::FORBIDDEN,
-                        format!(
-                            "[zoe-guard] Blocked irreversible request: {} {} (denied by operator)\n",
-                            info.method,
-                            info.display_url()
-                        ),
-                    );
-                }
-            }
-        }
+    if !is_safe_readonly(&method, &path) && !state.policy.is_allowed(&host) {
+        return text_response(
+            StatusCode::FORBIDDEN,
+            blocked_message(method.as_str(), &display_url(scheme, &host, port, &path)),
+        );
     }
 
     match forward_upstream(&state, scheme, &host, port, &path, method, headers, body_bytes).await {
@@ -512,55 +471,9 @@ fn text_response(status: StatusCode, msg: impl Into<String>) -> Response<Full<By
         .unwrap()
 }
 
-/// Interactive `/dev/tty` approver for CLI usage (works even if child stdin/stdout are piped).
-pub fn terminal_approver() -> ApprovalCallback {
-    Arc::new(|req: OutboundRequest| {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                use std::io::{BufRead, BufReader, Write};
-                let tag = if req.is_git_push { "GIT PUSH" } else { &req.method };
-                eprintln!("\n┌─ [zoe-guard] Irreversible outbound request intercepted ─");
-                eprintln!("│  {tag} {}", req.display_url());
-                if let Some(ct) = &req.content_type {
-                    eprintln!("│  Content-Type: {ct} ({} bytes)", req.body_len);
-                } else if req.body_len > 0 {
-                    eprintln!("│  Body: {} bytes", req.body_len);
-                }
-                if !req.body_preview.is_empty() {
-                    let single = req.body_preview.replace('\n', " ");
-                    let capped = if single.len() > 160 {
-                        format!("{}...", &single[..160])
-                    } else {
-                        single
-                    };
-                    eprintln!("│  Payload: {capped}");
-                }
-                eprint!("└─ [a] allow once  [s] allow host this session  [d] deny > ");
-                let _ = std::io::stderr().flush();
-
-                let mut line = String::new();
-                if let Ok(tty) = fs::File::open("/dev/tty") {
-                    let mut reader = BufReader::new(tty);
-                    let _ = reader.read_line(&mut line);
-                } else {
-                    let _ = std::io::stdin().read_line(&mut line);
-                }
-                match line.trim().to_ascii_lowercase().as_str() {
-                    "a" | "y" | "yes" => Decision::AllowOnce,
-                    "s" => Decision::AllowHostSession,
-                    _ => Decision::Deny,
-                }
-            })
-            .await
-            .unwrap_or(Decision::Deny)
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     #[test]
@@ -585,12 +498,42 @@ mod tests {
         assert!(Arc::ptr_eq(&c1, &c2));
     }
 
+    #[test]
+    fn guard_policy_hot_reloads_allow_hosts_from_config() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        let policy = GuardPolicy::new(&["API.Example.com ".into()], Some(cfg.clone()));
+        assert!(policy.is_allowed("api.example.com"));
+        // Missing config file stays fail-closed.
+        assert!(!policy.is_allowed("hooks.example.com"));
+
+        std::fs::write(&cfg, "[guard]\nallow_hosts = [\"Hooks.Example.com\"]\n").unwrap();
+        assert!(policy.is_allowed("hooks.example.com"));
+        assert!(policy.is_allowed("api.example.com"), "startup hosts are kept");
+        assert!(!policy.is_allowed("evil.example.com"));
+
+        // Malformed config never opens the guard.
+        std::fs::write(&cfg, "[guard\nallow_hosts = [\"evil.example.com\"]").unwrap();
+        assert!(!policy.is_allowed("evil.example.com"));
+        assert!(!GuardPolicy::new(&[], None).is_allowed("hooks.example.com"));
+    }
+
+    #[test]
+    fn blocked_message_is_actionable() {
+        assert_eq!(
+            blocked_message("POST", &display_url("https", "x.io", 443, "/api")),
+            "[zoe-guard] Blocked irreversible outbound request: POST https://x.io/api \
+             (host not in [guard].allow_hosts in ~/.config/zoe/config.toml)\n"
+        );
+        assert_eq!(display_url("http", "h", 8080, "/p"), "http://h:8080/p");
+    }
+
     /// Full offline TLS-to-TLS MITM test:
     /// Client -> HTTPS CONNECT -> Zoe MITM Proxy -> Upstream HTTPS server
-    /// Verifies GET auto-passes, POST is intercepted & denied/allowed by callback,
-    /// and git-upload-pack passes while git-receive-pack is intercepted.
+    /// Verifies GET and git-upload-pack pass, POST / git-receive-pack fail fast with 403,
+    /// and a host added to `config.toml` at runtime is allowed without restarting the proxy.
     #[tokio::test]
-    async fn mitm_https_allows_get_and_guards_post() {
+    async fn mitm_https_allows_get_and_blocks_post_with_hot_reload() {
         install_crypto_provider();
         let tmp = TempDir::new().unwrap();
 
@@ -619,21 +562,12 @@ mod tests {
             }
         });
 
-        // 2. Start Zoe MITM Proxy that denies first POST, allows second POST
-        let intercepted = Arc::new(AtomicUsize::new(0));
-        let intercepted_clone = Arc::clone(&intercepted);
-        let approver: ApprovalCallback = Arc::new(move |req: OutboundRequest| {
-            let cnt = intercepted_clone.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                assert_eq!(req.method, "POST");
-                if cnt == 0 { Decision::Deny } else { Decision::AllowOnce }
-            })
-        });
-
+        // 2. Start Zoe MITM Proxy with an empty allow list and a hot-reloadable config path.
+        let cfg_path = tmp.path().join("config.toml");
         let ca_path = tmp.path().join("zoe-ca.pem");
-        let proxy = MitmProxy::start_with_extra_roots(
+        let proxy = MitmProxy::start_with_options(
             ca_path.clone(),
-            approver,
+            GuardPolicy::new(&[], Some(cfg_path.clone())),
             vec![upstream_ca.cert_der()],
         )
         .await
@@ -674,27 +608,37 @@ mod tests {
             }
         };
 
-        // GET -> auto-allowed (0 interceptions)
+        // GET -> passes transparently.
         let get_res = run_curl("GET", "/docs/index.html", None).await;
         assert!(get_res.contains("upstream-ok GET /docs/index.html"), "got: {get_res}");
         assert!(get_res.trim_end().ends_with("200"));
-        assert_eq!(intercepted.load(Ordering::SeqCst), 0);
 
-        // POST /git-upload-pack (git fetch) -> auto-allowed (0 interceptions)
+        // POST /git-upload-pack (git fetch) -> passes transparently.
         let fetch_res = run_curl("POST", "/repo.git/git-upload-pack", Some("want")).await;
         assert!(fetch_res.contains("upstream-ok POST /repo.git/git-upload-pack"));
-        assert_eq!(intercepted.load(Ordering::SeqCst), 0);
 
-        // POST /api/mutate -> intercepted #1 -> DENIED (403)
+        // POST /api/mutate -> fails fast with an actionable 403 (no prompt, no upstream hit).
         let post_deny = run_curl("POST", "/api/mutate", Some("secret=1")).await;
-        assert!(post_deny.contains("[zoe-guard] Blocked irreversible request"), "got: {post_deny}");
+        assert!(
+            post_deny.contains(&format!(
+                "[zoe-guard] Blocked irreversible outbound request: POST https://127.0.0.1:{upstream_port}/api/mutate"
+            )),
+            "got: {post_deny}"
+        );
+        assert!(post_deny.contains("[guard].allow_hosts"));
+        assert!(!post_deny.contains("upstream-ok"));
         assert!(post_deny.trim_end().ends_with("403"));
-        assert_eq!(intercepted.load(Ordering::SeqCst), 1);
 
-        // POST /repo.git/git-receive-pack (git push) -> intercepted #2 -> ALLOWED (200)
+        // git push -> blocked too.
+        let push_deny = run_curl("POST", "/repo.git/git-receive-pack", Some("packdata")).await;
+        assert!(push_deny.trim_end().ends_with("403"), "got: {push_deny}");
+
+        // Operator adds the host to config.toml -> allowed on the next request, no restart.
+        std::fs::write(&cfg_path, "[guard]\nallow_hosts = [\"127.0.0.1\"]\n").unwrap();
         let push_ok = run_curl("POST", "/repo.git/git-receive-pack", Some("packdata")).await;
         assert!(push_ok.contains("upstream-ok POST /repo.git/git-receive-pack"), "got: {push_ok}");
         assert!(push_ok.trim_end().ends_with("200"));
-        assert_eq!(intercepted.load(Ordering::SeqCst), 2);
+        let del_ok = run_curl("DELETE", "/api/item/1", None).await;
+        assert!(del_ok.trim_end().ends_with("200"), "got: {del_ok}");
     }
 }
