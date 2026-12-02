@@ -106,6 +106,38 @@ impl Default for CacheConfig {
     }
 }
 
+/// Rolling project brief (`[brief]`) kept in `<workdir>/.zoe/brief.md`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BriefConfig {
+    /// Keep `.zoe/brief.md` updated after each turn and pick it up on `/clear`.
+    pub enabled: bool,
+    /// Profile used for background brief updates. `None` picks `deepseek` when that profile
+    /// is configured, otherwise the active profile.
+    pub profile: Option<String>,
+    /// Hard cap on the brief size in characters.
+    pub max_chars: usize,
+}
+
+impl Default for BriefConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            profile: None,
+            max_chars: 8000,
+        }
+    }
+}
+
+impl BriefConfig {
+    /// Profile name for background brief updates; `None` means the active profile.
+    pub fn resolve_profile(&self, cfg: &FileConfig) -> Option<String> {
+        self.profile
+            .clone()
+            .or_else(|| cfg.models.contains_key("deepseek").then(|| "deepseek".to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     #[serde(default)]
@@ -116,6 +148,8 @@ pub struct FileConfig {
     pub context: ContextConfig,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default)]
+    pub brief: BriefConfig,
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -665,6 +699,34 @@ api_key = "k"
         let parsed: FileConfig = toml::from_str("[cache]\nkeepwarm_secs = 240\n").unwrap();
         assert_eq!(parsed.cache.keepwarm_secs, 240);
         assert_eq!(parsed.context.compact_at_tokens, 300_000);
+    }
+
+    #[test]
+    fn brief_defaults_overrides_and_profile_selection() {
+        let cfg = FileConfig::default();
+        assert!(cfg.brief.enabled);
+        assert_eq!(cfg.brief.profile, None);
+        assert_eq!(cfg.brief.max_chars, 8000);
+        assert_eq!(cfg.brief.resolve_profile(&cfg), None, "falls back to the active profile");
+
+        let parsed: FileConfig =
+            toml::from_str("[brief]\nenabled = false\nmax_chars = 4000\n").unwrap();
+        assert!(!parsed.brief.enabled);
+        assert_eq!(parsed.brief.max_chars, 4000);
+        assert_eq!(parsed.brief.profile, None);
+
+        let with_ds: FileConfig = toml::from_str(
+            "[models.deepseek]\nprovider = \"openai\"\nmodel = \"deepseek-chat\"\n",
+        )
+        .unwrap();
+        assert_eq!(with_ds.brief.resolve_profile(&with_ds).as_deref(), Some("deepseek"));
+
+        let explicit: FileConfig = toml::from_str(
+            "[brief]\nprofile = \"gemini\"\n[models.deepseek]\nprovider = \"openai\"\nmodel = \"d\"\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.brief.resolve_profile(&explicit).as_deref(), Some("gemini"));
+        assert!(explicit.brief.enabled);
     }
 
     #[test]

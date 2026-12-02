@@ -491,6 +491,7 @@ async fn main() -> Result<()> {
                     wd.display().to_string(),
                     sandbox_active,
                     file_cfg.cache.keepwarm_secs,
+                    file_cfg.brief.clone(),
                 )
                 .await?;
             }

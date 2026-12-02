@@ -34,7 +34,8 @@ pub enum Block {
         text: String,
         is_error: bool,
     },
-    /// Context boundary from `/clear` (no summary) or `/compact` (collapsible summary).
+    /// Context boundary from `/clear` (collapsible brief, if any) or `/compact` (collapsible
+    /// summary).
     Divider {
         label: String,
         summary: Option<String>,
@@ -44,15 +45,19 @@ pub enum Block {
 
 impl Block {
     pub fn divider(kind: BoundaryKind, summary: Option<String>) -> Self {
-        let label = match kind {
-            BoundaryKind::Clear => "fresh context (/clear)".to_string(),
-            BoundaryKind::Compact => format!(
-                "compacted context (/compact, {} chars)",
-                summary.as_deref().map_or(0, |s| s.chars().count())
+        let chars = |s: &Option<String>| s.as_deref().map_or(0, |s| s.chars().count());
+        let label = match (kind, &summary) {
+            (BoundaryKind::Clear, None) => "fresh context (/clear)".to_string(),
+            (BoundaryKind::Clear, Some(_)) => format!(
+                "fresh context with brief (/clear, {} chars)",
+                chars(&summary)
             ),
+            (BoundaryKind::Compact, _) => {
+                format!("compacted context (/compact, {} chars)", chars(&summary))
+            }
         };
         let summary = match kind {
-            BoundaryKind::Clear => None,
+            BoundaryKind::Clear => summary,
             BoundaryKind::Compact => Some(summary.unwrap_or_default()),
         };
         Block::Divider {
@@ -333,6 +338,20 @@ impl AppState {
     /// Append a context-boundary divider and reset the header's ctx/cache display.
     pub fn push_boundary(&mut self, kind: BoundaryKind, summary: Option<String>) {
         self.push_divider(Block::divider(kind, summary));
+    }
+
+    /// Divider for a live `/clear`: foldable brief, or a plain blank reset (`explicit_blank`
+    /// marks `/clear --blank`).
+    pub fn push_clear(&mut self, brief: Option<String>, explicit_blank: bool) {
+        let divider = match brief {
+            None if explicit_blank => Block::Divider {
+                label: "fresh context (/clear --blank)".into(),
+                summary: None,
+                expanded: false,
+            },
+            brief => Block::divider(BoundaryKind::Clear, brief),
+        };
+        self.push_divider(divider);
     }
 
     fn push_divider(&mut self, divider: Block) {
@@ -1172,5 +1191,47 @@ mod tests {
         st.push_boundary(BoundaryKind::Clear, None);
         assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
         assert!(matches!(st.blocks.last(), Some(Block::Divider { .. })));
+    }
+
+    #[test]
+    fn clear_with_brief_hydrates_foldable_and_blank_stays_plain() {
+        let brief = "## Current Goal & Why\nship".to_string();
+        let tl = vec![
+            TimelineEntry::Message(Message::user_text("hi")),
+            TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some(brief.clone()) },
+            TimelineEntry::Message(Message::user_text("again")),
+            TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None },
+        ];
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &tl);
+        assert_eq!(st.blocks.len(), 4);
+        assert!(matches!(
+            &st.blocks[1],
+            Block::Divider { label, summary: Some(s), expanded: false }
+                if label == "fresh context with brief (/clear, 26 chars)" && *s == brief
+        ));
+        assert!(st.blocks[1].is_collapsible());
+        assert!(matches!(
+            &st.blocks[3],
+            Block::Divider { label, summary: None, .. } if label == "fresh context (/clear)"
+        ));
+        assert!(!st.blocks[3].is_collapsible());
+
+        // Ctrl+O folds/unfolds the brief divider (the latest collapsible).
+        st.toggle_latest_collapsible();
+        assert!(matches!(st.blocks[1], Block::Divider { expanded: true, .. }));
+
+        st.last_input_tokens = 900;
+        st.last_cached_tokens = 800;
+        st.push_clear(Some(brief), false);
+        assert_eq!((st.last_input_tokens, st.last_cached_tokens), (0, 0));
+        assert!(st.blocks.last().unwrap().is_collapsible());
+
+        st.last_input_tokens = 900;
+        st.push_clear(None, true);
+        assert_eq!(st.last_input_tokens, 0);
+        assert!(matches!(
+            st.blocks.last(),
+            Some(Block::Divider { label, summary: None, .. }) if label == "fresh context (/clear --blank)"
+        ));
     }
 }

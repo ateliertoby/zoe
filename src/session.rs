@@ -82,6 +82,9 @@ impl Message {
     }
 }
 
+/// Header of the user message that carries `.zoe/brief.md` after a seamless `/clear`.
+pub const CLEAR_BRIEF_HEADER: &str = "[Project brief (.zoe/brief.md) — seamless context reset]";
+
 /// Kind of context boundary appended by `/clear` or `/compact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,18 +327,23 @@ impl Session {
     }
 
     /// Messages the model should see: everything after the latest context boundary,
-    /// prefixed by the compaction summary if that boundary is a `Compact`.
+    /// prefixed by the compaction summary (`Compact`) or project brief (`Clear` with a brief).
+    /// A `Clear` without a brief is a truly empty context.
     pub fn context_messages(&self) -> Vec<Message> {
         let Some(b) = self.boundaries.last() else {
             return self.messages.clone();
         };
         let tail = &self.messages[b.at.min(self.messages.len())..];
         let mut out = Vec::with_capacity(tail.len() + 1);
-        if b.kind == BoundaryKind::Compact {
-            let summary = b.summary.as_deref().unwrap_or_default();
-            out.push(Message::user_text(format!(
-                "[Compacted conversation summary]\n{summary}"
-            )));
+        match (b.kind, b.summary.as_deref()) {
+            (BoundaryKind::Compact, summary) => out.push(Message::user_text(format!(
+                "[Compacted conversation summary]\n{}",
+                summary.unwrap_or_default()
+            ))),
+            (BoundaryKind::Clear, Some(brief)) => out.push(Message::user_text(format!(
+                "{CLEAR_BRIEF_HEADER}\n{brief}"
+            ))),
+            (BoundaryKind::Clear, None) => {}
         }
         out.extend_from_slice(tail);
         out
@@ -474,6 +482,52 @@ mod tests {
         let again = Session::open(s.path()).unwrap();
         assert_eq!(again.context_messages(), vec![Message::user_text("a")]);
         assert_eq!(again.timeline().len(), 1);
+    }
+
+    #[test]
+    fn clear_with_brief_prepends_brief_and_blank_clear_stays_empty() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        s.push(Message::user_text("a")).unwrap();
+        s.push(assistant("b")).unwrap();
+        s.push_boundary(BoundaryKind::Clear, Some("## Current Goal & Why\nship".into()))
+            .unwrap();
+
+        let brief_msg = Message::user_text(
+            "[Project brief (.zoe/brief.md) — seamless context reset]\n## Current Goal & Why\nship",
+        );
+        assert_eq!(s.context_messages(), vec![brief_msg.clone()]);
+        s.push(Message::user_text("c")).unwrap();
+        let expected = vec![brief_msg, Message::user_text("c")];
+        assert_eq!(s.context_messages(), expected);
+
+        let reopened = Session::open(s.path()).unwrap();
+        assert_eq!(reopened.context_messages(), expected);
+        assert_eq!(reopened.timeline(), s.timeline());
+        assert_eq!(
+            reopened.timeline()[2],
+            TimelineEntry::Boundary {
+                kind: BoundaryKind::Clear,
+                summary: Some("## Current Goal & Why\nship".into())
+            }
+        );
+
+        // A later blank clear drops the brief entirely: 0-token context.
+        s.push_boundary(BoundaryKind::Clear, None).unwrap();
+        assert!(s.context_messages().is_empty());
+        assert!(Session::open(s.path()).unwrap().context_messages().is_empty());
+
+        // Legacy JSONL boundary lines (no summary field) still parse as blank clears.
+        let legacy = tmp.path().join("legacy.jsonl");
+        fs::write(
+            &legacy,
+            "{\"kind\":\"message\",\"ts_unix_ms\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}\n\
+             {\"kind\":\"context_boundary\",\"ts_unix_ms\":2,\"boundary\":\"clear\"}\n",
+        )
+        .unwrap();
+        let old = Session::open(&legacy).unwrap();
+        assert!(old.context_messages().is_empty());
+        assert_eq!(old.messages().len(), 1);
     }
 
     #[test]

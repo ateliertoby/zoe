@@ -54,6 +54,11 @@ compact_buffer_tokens = 50000  # hard ceiling = at + buffer: compact immediately
 [cache]
 keepwarm_secs = 0              # opt-in idle keepwarm (e.g. 240 for Anthropic 5m TTL; 0 = off for Gemini implicit cache)
 
+[brief]
+enabled = true                 # rolling .zoe/brief.md, picked up by /clear
+# profile = "deepseek"         # brief updater; default: `deepseek` if configured, else the active profile
+max_chars = 8000               # hard cap so the brief stays crisp
+
 [models.gemini]
 provider = "gemini"
 model = "gemini-2.5-pro"
@@ -92,6 +97,8 @@ model = "anthropic/claude-sonnet-4"
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
 - **Fail-fast Network Guard**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Add the host to `[guard].allow_hosts` to permit it.
 - **Harness auto-compact**: Past `compact_at_tokens` the model is told to finish its current step, then the context is compacted into a handoff note (original goal & why, decisions & constraints, current state & files, exact next step) after the turn. Hitting the hard ceiling compacts mid-turn and the turn continues. Shown as a foldable `auto-compacted context` divider; `/compact` and `/clear` work as before.
+- **Rolling project brief (`.zoe/brief.md`)**: After every turn a non-blocking background request rewrites one explicit, human-readable file with four sections (current goal & why, settled decisions & constraints, repo state, active thread & next step), using the latest turn plus sandboxed `git log -n 5` / `git status -s`. Failures only show a transient status note. The brief is never added to the system prompt, so ongoing conversation stays prompt-cached.
+- **`/clear` with seamless pickup**: `/clear` starts a fresh context whose first message is `.zoe/brief.md`, shown as a foldable `fresh context with brief` divider. If no brief exists yet, it is generated first from the current context with the active model (reusing its warm prompt cache). `/clear --blank` gives a truly empty context. `/brief` shows the current brief, generating it if missing.
 - **Idle cache keepwarm (opt-in)**: Set `[cache] keepwarm_secs = 240` for fixed-TTL providers (such as Anthropic's 5-minute prompt cache) to re-send the exact context prefix while idle without mutating session history. Off (`0`) by default since providers like Gemini 4 use server-managed implicit RAM caching where keep-alive pings do not guarantee retention. There is no time cap; when enabled it stops only if a ping observes zero cached tokens or after 2 consecutive errors, and resumes after your next turn.
 
 ## Instructions (`AGENTS.md`)
