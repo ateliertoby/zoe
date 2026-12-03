@@ -357,6 +357,8 @@ pub struct AppState {
     pub status_notice: Option<(String, Instant)>,
 
     pub overlay: Overlay,
+    pub new_build_available: bool,
+    pub reload_session_id: Option<String>,
     pub should_quit: bool,
 }
 
@@ -406,6 +408,8 @@ impl AppState {
             selection_head: None,
             status_notice: None,
             overlay: Overlay::None,
+            new_build_available: false,
+            reload_session_id: None,
             should_quit: false,
         }
     }
