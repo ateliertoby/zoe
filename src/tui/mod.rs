@@ -49,6 +49,10 @@ enum WorkerCmd {
     },
     CompactContext(Option<String>),
     ShowBrief,
+    AllowHosts {
+        hosts: Vec<String>,
+        session_only: bool,
+    },
 }
 
 enum WorkerEvent {
@@ -639,6 +643,54 @@ pub async fn run_tui(
                     }
                     let _ = ev_tx.send(WorkerEvent::Compacted(res));
                 }
+                WorkerCmd::AllowHosts { hosts, session_only } => {
+                    if hosts.is_empty() {
+                        let allowed = agent.physics().allowed_hosts();
+                        let list = if allowed.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            allowed.join(", ")
+                        };
+                        let _ = ev_tx.send(WorkerEvent::Notice {
+                            text: format!(
+                                "[guard] allowed hosts: {list}\nusage: /allow [--session] <host> [host2 ...]"
+                            ),
+                            is_error: false,
+                        });
+                    } else if session_only {
+                        for h in &hosts {
+                            agent.physics().allow_host_session(h);
+                        }
+                        let _ = ev_tx.send(WorkerEvent::Notice {
+                            text: format!(
+                                "[guard] allowed for this session only: {}",
+                                hosts.join(", ")
+                            ),
+                            is_error: false,
+                        });
+                    } else {
+                        for h in &hosts {
+                            agent.physics().allow_host_session(h);
+                        }
+                        let msg = match crate::config::persist_allow_hosts(None, &hosts) {
+                            Ok(added) if added.is_empty() => format!(
+                                "[guard] already allowed in config.toml: {}",
+                                hosts.join(", ")
+                            ),
+                            Ok(added) => format!(
+                                "[guard] allowed & saved to ~/.config/zoe/config.toml: {}",
+                                added.join(", ")
+                            ),
+                            Err(e) => format!(
+                                "[guard] allowed for this session, but failed to save config.toml: {e:#}"
+                            ),
+                        };
+                        let _ = ev_tx.send(WorkerEvent::Notice {
+                            text: msg,
+                            is_error: false,
+                        });
+                    }
+                }
             }
             if let Some(ks) = keepwarm_change {
                 let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None, None));
@@ -1097,6 +1149,39 @@ fn handle_key(
                                 format!("usage: /effort <{}>", EFFORT_LEVELS.join("|")),
                                 true,
                             ),
+                        }
+                    }
+                    _ if slash_arg(trimmed, "/allow").is_some() => {
+                        let arg = slash_arg(trimmed, "/allow").flatten().unwrap_or("");
+                        let mut session_only = false;
+                        let mut hosts = Vec::new();
+                        for tok in arg.split_whitespace() {
+                            if tok == "--session" || tok == "--once" {
+                                session_only = true;
+                            } else {
+                                let clean = tok
+                                    .trim()
+                                    .trim_start_matches("https://")
+                                    .trim_start_matches("http://")
+                                    .split('/')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if !clean.is_empty() {
+                                    hosts.push(clean);
+                                }
+                            }
+                        }
+                        if session_only && hosts.is_empty() {
+                            state.push_notice(
+                                "usage: /allow [--session] <host> [host2 ...]",
+                                true,
+                            );
+                        } else {
+                            let _ = cmd_tx.send(WorkerCmd::AllowHosts {
+                                hosts,
+                                session_only,
+                            });
                         }
                     }
                     _ if slash_arg(trimmed, "/review").is_some() => {

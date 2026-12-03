@@ -252,6 +252,139 @@ pub fn load_file_config(path: Option<&Path>) -> Result<FileConfig> {
     Ok(cfg)
 }
 
+/// Persist one or more hosts into `[guard].allow_hosts` in `config.toml` while preserving
+/// existing comments and formatting. Returns the hosts that were newly added.
+pub fn persist_allow_hosts(path: Option<&Path>, hosts: &[String]) -> Result<Vec<String>> {
+    let p = path
+        .map(PathBuf::from)
+        .or_else(default_config_path)
+        .ok_or_else(|| anyhow::anyhow!("cannot determine zoe config path"))?;
+    let raw = if p.exists() {
+        std::fs::read_to_string(&p).with_context(|| format!("read config {}", p.display()))?
+    } else {
+        String::new()
+    };
+    let existing: FileConfig = if raw.trim().is_empty() {
+        FileConfig::default()
+    } else {
+        toml::from_str(&raw).with_context(|| format!("parse config {}", p.display()))?
+    };
+
+    let mut merged = existing.guard.allow_hosts.clone();
+    let mut added = Vec::new();
+    for h in hosts {
+        let norm = h.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !merged.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
+            merged.push(norm.clone());
+            added.push(norm);
+        }
+    }
+    if added.is_empty() {
+        return Ok(added);
+    }
+
+    let formatted = format_allow_hosts_toml(&merged);
+    let updated = splice_guard_allow_hosts(&raw, &formatted);
+    // Validate before touching disk so we never write malformed TOML.
+    let _: FileConfig = toml::from_str(&updated)
+        .context("internal error: updated config.toml failed validation")?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = p.with_extension("toml.tmp");
+    std::fs::write(&tmp, &updated).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).with_context(|| format!("replace {}", p.display()))?;
+    Ok(added)
+}
+
+fn format_allow_hosts_toml(hosts: &[String]) -> String {
+    let quoted: Vec<String> = hosts
+        .iter()
+        .map(|h| serde_json::to_string(h).unwrap_or_else(|_| format!("\"{h}\"")))
+        .collect();
+    if quoted.len() <= 2 {
+        format!("allow_hosts = [{}]", quoted.join(", "))
+    } else {
+        format!("allow_hosts = [\n  {},\n]", quoted.join(",\n  "))
+    }
+}
+
+fn splice_guard_allow_hosts(raw: &str, assignment: &str) -> String {
+    // Find `[guard]` header line and the byte range of its section.
+    let mut offset = 0usize;
+    let mut guard_body_start: Option<usize> = None;
+    let mut guard_body_end = raw.len();
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if guard_body_start.is_none() {
+            if trimmed == "[guard]" {
+                guard_body_start = Some(offset + line.len());
+            }
+        } else if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            guard_body_end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+
+    let Some(body_start) = guard_body_start else {
+        let mut out = raw.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[guard]\n");
+        out.push_str(assignment);
+        out.push('\n');
+        return out;
+    };
+
+    // Look for an existing `allow_hosts = [...]` assignment inside `[guard]`.
+    let section = &raw[body_start..guard_body_end];
+    let mut sec_off = 0usize;
+    for line in section.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("allow_hosts")
+            && rest.trim_start().starts_with('=')
+        {
+            let key_start = body_start + sec_off;
+            // Find the closing `]` of the array (handles both single- and multi-line arrays).
+            if let Some(rel_close) = raw[key_start..guard_body_end].find(']') {
+                let mut end = key_start + rel_close + 1;
+                if raw[end..].starts_with('\r') {
+                    end += 1;
+                }
+                if raw[end..].starts_with('\n') {
+                    end += 1;
+                }
+                let mut out = String::with_capacity(raw.len() + assignment.len());
+                out.push_str(&raw[..key_start]);
+                out.push_str(assignment);
+                out.push('\n');
+                out.push_str(&raw[end..]);
+                return out;
+            }
+        }
+        sec_off += line.len();
+    }
+
+    // `[guard]` exists without `allow_hosts`: insert right after `[guard]\n`.
+    let mut out = String::with_capacity(raw.len() + assignment.len() + 2);
+    out.push_str(&raw[..body_start]);
+    if !raw[..body_start].ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(assignment);
+    out.push('\n');
+    out.push_str(&raw[body_start..]);
+    out
+}
+
 /// Resolve a model from: CLI overrides -> named profile in `config.toml` -> secrets vault / env auto-detect.
 pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedModel> {
     // 1. Check if requested name (or default_model) matches a profile in config.toml
@@ -915,5 +1048,37 @@ model = "claude-opus-5-5"
         assert_eq!(resolved.model, "gemini-4-neon");
         assert_eq!(resolved.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(resolved.max_tokens, 32768);
+    }
+
+    #[test]
+    fn persist_allow_hosts_preserves_comments_and_dedups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep me\ndefault_model = \"gemini\"\n\n[guard]\n# guard note\nallow_hosts = [\"api.anthropic.com\"]\n\n[cache]\nkeepwarm_secs = 0\n",
+        )
+        .unwrap();
+
+        let added = persist_allow_hosts(
+            Some(&path),
+            &["API.ANTHROPIC.COM".into(), "oauth2.googleapis.com".into(), "daily-cloudcode-pa.googleapis.com".into()],
+        )
+        .unwrap();
+        assert_eq!(added, vec!["oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep me") && raw.contains("# guard note"));
+        let parsed = load_file_config(Some(&path)).unwrap();
+        assert_eq!(
+            parsed.guard.allow_hosts,
+            vec!["api.anthropic.com", "oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
+        );
+
+        // Creating a missing file from scratch works too.
+        let fresh = dir.path().join("new.toml");
+        let added2 = persist_allow_hosts(Some(&fresh), &["example.com".into()]).unwrap();
+        assert_eq!(added2, vec!["example.com"]);
+        assert_eq!(load_file_config(Some(&fresh)).unwrap().guard.allow_hosts, vec!["example.com"]);
     }
 }

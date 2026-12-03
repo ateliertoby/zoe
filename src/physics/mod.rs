@@ -54,7 +54,11 @@ impl PhysicsRuntime {
     ) -> Result<Self> {
         let workdir = std::fs::canonicalize(workdir.as_ref())?;
         let snapshots = SnapshotEngine::open_or_init(&workdir, store_dir.as_ref())?;
-        let ca_path = snapshots.store_dir().join("ca.pem");
+        // Per-PID CA cert file so concurrent zoe processes in the same repo never overwrite
+        // each other's ephemeral CA on disk (which would break TLS verification in children).
+        let ca_path = snapshots
+            .store_dir()
+            .join(format!("ca-{}.pem", std::process::id()));
         let proxy = MitmProxy::start(ca_path, allow_hosts, config_path).await?;
 
         Ok(Self {
@@ -85,7 +89,25 @@ impl PhysicsRuntime {
         self.proxy.ca_cert_path()
     }
 
+    /// Allow `host` for the remainder of this process without modifying `config.toml`.
+    pub fn allow_host_session(&self, host: &str) -> bool {
+        self.proxy.allow_session(host)
+    }
+
+    /// Currently allowed hosts (persistent + session-only), sorted.
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.proxy.allowed_hosts()
+    }
+
     fn sandbox_config(&self) -> SandboxConfig {
+        let mut protected_write_paths = vec![self.snapshots.store_dir().to_path_buf()];
+        // Protect `~/.config/zoe/config.toml` from sandbox writes so an agent cannot self-edit
+        // `[guard].allow_hosts` to bypass Law 3.
+        if let Some(cfg_path) = crate::config::default_config_path()
+            && (cfg!(target_os = "macos") || cfg_path.exists())
+        {
+            protected_write_paths.push(cfg_path);
+        }
         let mut protected_secret_paths = Vec::new();
         if let Some(sdir) = crate::secrets::secrets_dir() {
             let _ = crate::secrets::ensure_secrets_dir_at(&sdir);
@@ -94,7 +116,7 @@ impl PhysicsRuntime {
             }
         }
         SandboxConfig {
-            protected_write_paths: vec![self.snapshots.store_dir().to_path_buf()],
+            protected_write_paths,
             protected_secret_paths,
             proxy_port: Some(self.proxy.port()),
             ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
