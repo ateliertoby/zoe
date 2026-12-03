@@ -15,11 +15,11 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
 2. **Process (`src/physics/sandbox.rs`)**: `(allow default)` isolation with 5 physical red lines:
    - **macOS**: Seatbelt `(allow default)` blocking outside `signal`, `sudo`/`su`/`tmutil`, snapshot store writes, direct non-localhost IP bypass, and **read/write access to `~/.config/zoe/secrets/`**
    - **Linux (Ubuntu/Debian)**: `bwrap` (`sudo apt install bubblewrap`) with `--dev-bind / /`, `--unshare-pid`, `--ro-bind <store>`, `--tmpfs ~/.config/zoe/secrets`, plus kernel `PR_SET_NO_NEW_PRIVS`
-   - Built-in `Read`/`Edit`/`View` tools also refuse symlink-resolved access to `secrets/`, and child `Bash` processes scrub LLM API key env vars automatically.
-3. **Network (`src/physics/proxy.rs`)**: Cross-platform local MITM HTTP/HTTPS proxy with an ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
+   - Built-in `Read`/`Edit`/`View` tools also refuse symlink-resolved access to `secrets/`, `~/.config/zoe/config.toml` is read-only to the agent (sandbox + `Edit`), and child `Bash` processes scrub LLM/search API key env vars automatically.
+3. **Network (`src/physics/proxy.rs`)**: Cross-platform local MITM HTTP/HTTPS proxy with a per-PID ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
    - `GET` / `HEAD` / `OPTIONS` and `git fetch` (`POST .../git-upload-pack`) pass transparently
    - `POST` / `PUT` / `PATCH` / `DELETE` and `git push` (`POST .../git-receive-pack`) **fail fast** with `403` and an actionable `[zoe-guard]` message — no permission modals — unless the host is in `[guard].allow_hosts`
-   - `allow_hosts` hot-reloads: add a host to `~/.config/zoe/config.toml` and the next request to it passes, no restart needed
+   - `allow_hosts` hot-reloads: run `/allow [--session] <host>` right in chat or edit `~/.config/zoe/config.toml` and the next request passes, no restart needed
 
 ## Quick Start
 
@@ -45,6 +45,7 @@ The read-only `Web` tool (search via Brave/Tavily/Gemini grounding, or read a UR
 ### 3. Configure Profiles (`~/.config/zoe/config.toml`)
 ```toml
 default_model = "gemini"
+max_tool_rounds = 100          # API tool-loop cap per turn (0 = unlimited); warns before stopping
 
 [guard]
 # Hosts allowed to receive mutating requests (e.g. sub-agent APIs like `claude -p` invoked via
@@ -114,9 +115,10 @@ allow_hosts = ["oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
 - **Reading-first scroll**: Streaming anchors at the start of the active turn and never yanks your viewport to the bottom. Use mouse wheel, `PgUp`/`PgDn`, or `End` in Browse mode to jump down.
 - **Drag-to-copy & click-to-fold**: Drag across conversation text to highlight and copy automatically (`pbcopy` / `wl-copy` / `xclip`, with OSC 52 fallback over SSH). Click any `▸ Thinking` / `▸ Bash` header (or press `Ctrl+O` / `Ctrl+T` / `Esc` Browse mode) to toggle folded blocks.
 - **Multi-line & CJK input**: Bracketed paste keeps multi-line pastes in the prompt box; `Shift+Enter`, `Option+Enter`, or `Ctrl+J` inserts a newline. Wide characters (CJK/emoji) wrap and track the cursor accurately.
+- **Markdown & CJK-aware tables**: Assistant replies render headings, fenced code blocks, lists, inline styles, and `unicode-width`-aligned tables with per-cell wrapping that stays compatible with drag-to-copy.
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
-- **Live multi-model controls**: Switch models or reasoning effort mid-session (`/model`, `/effort`), run an independent cross-model diff review (`/review`), and monitor live `ctx` usage and `cached%` in the compact header.
-- **Fail-fast Network Guard**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Add the host to `[guard].allow_hosts` to permit it.
+- **Live multi-model controls**: Press `/model` for a grouped modal picker (`↑/↓` select, `←/→` effort) or run `/model <profile>[/<model>] [effort]` directly (e.g. `/model agy/claude-opus-5-5 high`). The header shows `<profile> · <model> (<effort>)` alongside live `ctx` and `cached%`; switching `API → ACP` carries the 3-layer handoff automatically, and `--resume` restores your last active model and effort. Run `/review` for an independent cross-model diff review.
+- **Fail-fast Network Guard & `/allow`**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Approve hosts anytime from chat via `/allow <host>` (persists to read-only `config.toml`) or `/allow --session <host>` (in-memory only).
 - **Harness auto-clear & mid-turn safety fuse**: Past `compact_at_tokens` the model is told to finish its current step cleanly; at the end of the turn, when `[brief]` is enabled, `zoe` waits for the background brief update and performs a zero-main-model-cost 3-layer auto-clear (falling back to compaction if the brief is disabled or unavailable). Hitting the hard ceiling (`+ compact_buffer_tokens`) mid-turn compacts immediately so long tool loops never overflow. Shown as a foldable divider (`Ctrl+O`); manual `/compact [focus]` and `/clear` remain available anytime.
 - **Rolling project brief (`.zoe/brief.md`)**: After every turn a non-blocking background request rewrites one explicit, human-readable file with four sections (current goal & why, settled decisions & constraints, repo state, active thread & next step), using the latest turn plus sandboxed `git log -n 5` / `git status -s` while preserving unchanged sections verbatim for prompt-cache stability. Failures only show a transient status note. The brief is never added to the system prompt, so ongoing conversation stays prompt-cached.
 - **Searchable history log (`.zoe/history.md`)**: A deterministic, zero-LLM-cost Markdown rendering of the full session timeline from Turn 1 (verbatim user/assistant text, one-line `- [tool] Bash: ...` summaries, `--- [boundary: clear|compact] ---` dividers; thinking and raw tool output omitted). Rewritten atomically (symlinks refused) on startup/`--resume` and after every turn, `/clear`, and `/compact`. Grep it with `rg` or open it with `Read`.
