@@ -152,6 +152,7 @@ pub struct SessionSummary {
     pub model: String,
     pub message_count: usize,
     pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
     pub first_prompt: String,
 }
 
@@ -182,6 +183,19 @@ impl Session {
             created_unix_ms: now,
         })?;
         Ok(session)
+    }
+
+    /// In-memory session that never writes a `.jsonl` file (used for one-shot `zoe ask`
+    /// invocations so throwaway CLI prompts never hijack `--resume latest`).
+    pub fn create_ephemeral(model: &str) -> Self {
+        let now = now_unix_ms();
+        let _ = model;
+        Self {
+            id: format!("ephemeral-{now}-{}", std::process::id()),
+            path: PathBuf::new(),
+            messages: Vec::new(),
+            boundaries: Vec::new(),
+        }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -230,12 +244,17 @@ impl Session {
     }
 
     pub fn open_latest(sessions_dir: &Path) -> Result<Option<Self>> {
-        let mut list = Self::list(sessions_dir)?;
+        let list = Self::list(sessions_dir)?;
         if list.is_empty() {
             return Ok(None);
         }
-        list.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
-        Ok(Some(Self::open(&list[0].path)?))
+        // Prefer the most-recently-updated session that actually has messages so an accidental
+        // open-and-quit never hijacks `--resume latest`.
+        let chosen = list
+            .iter()
+            .find(|s| s.message_count > 0)
+            .unwrap_or(&list[0]);
+        Ok(Some(Self::open(&chosen.path)?))
     }
 
     pub fn list(sessions_dir: &Path) -> Result<Vec<SessionSummary>> {
@@ -252,6 +271,12 @@ impl Session {
             let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
+            let mtime_ms = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
             let mut id = path
                 .file_stem()
                 .unwrap_or_default()
@@ -290,10 +315,13 @@ impl Session {
                 model,
                 message_count: msgs.len(),
                 created_unix_ms,
+                updated_unix_ms: mtime_ms.unwrap_or(created_unix_ms),
                 first_prompt,
             });
         }
-        out.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
+        out.sort_by(|a, b| {
+            (b.updated_unix_ms, b.created_unix_ms).cmp(&(a.updated_unix_ms, a.created_unix_ms))
+        });
         Ok(out)
     }
 
@@ -390,6 +418,9 @@ impl Session {
     }
 
     fn append_entry(&self, entry: &SessionEntry) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -561,5 +592,41 @@ mod tests {
         // Listing still counts only messages.
         let list = Session::list(&tmp.path().join("sessions")).unwrap();
         assert_eq!(list[0].message_count, 5);
+    }
+
+    #[test]
+    fn open_latest_prefers_most_recently_updated_non_empty_session() {
+        let tmp = TempDir::new().unwrap();
+        let sdir = tmp.path().join("sessions");
+
+        let mut older_created = Session::create(&sdir, tmp.path(), "m").unwrap();
+        older_created.push(Message::user_text("main turn 1")).unwrap();
+        let older_id = older_created.id().to_string();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut newer_created = Session::create(&sdir, tmp.path(), "m").unwrap();
+        newer_created.push(Message::user_text("side test")).unwrap();
+
+        // Continuing the older-created session updates its mtime so it becomes `latest`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        older_created.push(Message::user_text("main turn 2")).unwrap();
+
+        // An even newer but empty (0-message) session must not hijack `--resume latest`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _empty = Session::create(&sdir, tmp.path(), "m").unwrap();
+
+        let latest = Session::open_latest(&sdir).unwrap().unwrap();
+        assert_eq!(latest.id(), older_id);
+    }
+
+    #[test]
+    fn ephemeral_session_operates_in_memory_without_disk_writes() {
+        let mut s = Session::create_ephemeral("m");
+        assert!(s.path().as_os_str().is_empty());
+        s.push(Message::user_text("hi")).unwrap();
+        s.push(assistant("hello")).unwrap();
+        s.push_boundary(BoundaryKind::Clear, Some("brief".into())).unwrap();
+        assert_eq!(s.messages().len(), 2);
+        assert_eq!(s.context_messages().len(), 1);
     }
 }
