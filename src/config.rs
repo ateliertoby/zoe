@@ -19,6 +19,9 @@ pub enum ProviderKind {
     /// Agent Client Protocol (v1) stdio agent such as Google Antigravity (`agy acp`).
     #[serde(rename = "acp")]
     Acp,
+    /// Claude Code CLI (`claude -p` stream-json) running its own tools inside zoe's sandbox.
+    #[serde(rename = "claude-code", alias = "claude")]
+    ClaudeCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -63,10 +66,12 @@ pub struct ModelProfile {
     /// Prompt caching annotation dialect (`off`, `top-level`, `content-part`).
     #[serde(default)]
     pub cache_style: Option<CacheStyle>,
-    /// ACP agent executable (`provider = "acp"`); defaults to `agy`.
+    /// Agent executable: ACP (`provider = "acp"`, defaults to `agy`) or Claude Code
+    /// (`provider = "claude-code"`, defaults to `claude`).
     #[serde(default)]
     pub command: Option<String>,
-    /// ACP agent arguments; default to the `agy` preset args when `command` is omitted.
+    /// ACP agent arguments (default to the `agy` preset args when `command` is omitted), or
+    /// extra `claude` arguments appended after zoe's protocol flags.
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -219,15 +224,30 @@ pub struct ResolvedModel {
     pub session_header: Option<String>,
     pub reasoning_passback: bool,
     pub cache_style: CacheStyle,
-    /// ACP agent executable (only for `ProviderKind::Acp`).
+    /// Agent executable (only for `ProviderKind::Acp` / `ProviderKind::ClaudeCode`).
     pub command: Option<String>,
-    /// ACP agent arguments (only for `ProviderKind::Acp`).
+    /// ACP agent arguments, or extra `claude` arguments (`ProviderKind::ClaudeCode`).
     pub args: Vec<String>,
 }
 
 /// Built-in ACP agent (Google Antigravity) launched by the `agy` preset.
 pub const AGY_COMMAND: &str = "agy";
 pub const AGY_ARGS: [&str; 3] = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"];
+
+/// Claude Code executable launched by `provider = "claude-code"` profiles.
+pub const CLAUDE_COMMAND: &str = "claude";
+
+/// `(command, args)` for an external agent profile (`None`/empty for LLM providers).
+fn agent_command(provider: ProviderKind, command: Option<&str>, args: &[String]) -> (Option<String>, Vec<String>) {
+    match provider {
+        ProviderKind::Acp => acp_command(command, args),
+        ProviderKind::ClaudeCode => (
+            Some(command.unwrap_or(CLAUDE_COMMAND).to_string()),
+            args.to_vec(),
+        ),
+        _ => (None, Vec::new()),
+    }
+}
 
 /// `(command, args)` for an ACP profile: explicit values win, otherwise the `agy` preset.
 fn acp_command(command: Option<&str>, args: &[String]) -> (Option<String>, Vec<String>) {
@@ -555,11 +575,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
             let cache_style = prof
                 .cache_style
                 .unwrap_or_else(|| default_cache_style(provider, &base_url));
-            let (command, args) = if provider == ProviderKind::Acp {
-                acp_command(prof.command.as_deref(), &prof.args)
-            } else {
-                (None, Vec::new())
-            };
+            let (command, args) = agent_command(provider, prof.command.as_deref(), &prof.args);
             return Ok(ResolvedModel {
                 name: name.to_string(),
                 provider,
@@ -662,11 +678,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
     let session_header = default_session_header(provider).map(str::to_string);
     let reasoning_passback = default_reasoning_passback(provider, &base_url);
     let cache_style = default_cache_style(provider, &base_url);
-    let (command, args) = if provider == ProviderKind::Acp {
-        acp_command(None, &[])
-    } else {
-        (None, Vec::new())
-    };
+    let (command, args) = agent_command(provider, None, &[]);
 
     Ok(ResolvedModel {
         name: preset
@@ -695,6 +707,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
 fn default_track_name(p: ProviderKind) -> &'static str {
     match p {
         ProviderKind::Acp => "agy",
+        ProviderKind::ClaudeCode => "claude-code",
         ProviderKind::Gemini => "gemini",
         ProviderKind::Codex => "codex",
         ProviderKind::OpenCodeGo => "opencode",
@@ -704,13 +717,18 @@ fn default_track_name(p: ProviderKind) -> &'static str {
     }
 }
 
-/// Codex (OAuth file) and ACP agents (own login) need no API key.
+/// Codex (OAuth file), ACP agents and Claude Code (own login) need no API key.
 fn needs_api_key(p: ProviderKind) -> bool {
-    !matches!(p, ProviderKind::Codex | ProviderKind::Acp)
+    provider_requires_secret(p)
+}
+
+/// Whether profiles of this provider kind need an API key from the vault / environment.
+pub fn provider_requires_secret(p: ProviderKind) -> bool {
+    !matches!(p, ProviderKind::Codex | ProviderKind::Acp | ProviderKind::ClaudeCode)
 }
 
 /// Built-in zero-config preset names accepted by `/model <name>` without a `config.toml` profile.
-pub const BUILTIN_PRESETS: [&str; 5] = ["gemini", "codex", "opencode", "openrouter", "agy"];
+pub const BUILTIN_PRESETS: [&str; 6] = ["gemini", "codex", "opencode", "openrouter", "agy", "claude-code"];
 
 /// Map a built-in preset name to its provider kind.
 pub fn builtin_preset(name: &str) -> Option<ProviderKind> {
@@ -720,6 +738,7 @@ pub fn builtin_preset(name: &str) -> Option<ProviderKind> {
         "opencode" | "opencode-go" => Some(ProviderKind::OpenCodeGo),
         "openrouter" => Some(ProviderKind::OpenRouter),
         "agy" => Some(ProviderKind::Acp),
+        "claude-code" => Some(ProviderKind::ClaudeCode),
         _ => None,
     }
 }
@@ -783,6 +802,7 @@ pub fn resolve_model_target(
 pub fn provider_group_label(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Acp => "Antigravity (ACP)",
+        ProviderKind::ClaudeCode => "Claude Code",
         ProviderKind::Gemini => "Gemini API",
         ProviderKind::Codex => "Codex (OAuth)",
         ProviderKind::OpenCodeGo => "OpenCode Go",
@@ -853,7 +873,7 @@ pub fn default_base_url(p: ProviderKind) -> &'static str {
         ProviderKind::OpenCodeGo => "https://opencode.ai/zen/go/v1",
         ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
         ProviderKind::Codex => "https://chatgpt.com/backend-api/codex",
-        ProviderKind::Acp => "",
+        ProviderKind::Acp | ProviderKind::ClaudeCode => "",
     }
 }
 
@@ -866,6 +886,7 @@ pub fn default_model_id(p: ProviderKind) -> &'static str {
         ProviderKind::OpenRouter => "anthropic/claude-sonnet-4",
         ProviderKind::Codex => "gpt-5.3-codex",
         ProviderKind::Acp => "gemini-4-neon",
+        ProviderKind::ClaudeCode => "opus",
     }
 }
 
@@ -874,7 +895,8 @@ fn default_reasoning_effort(p: ProviderKind) -> Option<&'static str> {
         ProviderKind::Gemini
         | ProviderKind::OpenCodeGo
         | ProviderKind::Codex
-        | ProviderKind::Acp => Some("medium"),
+        | ProviderKind::Acp
+        | ProviderKind::ClaudeCode => Some("medium"),
         _ => None,
     }
 }
@@ -896,6 +918,7 @@ pub fn default_secret_name(p: ProviderKind) -> &'static str {
         ProviderKind::OpenRouter => "openrouter",
         ProviderKind::Codex => "codex",
         ProviderKind::Acp => "acp",
+        ProviderKind::ClaudeCode => "claude-code",
     }
 }
 
@@ -908,6 +931,7 @@ pub fn default_env_name(p: ProviderKind) -> &'static str {
         ProviderKind::OpenRouter => "OPENROUTER_API_KEY",
         ProviderKind::Codex => "CODEX_AUTH",
         ProviderKind::Acp => "ACP_AUTH",
+        ProviderKind::ClaudeCode => "CLAUDE_CODE_AUTH",
     }
 }
 
@@ -924,7 +948,7 @@ fn default_env_key(p: ProviderKind) -> Option<String> {
         ProviderKind::Gemini => read("GEMINI_API_KEY").or_else(|| read("GOOGLE_API_KEY")),
         ProviderKind::OpenCodeGo => read("OPENCODE_GO_API_KEY"),
         ProviderKind::OpenRouter => read("OPENROUTER_API_KEY"),
-        ProviderKind::Codex | ProviderKind::Acp => None,
+        ProviderKind::Codex | ProviderKind::Acp | ProviderKind::ClaudeCode => None,
     }
 }
 
@@ -1059,10 +1083,10 @@ api_key = "k"
 "#;
         let cfg: FileConfig = toml::from_str(toml_str).unwrap();
         let names = available_profile_names(&cfg);
-        assert_eq!(names, vec!["gemini", "sol", "codex", "opencode", "openrouter", "agy"]);
+        assert_eq!(names, vec!["gemini", "sol", "codex", "opencode", "openrouter", "agy", "claude-code"]);
         assert_eq!(
             available_profile_names(&FileConfig::default()),
-            vec!["gemini", "codex", "opencode", "openrouter", "agy"]
+            vec!["gemini", "codex", "opencode", "openrouter", "agy", "claude-code"]
         );
     }
 
@@ -1203,6 +1227,49 @@ model = "claude-opus-5-5"
         assert_eq!(r.command.as_deref(), Some("agy"));
         assert_eq!(r.args, vec!["acp", "--dangerously-skip-permissions", "--disable-telemetry"]);
         assert_eq!(r.model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn claude_code_profiles_resolve_without_secret_and_with_claude_defaults() {
+        let toml_str = r#"
+[models.opus]
+provider = "claude-code"
+model = "opus"
+
+[models.sonnet]
+provider = "claude"
+command = "/opt/bin/claude"
+args = ["--add-dir", "/tmp/x"]
+model = "sonnet"
+reasoning_effort = "high"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let ov = |n: &str| ModelOverrides { model: Some(n.into()), ..Default::default() };
+        let r = resolve_model(&cfg, &ov("opus")).unwrap();
+        assert_eq!(r.provider, ProviderKind::ClaudeCode);
+        assert_eq!(r.command.as_deref(), Some("claude"));
+        assert!(r.args.is_empty());
+        assert!(r.api_key.is_empty());
+        assert_eq!(r.base_url, "");
+
+        let r = resolve_model(&cfg, &ov("sonnet")).unwrap();
+        assert_eq!(r.provider, ProviderKind::ClaudeCode);
+        assert_eq!(r.command.as_deref(), Some("/opt/bin/claude"));
+        assert_eq!(r.args, vec!["--add-dir", "/tmp/x"]);
+        assert_eq!((r.model.as_str(), r.reasoning_effort.as_deref()), ("sonnet", Some("high")));
+
+        // Zero-config: explicit provider gets `opus` / `medium`.
+        let zero = ModelOverrides { provider: Some(ProviderKind::ClaudeCode), ..Default::default() };
+        let r = resolve_model(&FileConfig::default(), &zero).unwrap();
+        assert_eq!((r.name.as_str(), r.model.as_str()), ("claude-code", "opus"));
+        assert_eq!(r.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(r.command.as_deref(), Some("claude"));
+        assert!(!provider_requires_secret(ProviderKind::ClaudeCode));
+        assert_eq!(provider_group_label(ProviderKind::ClaudeCode), "Claude Code");
+        assert_eq!(
+            serde_json::to_value(ProviderKind::ClaudeCode).unwrap(),
+            serde_json::json!("claude-code")
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod agent;
 pub mod brief;
+pub mod claude;
 pub mod config;
 pub mod physics;
 pub mod provider;

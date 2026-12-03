@@ -1,4 +1,5 @@
-use crate::acp::AcpClient;
+use crate::acp::{AcpClient, AcpToolCall};
+use crate::claude::ClaudeClient;
 use crate::config::{ProviderKind, ResolvedModel};
 use crate::physics::PhysicsRuntime;
 use crate::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage, build_provider};
@@ -54,19 +55,39 @@ pub enum AgentEvent {
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
 pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
 
-/// What runs a turn: an LLM driven by zoe's own tool loop, or an external ACP agent that runs
-/// its own tools inside zoe's sandbox.
+/// What runs a turn: an LLM driven by zoe's own tool loop, or an external agent (ACP or
+/// Claude Code) that runs its own tools inside zoe's sandbox.
 enum Backend {
     Llm(Box<dyn LlmProvider>),
     Acp(AcpClient),
+    Claude(ClaudeClient),
 }
 
 impl Backend {
     fn from_resolved(resolved: &ResolvedModel) -> Result<Self> {
         Ok(match resolved.provider {
             ProviderKind::Acp => Backend::Acp(AcpClient::from_resolved(resolved)),
+            ProviderKind::ClaudeCode => Backend::Claude(ClaudeClient::from_resolved(resolved)),
             _ => Backend::Llm(build_provider(resolved)?),
         })
+    }
+
+    /// Drop the external agent's live session; the next turn starts fresh from `context`.
+    fn reset_external_session(&mut self, context: Option<String>) {
+        match self {
+            Backend::Acp(a) => a.reset_session(context),
+            Backend::Claude(c) => c.reset_session(context),
+            Backend::Llm(_) => {}
+        }
+    }
+
+    /// `true` when an external agent has neither a live session nor queued context.
+    fn external_needs_seed(&mut self) -> bool {
+        match self {
+            Backend::Acp(a) => !a.is_session_live() && !a.has_pending_handoff(),
+            Backend::Claude(c) => !c.is_session_live() && !c.has_pending_context(),
+            Backend::Llm(_) => false,
+        }
     }
 }
 
@@ -143,8 +164,11 @@ impl Agent {
             self.reasoning_effort(),
             self.user_agents.as_deref(),
         );
-        if let Backend::Acp(acp) = &mut self.backend {
-            acp.set_instructions(Some(build_acp_instructions(&self.workdir, self.user_agents.as_deref())));
+        let instructions = || Some(build_acp_instructions(&self.workdir, self.user_agents.as_deref()));
+        match &mut self.backend {
+            Backend::Acp(acp) => acp.set_instructions(instructions()),
+            Backend::Claude(c) => c.set_instructions(instructions()),
+            Backend::Llm(_) => {}
         }
     }
 
@@ -153,10 +177,17 @@ impl Agent {
         matches!(self.backend, Backend::Acp(_))
     }
 
+    /// `true` when turns run on an external agent (ACP or Claude Code) that runs its own tools
+    /// and holds its own live context and prompt cache.
+    pub fn is_external_agent(&self) -> bool {
+        matches!(self.backend, Backend::Acp(_) | Backend::Claude(_))
+    }
+
     fn llm(&self) -> Result<&dyn LlmProvider> {
         match &self.backend {
             Backend::Llm(p) => Ok(p.as_ref()),
             Backend::Acp(_) => anyhow::bail!("not available on an ACP agent backend"),
+            Backend::Claude(_) => anyhow::bail!("not available on a Claude Code agent backend"),
         }
     }
 
@@ -198,6 +229,7 @@ impl Agent {
         match &self.backend {
             Backend::Llm(p) => p.model_name(),
             Backend::Acp(a) => a.model(),
+            Backend::Claude(c) => c.model(),
         }
     }
 
@@ -205,6 +237,7 @@ impl Agent {
         match &self.backend {
             Backend::Llm(p) => p.reasoning_effort(),
             Backend::Acp(a) => a.reasoning_effort(),
+            Backend::Claude(c) => c.reasoning_effort(),
         }
     }
 
@@ -235,6 +268,11 @@ impl Agent {
         match &mut self.backend {
             Backend::Acp(acp) if resolved.provider == ProviderKind::Acp && acp.same_agent(resolved) => {
                 acp.reconfigure(&resolved.model, resolved.reasoning_effort.clone()).await?;
+            }
+            // Model / effort are `claude` process flags: a change ends the live conversation
+            // and the next turn reseeds a fresh one from the zoe context.
+            Backend::Claude(c) if resolved.provider == ProviderKind::ClaudeCode && c.same_agent(resolved) => {
+                c.reconfigure(&resolved.model, resolved.reasoning_effort.clone());
             }
             _ => self.backend = Backend::from_resolved(resolved)?,
         }
@@ -347,40 +385,37 @@ impl Agent {
         Ok(())
     }
 
-    /// Queue a concise 3-layer handoff for the next fresh ACP session (e.g. when switching
-    /// mid-conversation from an LLM API profile to an ACP backend).
+    /// Queue a concise 3-layer handoff for the next fresh external agent session (e.g. when
+    /// switching mid-conversation from an LLM API profile to an ACP / Claude Code backend).
     pub fn seed_acp_handoff(&mut self, handoff: Option<String>) {
-        if let Backend::Acp(acp) = &mut self.backend {
-            acp.reset_session(handoff);
-        }
+        self.backend.reset_external_session(handoff);
     }
 
-    /// Start a fresh ACP session seeded with the current zoe context (handoff / summary).
+    /// Start a fresh external agent session seeded with the current zoe context.
     fn reset_acp_session(&mut self) {
         let handoff = render_context(&self.session.context_messages());
-        if let Backend::Acp(acp) = &mut self.backend {
-            acp.reset_session(handoff);
-        }
+        self.backend.reset_external_session(handoff);
     }
 
-    /// A brand-new ACP session (first turn, resumed session, model switch, or respawn after a
-    /// crash) starts from the zoe context so far unless a handoff is already queued.
+    /// A brand-new external agent session (first turn, resumed session, model switch, or
+    /// respawn after a crash) starts from the zoe context so far unless one is already queued.
     fn seed_acp_session(&mut self) {
-        let Backend::Acp(acp) = &mut self.backend else { return };
-        if !acp.is_session_live() && !acp.has_pending_handoff() {
-            acp.reset_session(render_context(&self.session.context_messages()));
+        if self.backend.external_needs_seed() {
+            let context = render_context(&self.session.context_messages());
+            self.backend.reset_external_session(context);
         }
     }
 
-    /// One tool-free-in-spirit request on the ACP session; its stream is discarded.
+    /// One tool-free-in-spirit request on the external agent session; its stream is discarded.
     async fn acp_oneshot(&mut self, instruction: &str) -> Result<String> {
         self.seed_acp_session();
-        let Backend::Acp(acp) = &mut self.backend else {
-            anyhow::bail!("not on an ACP agent backend");
-        };
         let (sink, _) = mpsc::unbounded_channel();
-        let turn = acp.prompt(&self.physics, instruction, &sink).await?;
-        Ok(turn.text.trim().to_string())
+        let text = match &mut self.backend {
+            Backend::Acp(acp) => acp.prompt(&self.physics, instruction, &sink).await?.text,
+            Backend::Claude(c) => c.prompt(&self.physics, instruction, &sink).await?.text,
+            Backend::Llm(_) => anyhow::bail!("not on an external agent backend"),
+        };
+        Ok(text.trim().to_string())
     }
 
     /// Bootstrap `.zoe/brief.md` content from the current context with the active provider.
@@ -394,8 +429,8 @@ impl Agent {
         let existing = crate::brief::read_brief(&self.workdir);
         let instruction =
             crate::brief::brief_instruction(max_chars, existing.as_deref(), git, None);
-        if self.is_acp() {
-            // The ACP agent holds the live context itself.
+        if self.is_external_agent() {
+            // The external agent holds the live context itself.
             let text = self.acp_oneshot(&instruction).await?;
             if text.is_empty() {
                 anyhow::bail!("brief generation returned no text");
@@ -434,7 +469,7 @@ impl Agent {
         if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
             instruction.push_str(&format!("\n\nPay particular attention to: {f}"));
         }
-        if self.is_acp() {
+        if self.is_external_agent() {
             let summary = self.acp_oneshot(&instruction).await?;
             if summary.is_empty() {
                 anyhow::bail!("compaction returned no text");
@@ -489,7 +524,7 @@ impl Agent {
     pub async fn keepwarm_ping(&self) -> Result<Option<Usage>> {
         let provider = match &self.backend {
             Backend::Llm(p) => p.as_ref(),
-            Backend::Acp(_) => return Ok(None),
+            Backend::Acp(_) | Backend::Claude(_) => return Ok(None),
         };
         let mut messages = self.session.context_messages();
         if messages.is_empty() {
@@ -534,8 +569,10 @@ impl Agent {
         user_prompt: &str,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
-        if self.is_acp() {
-            return self.send_turn_acp(user_prompt, events).await;
+        match self.backend {
+            Backend::Acp(_) => return self.send_turn_acp(user_prompt, events).await,
+            Backend::Claude(_) => return self.send_turn_claude(user_prompt, events).await,
+            Backend::Llm(_) => {}
         }
         self.session.push(Message::user_text(user_prompt))?;
         let tools = tool_definitions();
@@ -839,15 +876,99 @@ impl Agent {
             }
         };
 
+        let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
+        self.finish_external_turn(&turn.thinking, &turn.tool_calls, &turn.text, used, &events)
+            .await
+    }
+
+    /// One turn on Claude Code: like ACP, it runs its own tools inside the Law 2/3 sandbox and
+    /// a Law 1 snapshot records everything the turn changed on disk.
+    async fn send_turn_claude(
+        &mut self,
+        user_prompt: &str,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        self.seed_acp_session();
+        self.session.push(Message::user_text(user_prompt))?;
+
+        let mut prompt_text = user_prompt.to_string();
+        let mut attempt = 0usize;
+        let turn = loop {
+            let res = {
+                let Backend::Claude(c) = &mut self.backend else { unreachable!() };
+                c.prompt(&self.physics, &prompt_text, &events).await
+            };
+            let label = format!(
+                "claude: {}",
+                truncate_chars(user_prompt.lines().next().unwrap_or_default(), 60)
+            );
+            let snap = self.physics.snapshots_mut().capture(label).map(|s| s.step);
+
+            match res {
+                Ok(turn) => {
+                    snap?;
+                    break turn;
+                }
+                Err(err) => {
+                    let Some(kind_label) = classify_transient_error(&err, false) else {
+                        return Err(err);
+                    };
+                    if attempt >= MAX_HARNESS_RETRIES {
+                        return Err(err);
+                    }
+                    let delay = self.retry_delay(attempt);
+                    attempt += 1;
+                    let notice = format_retry_notice(kind_label, attempt, delay, &err);
+                    let _ = events.send(AgentEvent::Notice(notice));
+
+                    // A dead `claude` process loses its conversation: respawn seeded with the
+                    // full zoe context (which already holds the user request).
+                    let live = {
+                        let Backend::Claude(c) = &mut self.backend else { unreachable!() };
+                        c.is_session_live()
+                    };
+                    if live {
+                        prompt_text = format!(
+                            "The previous attempt was interrupted by a transient backend error. \
+                             Check the current workspace state and continue completing this request:\n\n{user_prompt}"
+                        );
+                    } else {
+                        self.backend.reset_external_session(None);
+                        self.seed_acp_session();
+                        prompt_text = "The previous attempt was interrupted by a transient backend \
+                             error. Check the current workspace state and continue completing the \
+                             latest user request above."
+                            .to_string();
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        };
+
+        let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
+        self.finish_external_turn(&turn.thinking, &turn.tool_calls, &turn.text, used, &events)
+            .await
+    }
+
+    /// Persist an external agent turn (thinking, tool calls, text), track the context fill,
+    /// and auto-compact when over the soft threshold.
+    async fn finish_external_turn(
+        &mut self,
+        thinking: &str,
+        tool_calls: &[AcpToolCall],
+        text: &str,
+        context_used: Option<u64>,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
         let mut blocks = Vec::new();
-        let thinking = turn.thinking.trim();
+        let thinking = thinking.trim();
         if !thinking.is_empty() {
             blocks.push(ContentBlock::Thinking {
                 text: thinking.to_string(),
                 signature: None,
             });
         }
-        for t in &turn.tool_calls {
+        for t in tool_calls {
             blocks.push(ContentBlock::AcpTool {
                 id: t.id.clone(),
                 name: t.name.clone(),
@@ -857,7 +978,7 @@ impl Agent {
                 is_error: t.status == "failed",
             });
         }
-        let text = turn.text.trim();
+        let text = text.trim();
         if !text.is_empty() {
             blocks.push(ContentBlock::Text {
                 text: text.to_string(),
@@ -869,11 +990,11 @@ impl Agent {
                 content: blocks,
             })?;
         }
-        if let Some(n) = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens)) {
+        if let Some(n) = context_used {
             self.last_input_tokens = n;
         }
         if !self.defer_soft_compact && self.over_soft_limit() {
-            self.auto_compact(&events).await?;
+            self.auto_compact(events).await?;
         }
         let _ = events.send(AgentEvent::TurnFinished);
         Ok(())
@@ -1722,6 +1843,66 @@ mod tests {
             command: Some(command),
             args,
         }
+    }
+
+    #[tokio::test]
+    async fn claude_code_turns_snapshot_persist_blocks_and_seed_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join("AGENTS.md"), "Keep it tiny.\n").unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let mut session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        session.push(Message::user_text("earlier question")).unwrap();
+        let (wrapper, log) = crate::claude::tests::mock_claude(dir.path());
+        let mut resolved = acp_resolved(wrapper.to_string_lossy().into_owned(), vec![], "opus");
+        resolved.provider = ProviderKind::ClaudeCode;
+        let mut agent = Agent::new_from_resolved(workdir.clone(), &resolved, session, physics).unwrap();
+        assert!(agent.is_external_agent() && !agent.is_acp());
+        assert_eq!((agent.model_name(), agent.reasoning_effort()), ("opus", Some("medium")));
+        assert!(agent.keepwarm_ping().await.unwrap().is_none(), "keepwarm is a no-op on Claude Code");
+        let steps_before = agent.physics().snapshots().timeline().snapshots.len();
+
+        let events = run_turn(&mut agent, "build it").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { summary, .. } if summary == "Write claude_out.txt")));
+        assert_eq!(agent.last_input_tokens(), 7, "context fill from message_start");
+
+        let tl = agent.physics().snapshots().timeline();
+        assert_eq!(tl.snapshots.len(), steps_before + 1);
+        let snap = tl.snapshots.last().unwrap();
+        assert_eq!(snap.label, "claude: build it");
+        assert!(snap.diff.added.iter().any(|p| p.ends_with("claude_out.txt")), "{:?}", snap.diff);
+
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 3);
+        assert_eq!(ctx[2].text_summary(), "echo:ld it");
+        assert!(ctx[2].content.iter().any(|b| matches!(b, ContentBlock::Thinking { text, .. } if text == "hmm")));
+        assert!(ctx[2].content.iter().any(|b| matches!(
+            b,
+            ContentBlock::AcpTool { name, output, is_error: false, .. } if name == "Write" && output == "written"
+        )));
+
+        // Second turn reuses the process; a model switch respawns and reseeds from zoe context.
+        run_turn(&mut agent, "again").await;
+        let mut switched = resolved.clone();
+        switched.model = "sonnet".into();
+        agent.switch_model(&switched).await.unwrap();
+        assert_eq!(agent.model_name(), "sonnet");
+        run_turn(&mut agent, "third").await;
+
+        let lines = std::fs::read_to_string(&log).unwrap();
+        let logged: Vec<Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let argvs: Vec<&Value> = logged.iter().filter(|v| v.get("argv").is_some()).collect();
+        assert_eq!(argvs.len(), 2, "one spawn per conversation");
+        assert!(argvs[1]["argv"].as_array().unwrap().iter().any(|a| a == "sonnet"));
+        let prompts: Vec<&str> = logged.iter().filter_map(|v| v["message"]["content"].as_str()).collect();
+        assert!(prompts[0].starts_with("[zoe harness]"), "{}", prompts[0]);
+        assert!(prompts[0].contains("# Project instructions (AGENTS.md)\nKeep it tiny."));
+        assert!(prompts[0].contains("[Prior conversation in this zoe session]\nUser: earlier question"));
+        assert!(prompts[0].ends_with("build it"));
+        assert_eq!(prompts[1], "again");
+        assert!(prompts[2].contains("User: again") && prompts[2].ends_with("third"), "{}", prompts[2]);
     }
 
     #[tokio::test]
