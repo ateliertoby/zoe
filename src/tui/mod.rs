@@ -30,9 +30,103 @@ use state::{
     AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, Overlay, RewindModal,
 };
 use std::io;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
+
+/// Outcome of a TUI session: normal exit or in-place reload into a fresh binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiExit {
+    Quit,
+    Reload { session_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinaryStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl BinaryStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+/// Tracks the executable path and on-disk fingerprint captured at startup so the TUI can
+/// notice fresh builds and safely preflight `/reload` even after Cargo replaces the binary.
+#[derive(Debug, Clone)]
+pub struct BinaryWatch {
+    path: PathBuf,
+    initial: Option<BinaryStamp>,
+}
+
+impl BinaryWatch {
+    pub fn capture_current() -> Option<Self> {
+        let path = std::env::current_exe().ok()?;
+        Some(Self::from_path(path))
+    }
+
+    pub fn from_path(path: PathBuf) -> Self {
+        let initial = BinaryStamp::read(&path);
+        Self { path, initial }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True if the binary on disk has been replaced or modified since startup.
+    pub fn has_changed(&self) -> bool {
+        let Some(init) = self.initial else {
+            return false;
+        };
+        let Some(now) = BinaryStamp::read(&self.path) else {
+            return false;
+        };
+        now != init
+    }
+
+    /// Verify the target binary is present and runnable before tearing down the live process.
+    pub async fn preflight(&self) -> Result<()> {
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new(&self.path)
+                .arg("--version")
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out running `{} --version`", self.path.display()))?
+        .map_err(|e| anyhow::anyhow!("failed to execute {}: {e}", self.path.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!(
+                "`{} --version` exited with {}: {}",
+                self.path.display(),
+                out.status,
+                stderr.trim()
+            );
+        }
+        Ok(())
+    }
+}
 
 enum WorkerCmd {
     SendTurn(String),
@@ -62,6 +156,7 @@ enum WorkerCmd {
         tcp: bool,
         session_only: bool,
     },
+    Reload,
 }
 
 enum WorkerEvent {
@@ -106,6 +201,8 @@ enum WorkerEvent {
         detail: Option<String>,
         is_error: bool,
     },
+    ReloadReady(String),
+    ReloadFailed(String),
 }
 
 const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -544,7 +641,8 @@ pub async fn run_tui(
     sandbox_active: bool,
     keepwarm_secs: u64,
     brief_cfg: BriefConfig,
-) -> Result<()> {
+    binary_watch: Option<BinaryWatch>,
+) -> Result<TuiExit> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
         agent.session().id().to_string(),
@@ -564,7 +662,8 @@ pub async fn run_tui(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
 
     // Dedicated background worker owns `Agent` so the TUI stays 100% responsive during turns.
-    tokio::spawn(async move {
+    let worker_binary_watch = binary_watch.clone();
+    let worker_handle = tokio::spawn(async move {
         let mut agent = agent;
         let mut profile = profile;
         let mut keepwarm = Keepwarm::new(keepwarm_secs);
@@ -972,6 +1071,24 @@ pub async fn run_tui(
                         });
                     }
                 }
+                WorkerCmd::Reload => {
+                    let Some(watch) = worker_binary_watch.as_ref() else {
+                        let _ = ev_tx.send(WorkerEvent::ReloadFailed(
+                            "cannot determine executable path for reload".into(),
+                        ));
+                        continue;
+                    };
+                    match watch.preflight().await {
+                        Ok(()) => {
+                            let sid = agent.session().id().to_string();
+                            let _ = ev_tx.send(WorkerEvent::ReloadReady(sid));
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::ReloadFailed(format!("{e:#}")));
+                        }
+                    }
+                }
             }
             if let Some(ks) = keepwarm_change {
                 let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None, None));
@@ -987,6 +1104,8 @@ pub async fn run_tui(
 
     let mut term_events = EventStream::new();
     let mut all_expanded = false;
+    let mut build_poll = tokio::time::interval(Duration::from_secs(3));
+    build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         terminal.draw(|f| render::draw(f, &mut state))?;
@@ -1005,10 +1124,22 @@ pub async fn run_tui(
                     handle_term_event(&mut state, ev, &cmd_tx, &mut all_expanded);
                 }
             }
+            _ = build_poll.tick(), if binary_watch.is_some() && !state.new_build_available => {
+                if binary_watch.as_ref().is_some_and(BinaryWatch::has_changed) {
+                    state.new_build_available = true;
+                }
+            }
         }
     }
 
-    Ok(())
+    drop(cmd_tx);
+    let _ = worker_handle.await;
+    drop(_guard);
+
+    Ok(match state.reload_session_id {
+        Some(session_id) => TuiExit::Reload { session_id },
+        None => TuiExit::Quit,
+    })
 }
 
 fn handle_worker_event(
@@ -1157,6 +1288,15 @@ fn handle_worker_event(
             if let Some(msg) = detail {
                 state.push_notice(msg, is_error);
             }
+        }
+        WorkerEvent::ReloadReady(session_id) => {
+            state.streaming = false;
+            state.reload_session_id = Some(session_id);
+            state.should_quit = true;
+        }
+        WorkerEvent::ReloadFailed(err) => {
+            state.streaming = false;
+            state.push_notice(format!("[reload error] {err}"), true);
         }
     }
 }
@@ -1423,6 +1563,11 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
+                    "/reload" | "/restart" => {
+                        state.streaming = true;
+                        state.set_status_notice("checking binary for in-place reload...");
+                        let _ = cmd_tx.send(WorkerCmd::Reload);
+                    }
                     _ if slash_arg(trimmed, "/clear").is_some() => {
                         match slash_arg(trimmed, "/clear").flatten() {
                             None => {
@@ -1631,5 +1776,25 @@ mod tests {
         assert_eq!(slash_arg("/model  sol ", "/model"), Some(Some("sol")));
         assert_eq!(slash_arg("/modelx", "/model"), None);
         assert_eq!(slash_arg("hello /model", "/model"), None);
+    }
+
+    #[test]
+    fn binary_watch_detects_replacement_on_disk() {
+        let dir = std::env::temp_dir().join(format!("zoe-binwatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("zoe-test-bin");
+        std::fs::write(&bin, b"v1").unwrap();
+
+        let watch = super::BinaryWatch::from_path(bin.clone());
+        assert!(!watch.has_changed(), "unchanged binary should not trigger");
+
+        // Replace with a different size via atomic rename (same pattern Cargo uses).
+        let tmp = dir.join("zoe-test-bin.new");
+        std::fs::write(&tmp, b"v2-rebuilt-binary").unwrap();
+        std::fs::rename(&tmp, &bin).unwrap();
+        assert!(watch.has_changed(), "replaced binary should trigger");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

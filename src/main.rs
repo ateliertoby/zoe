@@ -486,7 +486,12 @@ fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, byte
     Ok(())
 }
 
-async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
+async fn run_chat_plain(
+    workdir: &Path,
+    store: &Path,
+    flags: AgentFlags,
+    binary_watch: Option<zoe::tui::BinaryWatch>,
+) -> Result<zoe::tui::TuiExit> {
     let (mut agent, _, _) = init_agent(workdir, store, &flags, false).await?;
     eprintln!(
         "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
@@ -494,7 +499,7 @@ async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Resu
         agent.session().id(),
         agent.physics().proxy_port()
     );
-    eprintln!("\x1b[2mcommands: /timeline  /diff [--bytes]  /rewind <step>  /quit\x1b[0m");
+    eprintln!("\x1b[2mcommands: /timeline  /diff [--bytes]  /rewind <step>  /reload  /quit\x1b[0m");
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -511,6 +516,23 @@ async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Resu
         }
         if input == "/quit" || input == "/exit" {
             break;
+        }
+        if input == "/reload" || input == "/restart" {
+            let Some(watch) = binary_watch.as_ref() else {
+                eprintln!("[zoe] reload error: cannot determine executable path");
+                continue;
+            };
+            match watch.preflight().await {
+                Ok(()) => {
+                    let sid = agent.session().id().to_string();
+                    drop(agent);
+                    return Ok(zoe::tui::TuiExit::Reload { session_id: sid });
+                }
+                Err(e) => {
+                    eprintln!("[zoe] reload error: {e:#}");
+                    continue;
+                }
+            }
         }
         if input == "/timeline" {
             print_timeline(agent.physics().snapshots());
@@ -548,11 +570,63 @@ async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Resu
             eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
         }
     }
-    Ok(())
+    Ok(zoe::tui::TuiExit::Quit)
+}
+
+fn build_reload_args(
+    workdir: &Path,
+    explicit_store: Option<&Path>,
+    flags: &AgentFlags,
+    session_id: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-C".into(),
+        workdir.as_os_str().to_os_string(),
+        "--resume".into(),
+        session_id.into(),
+    ];
+    if let Some(st) = explicit_store {
+        args.push("--store".into());
+        args.push(st.as_os_str().to_os_string());
+    }
+    if flags.no_sandbox {
+        args.push("--no-sandbox".into());
+    }
+    if flags.plain {
+        args.push("--plain".into());
+    }
+    if flags.show_thinking {
+        args.push("--show-thinking".into());
+    }
+    args
+}
+
+fn exec_reload(
+    binary_watch: Option<&zoe::tui::BinaryWatch>,
+    workdir: &Path,
+    explicit_store: Option<&Path>,
+    flags: &AgentFlags,
+    session_id: &str,
+) -> Result<()> {
+    let watch = binary_watch.context("cannot determine executable path for reload")?;
+    let args = build_reload_args(workdir, explicit_store, flags, session_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(watch.path()).args(&args).exec();
+        bail!("failed to exec {}: {err}", watch.path().display());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (watch, args);
+        bail!("/reload is only supported on Unix (macOS/Linux)");
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Capture the executable path & on-disk fingerprint before any rebuild can replace it.
+    let binary_watch = zoe::tui::BinaryWatch::capture_current();
     let cli = Cli::parse();
     let top_flags = cli.flags;
     let command = cli.command.unwrap_or_else(|| Commands::Chat(top_flags.clone()));
@@ -560,9 +634,10 @@ async fn main() -> Result<()> {
     match command {
         Commands::Chat(sub_flags) => {
             let flags = sub_flags.merge_over(top_flags);
+            let explicit_store = cli.store.clone();
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            if flags.plain {
-                run_chat_plain(&wd, &st, flags).await?;
+            let exit = if flags.plain {
+                run_chat_plain(&wd, &st, flags.clone(), binary_watch.clone()).await?
             } else {
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
@@ -574,8 +649,18 @@ async fn main() -> Result<()> {
                     sandbox_active,
                     file_cfg.cache.keepwarm_secs,
                     file_cfg.brief.clone(),
+                    binary_watch.clone(),
                 )
-                .await?;
+                .await?
+            };
+            if let zoe::tui::TuiExit::Reload { session_id } = exit {
+                exec_reload(
+                    binary_watch.as_ref(),
+                    &wd,
+                    explicit_store.as_deref(),
+                    &flags,
+                    &session_id,
+                )?;
             }
         }
         Commands::Ask { flags, prompt } => {
@@ -916,4 +1001,47 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
 
     println!("\nAll 3 physics laws verified live!");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentFlags, CliProvider, build_reload_args};
+    use std::path::Path;
+
+    #[test]
+    fn build_reload_args_resumes_session_and_omits_initial_model_overrides() {
+        let flags = AgentFlags {
+            model: Some("gemini".into()),
+            provider: Some(CliProvider::Gemini),
+            base_url: Some("https://example.com".into()),
+            effort: Some("high".into()),
+            resume: Some("latest".into()),
+            show_thinking: true,
+            plain: true,
+            no_sandbox: true,
+        };
+        let args: Vec<String> = build_reload_args(
+            Path::new("/tmp/proj"),
+            Some(Path::new("/tmp/store")),
+            &flags,
+            "sess-123",
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-C",
+                "/tmp/proj",
+                "--resume",
+                "sess-123",
+                "--store",
+                "/tmp/store",
+                "--no-sandbox",
+                "--plain",
+                "--show-thinking",
+            ]
+        );
+    }
 }

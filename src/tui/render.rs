@@ -399,6 +399,17 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         spans.push(Span::raw(" "));
     }
 
+    if state.new_build_available {
+        spans.push(Span::styled(
+            " ↑ new build · /reload ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
     if let Some(notice) = state.active_status_notice() {
         spans.push(Span::styled(
             format!(" {notice} "),
