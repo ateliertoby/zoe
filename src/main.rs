@@ -404,6 +404,17 @@ async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> R
                         summary.chars().count()
                     );
                 }
+                AgentEvent::Notice(msg) => {
+                    if in_thinking {
+                        eprintln!("\x1b[0m");
+                        in_thinking = false;
+                    }
+                    if in_text {
+                        println!();
+                        in_text = false;
+                    }
+                    eprintln!("\x1b[33m{msg}\x1b[0m");
+                }
                 AgentEvent::TurnFinished => {
                     if in_thinking {
                         eprintln!("\x1b[0m");

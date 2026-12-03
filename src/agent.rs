@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = crate::config::DEFAULT_MAX_TOOL_ROUNDS;
+const MAX_HARNESS_RETRIES: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Events streamed by `Agent::send_turn` for any frontend (CLI, headless, or M3 TUI).
 #[derive(Debug, Clone)]
@@ -37,6 +39,8 @@ pub enum AgentEvent {
         summary: String,
         auto: bool,
     },
+    /// Transient harness status message (e.g. automatic retry countdown).
+    Notice(String),
     TurnFinished,
 }
 
@@ -75,6 +79,8 @@ pub struct Agent {
     /// Skip the end-of-turn soft-threshold auto-compact; the caller hands off instead
     /// (e.g. a brief-backed auto-clear). The mid-turn hard ceiling still compacts.
     defer_soft_compact: bool,
+    /// Base backoff delay for transient harness retries (overridable in unit tests).
+    retry_base_delay: std::time::Duration,
 }
 
 impl Agent {
@@ -113,6 +119,7 @@ impl Agent {
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             last_input_tokens: 0,
             defer_soft_compact: false,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         };
         agent.refresh_prompts();
         agent
@@ -529,69 +536,97 @@ impl Agent {
                 break;
             }
             round += 1;
-            let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
             let context = self.session.context_messages();
-            let req = CompletionRequest {
-                system: &self.system_prompt,
-                messages: &context,
-                tools: &tools,
-                session_id: self.session.id(),
-                max_tokens_override: None,
-            };
 
-            let events_fwd = events.clone();
-            let collector = tokio::spawn(async move {
-                let mut thinking = String::new();
-                let mut thinking_sig: Option<String> = None;
-                let mut reasoning_items: Vec<(String, Vec<Value>)> = Vec::new();
-                let mut text = String::new();
-                let mut tool_calls: Vec<(String, String, Value, Option<Value>)> = Vec::new();
-                let mut input_tokens: Option<u64> = None;
+            let (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens) = {
+                let mut attempt = 0usize;
+                loop {
+                    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+                    let req = CompletionRequest {
+                        system: &self.system_prompt,
+                        messages: &context,
+                        tools: &tools,
+                        session_id: self.session.id(),
+                        max_tokens_override: None,
+                    };
 
-                while let Some(ev) = rx.recv().await {
-                    match ev {
-                        StreamEvent::ThinkingDelta(d) => {
-                            thinking.push_str(&d);
-                            let _ = events_fwd.send(AgentEvent::ThinkingDelta(d));
+                    let events_fwd = events.clone();
+                    let collector = tokio::spawn(async move {
+                        let mut thinking = String::new();
+                        let mut thinking_sig: Option<String> = None;
+                        let mut reasoning_items: Vec<(String, Vec<Value>)> = Vec::new();
+                        let mut text = String::new();
+                        let mut tool_calls: Vec<(String, String, Value, Option<Value>)> =
+                            Vec::new();
+                        let mut input_tokens: Option<u64> = None;
+
+                        while let Some(ev) = rx.recv().await {
+                            match ev {
+                                StreamEvent::ThinkingDelta(d) => {
+                                    thinking.push_str(&d);
+                                    let _ = events_fwd.send(AgentEvent::ThinkingDelta(d));
+                                }
+                                StreamEvent::ThinkingSignature(s) => {
+                                    thinking_sig
+                                        .get_or_insert_with(String::new)
+                                        .push_str(&s);
+                                }
+                                StreamEvent::ReasoningItem {
+                                    encrypted_content,
+                                    summary,
+                                } => {
+                                    reasoning_items.push((encrypted_content, summary));
+                                }
+                                StreamEvent::TextDelta(d) => {
+                                    text.push_str(&d);
+                                    let _ = events_fwd.send(AgentEvent::TextDelta(d));
+                                }
+                                StreamEvent::ToolCall {
+                                    id,
+                                    name,
+                                    input,
+                                    extra_content,
+                                } => {
+                                    tool_calls.push((id, name, input, extra_content));
+                                }
+                                StreamEvent::Usage(u) => {
+                                    input_tokens = Some(u.input_tokens);
+                                    let _ = events_fwd.send(AgentEvent::Usage(u));
+                                }
+                                StreamEvent::QuotaInfo(q) => {
+                                    let _ = events_fwd.send(AgentEvent::QuotaInfo(q));
+                                }
+                            }
                         }
-                        StreamEvent::ThinkingSignature(s) => {
-                            thinking_sig
-                                .get_or_insert_with(String::new)
-                                .push_str(&s);
-                        }
-                        StreamEvent::ReasoningItem {
-                            encrypted_content,
-                            summary,
-                        } => {
-                            reasoning_items.push((encrypted_content, summary));
-                        }
-                        StreamEvent::TextDelta(d) => {
-                            text.push_str(&d);
-                            let _ = events_fwd.send(AgentEvent::TextDelta(d));
-                        }
-                        StreamEvent::ToolCall {
-                            id,
-                            name,
-                            input,
-                            extra_content,
-                        } => {
-                            tool_calls.push((id, name, input, extra_content));
-                        }
-                        StreamEvent::Usage(u) => {
-                            input_tokens = Some(u.input_tokens);
-                            let _ = events_fwd.send(AgentEvent::Usage(u));
-                        }
-                        StreamEvent::QuotaInfo(q) => {
-                            let _ = events_fwd.send(AgentEvent::QuotaInfo(q));
+                        (
+                            thinking,
+                            thinking_sig,
+                            reasoning_items,
+                            text,
+                            tool_calls,
+                            input_tokens,
+                        )
+                    });
+
+                    match self.llm()?.stream(req, tx).await {
+                        Ok(()) => break collector.await?,
+                        Err(err) => {
+                            let _ = collector.await;
+                            let Some(label) = classify_transient_error(&err, false) else {
+                                return Err(err);
+                            };
+                            if attempt >= MAX_HARNESS_RETRIES {
+                                return Err(err);
+                            }
+                            let delay = self.retry_delay(attempt);
+                            attempt += 1;
+                            let notice = format_retry_notice(label, attempt, delay, &err);
+                            let _ = events.send(AgentEvent::Notice(notice));
+                            tokio::time::sleep(delay).await;
                         }
                     }
                 }
-                (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens)
-            });
-
-            self.llm()?.stream(req, tx).await?;
-            let (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens) =
-                collector.await?;
+            };
             if let Some(n) = input_tokens {
                 self.last_input_tokens = n;
             }
@@ -729,14 +764,65 @@ impl Agent {
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
         self.seed_acp_session();
-        let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
         self.session.push(Message::user_text(user_prompt))?;
 
-        let res = acp.prompt(&self.physics, user_prompt, &events).await;
-        let label = format!("acp: {}", truncate_chars(user_prompt.lines().next().unwrap_or_default(), 60));
-        let snap = self.physics.snapshots_mut().capture(label).map(|s| s.step);
-        let turn = res?;
-        snap?;
+        let mut prompt_text = user_prompt.to_string();
+        let mut attempt = 0usize;
+        let turn = loop {
+            let res = {
+                let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
+                acp.prompt(&self.physics, &prompt_text, &events).await
+            };
+            let label = format!(
+                "acp: {}",
+                truncate_chars(user_prompt.lines().next().unwrap_or_default(), 60)
+            );
+            let snap = self.physics.snapshots_mut().capture(label).map(|s| s.step);
+
+            match res {
+                Ok(turn) => {
+                    snap?;
+                    break turn;
+                }
+                Err(err) => {
+                    let Some(kind_label) = classify_transient_error(&err, true) else {
+                        return Err(err);
+                    };
+                    if attempt >= MAX_HARNESS_RETRIES {
+                        return Err(err);
+                    }
+                    let delay = self.retry_delay(attempt);
+                    attempt += 1;
+                    let notice = format_retry_notice(kind_label, attempt, delay, &err);
+                    let _ = events.send(AgentEvent::Notice(notice));
+
+                    // If the ACP subprocess died or the remote session entity vanished (e.g.
+                    // Antigravity 404 NOT_FOUND), open a fresh ACP session seeded with the
+                    // full zoe context so the retry does not hit the same stale remote session.
+                    let needs_reset = acp_needs_session_reset(&err) || {
+                        let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
+                        !acp.is_session_live()
+                    };
+                    if needs_reset {
+                        if let Backend::Acp(acp) = &mut self.backend {
+                            acp.reset_session(None);
+                        }
+                        self.seed_acp_session();
+                        prompt_text = "The previous attempt was interrupted by a transient backend \
+                             error. Check the current workspace state and continue completing the \
+                             latest user request above."
+                            .to_string();
+                    } else {
+                        prompt_text = format!(
+                            "The previous attempt was interrupted by a transient backend error. \
+                             Check the current workspace state and continue completing this request:\n\n{user_prompt}"
+                        );
+                    }
+
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        };
 
         let mut blocks = Vec::new();
         for t in &turn.tool_calls {
@@ -770,6 +856,146 @@ impl Agent {
         let _ = events.send(AgentEvent::TurnFinished);
         Ok(())
     }
+
+    fn retry_delay(&self, attempt: usize) -> std::time::Duration {
+        let factor = 1u32 << attempt.min(3);
+        self.retry_base_delay.saturating_mul(factor)
+    }
+
+    #[cfg(test)]
+    fn set_retry_base_delay(&mut self, delay: std::time::Duration) {
+        self.retry_base_delay = delay;
+    }
+}
+
+/// Classify whether a turn/stream error is transient and safe for the harness to auto-retry.
+/// Returns a short display label (`"rate limited"`, `"network error"`, `"upstream error"`), or
+/// `None` for hard stops (auth/quota/billing/guard/400 schema rejections).
+fn classify_transient_error(err: &anyhow::Error, is_acp: bool) -> Option<&'static str> {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+
+    // Never retry hard stops: auth, billing, quota exhaustion, guard 403, bad request.
+    let hard_stop = [
+        "[zoe-guard]",
+        "unauthorized",
+        "invalid_api_key",
+        "authentication",
+        "forbidden",
+        "insufficient_quota",
+        "quota",
+        "usage_limit",
+        "billing",
+        "bad request",
+        "invalid_request",
+        "unprocessable",
+        "status 400",
+        "status 401",
+        "status 403",
+        "status 422",
+        "(400)",
+        "(401)",
+        "(403)",
+        "(422)",
+        "400 bad request",
+        "401 unauthorized",
+        "403 forbidden",
+        "422 unprocessable",
+    ];
+    if hard_stop.iter().any(|p| msg.contains(p)) {
+        return None;
+    }
+
+    // Rate limits / capacity pressure.
+    if msg.contains("429")
+        || msg.contains("rate limit")
+        || msg.contains("rate_limit")
+        || msg.contains("too many requests")
+        || msg.contains("resource_exhausted")
+        || msg.contains("529")
+        || msg.contains("overloaded")
+    {
+        return Some("rate limited");
+    }
+
+    // Network / mid-stream / subprocess disconnects.
+    let network = [
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "broken pipe",
+        "unexpected eof",
+        "eof",
+        "timed out",
+        "timeout",
+        "error decoding response body",
+        "error reading a body from connection",
+        "stream error",
+        "stream closed",
+        "channel closed",
+        "hyper",
+        "dns",
+        "transport",
+        "sendrequest",
+        "acp agent is not running",
+    ];
+    if network.iter().any(|p| msg.contains(p)) {
+        return Some("network error");
+    }
+
+    // Upstream 5xx / server hiccups (plus ACP transient 404 entity-not-found).
+    let upstream = [
+        "500",
+        "502",
+        "503",
+        "504",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "unavailable",
+        "internal error",
+        "server error",
+    ];
+    if upstream.iter().any(|p| msg.contains(p)) {
+        return Some("upstream error");
+    }
+
+    if is_acp
+        && (msg.contains("not_found")
+            || msg.contains("requested entity was not found")
+            || msg.contains("code 404"))
+    {
+        return Some("upstream error");
+    }
+
+    None
+}
+
+/// Whether an ACP failure indicates the remote session entity is gone and must be re-created.
+fn acp_needs_session_reset(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("not_found")
+        || msg.contains("requested entity was not found")
+        || msg.contains("code 404")
+        || msg.contains("session not found")
+        || msg.contains("unknown session")
+}
+
+fn format_retry_notice(
+    label: &str,
+    attempt: usize,
+    delay: std::time::Duration,
+    err: &anyhow::Error,
+) -> String {
+    let first_line = format!("{err:#}")
+        .lines()
+        .next()
+        .unwrap_or("transient error")
+        .trim()
+        .to_string();
+    let short = truncate_chars(&first_line, 120);
+    let secs = delay.as_secs().max(1);
+    format!("[{label} — retry {attempt}/{MAX_HARNESS_RETRIES} in {secs}s] {short}")
 }
 
 /// Max characters of prior zoe context replayed into a brand-new ACP session (newest kept).
@@ -1563,5 +1789,127 @@ mod tests {
         assert_eq!(text_prefix(&bytes[..2]), Some("a"));
         assert_eq!(text_prefix(b"\x00\x01"), None);
         assert_eq!(text_prefix(&[0xff, 0x41]), None);
+    }
+
+    #[test]
+    fn transient_error_classifier_retries_drops_and_stops_on_hard_errors() {
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("connection reset by peer"), false),
+            Some("network error")
+        );
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("HTTP 503 Service Unavailable"), false),
+            Some("upstream error")
+        );
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("HTTP 429 Too Many Requests"), false),
+            Some("rate limited")
+        );
+        assert_eq!(
+            classify_transient_error(
+                &anyhow::anyhow!("NOT_FOUND (code 404): Requested entity was not found."),
+                true
+            ),
+            Some("upstream error")
+        );
+        assert!(acp_needs_session_reset(&anyhow::anyhow!(
+            "NOT_FOUND (code 404): Requested entity was not found."
+        )));
+        // Hard stops must never be retried.
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("HTTP 401 Unauthorized: invalid_api_key"), false),
+            None
+        );
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("HTTP 429 insufficient_quota"), false),
+            None
+        );
+        assert_eq!(
+            classify_transient_error(&anyhow::anyhow!("[zoe-guard] Blocked POST 403"), true),
+            None
+        );
+    }
+
+    struct FlakyProvider {
+        attempts: std::sync::Arc<std::sync::Mutex<usize>>,
+        fail_times: usize,
+        err_msg: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FlakyProvider {
+        fn model_name(&self) -> &str { "flaky-1" }
+        async fn stream(
+            &self,
+            _req: CompletionRequest<'_>,
+            tx: mpsc::UnboundedSender<StreamEvent>,
+        ) -> Result<()> {
+            let mut n = self.attempts.lock().unwrap();
+            *n += 1;
+            if *n <= self.fail_times {
+                // Simulate a mid-stream drop after emitting partial text.
+                let _ = tx.send(StreamEvent::TextDelta("partial...".into()));
+                anyhow::bail!("{}", self.err_msg);
+            }
+            let _ = tx.send(StreamEvent::TextDelta("recovered!".into()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn api_turn_auto_retries_mid_stream_disconnect_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&work).unwrap();
+        let physics = PhysicsRuntime::start(&work, &store, false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &work, "flaky-1").unwrap();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let provider = FlakyProvider {
+            attempts: std::sync::Arc::clone(&attempts),
+            fail_times: 2,
+            err_msg: "error decoding response body: connection reset",
+        };
+        let mut agent = Agent::new(work, Box::new(provider), session, physics);
+        agent.set_retry_base_delay(std::time::Duration::from_millis(1));
+
+        let events = run_turn(&mut agent, "hello").await;
+        assert_eq!(*attempts.lock().unwrap(), 3);
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("retry 1/3"), "{:?}", notices);
+        assert!(notices[1].contains("retry 2/3"), "{:?}", notices);
+        // Only the final recovered assistant message is persisted (no broken partial duplicates).
+        let last = agent.session().context_messages().last().unwrap().text_summary();
+        assert_eq!(last, "recovered!");
+    }
+
+    #[tokio::test]
+    async fn api_turn_does_not_retry_hard_auth_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&work).unwrap();
+        let physics = PhysicsRuntime::start(&work, &store, false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &work, "flaky-1").unwrap();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let provider = FlakyProvider {
+            attempts: std::sync::Arc::clone(&attempts),
+            fail_times: 5,
+            err_msg: "HTTP 401 Unauthorized: invalid_api_key",
+        };
+        let mut agent = Agent::new(work, Box::new(provider), session, physics);
+        agent.set_retry_base_delay(std::time::Duration::from_millis(1));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = agent.send_turn("hello", tx).await.unwrap_err();
+        assert!(err.to_string().contains("401"));
+        assert_eq!(*attempts.lock().unwrap(), 1, "must not retry 401");
     }
 }

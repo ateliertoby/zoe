@@ -550,6 +550,10 @@ impl AppState {
                     "context compacted (Ctrl+O to view summary)"
                 });
             }
+            AgentEvent::Notice(msg) => {
+                self.push_notice(msg.clone(), false);
+                self.set_status_notice(msg);
+            }
             AgentEvent::TurnFinished => {
                 self.streaming = false;
             }
