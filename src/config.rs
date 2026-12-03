@@ -629,6 +629,42 @@ pub fn overrides_for_profile(
     }
 }
 
+/// Resolve a `/model` target, supporting both profile/preset names (`agy`, `gemini`) and
+/// `<profile>/<model>` overrides (`agy/claude-opus-5-5`, `opencode/glm-5.3-flash`) that inherit
+/// the track's provider, credentials, and settings without editing `config.toml`.
+pub fn resolve_model_target(
+    cfg: &FileConfig,
+    target: Option<&str>,
+    reasoning_effort: Option<String>,
+) -> Result<ResolvedModel> {
+    if let Some(t) = target
+        && let Some((track, model_id)) = t.split_once('/')
+        && !model_id.trim().is_empty()
+        && (cfg.models.contains_key(track) || builtin_preset(track).is_some())
+    {
+        let ov = overrides_for_profile(cfg, Some(track), reasoning_effort);
+        let mut resolved = resolve_model(cfg, &ov)?;
+        resolved.name = track.to_string();
+        resolved.model = model_id.trim().to_string();
+        return Ok(resolved);
+    }
+    let ov = overrides_for_profile(cfg, target, reasoning_effort);
+    resolve_model(cfg, &ov)
+}
+
+/// Human-readable billing/provider track label for grouping in the `/model` picker.
+pub fn provider_group_label(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Acp => "Antigravity (ACP)",
+        ProviderKind::Gemini => "Gemini API",
+        ProviderKind::Codex => "Codex (OAuth)",
+        ProviderKind::OpenCodeGo => "OpenCode Go",
+        ProviderKind::OpenRouter => "OpenRouter",
+        ProviderKind::Anthropic => "Anthropic",
+        ProviderKind::OpenAi => "OpenAI / Custom",
+    }
+}
+
 fn autodetect_provider() -> Option<ProviderKind> {
     let candidates = [
         ProviderKind::Gemini,
@@ -1080,5 +1116,16 @@ model = "claude-opus-5-5"
         let added2 = persist_allow_hosts(Some(&fresh), &["example.com".into()]).unwrap();
         assert_eq!(added2, vec!["example.com"]);
         assert_eq!(load_file_config(Some(&fresh)).unwrap().guard.allow_hosts, vec!["example.com"]);
+    }
+
+    #[test]
+    fn resolve_model_target_supports_profile_slash_model_override() {
+        let cfg = FileConfig::default();
+        let r = resolve_model_target(&cfg, Some("agy/claude-opus-5-5"), Some("high".into())).unwrap();
+        assert_eq!(r.provider, ProviderKind::Acp);
+        assert_eq!(r.name, "agy");
+        assert_eq!(r.model, "claude-opus-5-5");
+        assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(r.command.as_deref(), Some("agy"));
     }
 }

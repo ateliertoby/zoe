@@ -231,12 +231,94 @@ impl RewindModal {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ModelPickerEntry {
+    pub group: String,
+    pub target: String,
+    pub label: String,
+    pub default_effort: Option<String>,
+    pub is_active: bool,
+}
+
+pub const PICKER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+
+pub struct ModelPickerModal {
+    pub entries: Vec<ModelPickerEntry>,
+    pub selected: usize,
+    pub effort_idx: usize,
+}
+
+impl ModelPickerModal {
+    pub fn new(entries: Vec<ModelPickerEntry>, current_effort: Option<&str>) -> Self {
+        let selected = entries.iter().position(|e| e.is_active).unwrap_or(0);
+        let init_effort = current_effort
+            .or_else(|| entries.get(selected).and_then(|e| e.default_effort.as_deref()))
+            .unwrap_or("medium");
+        let effort_idx = PICKER_EFFORTS
+            .iter()
+            .position(|&l| l == init_effort)
+            .unwrap_or(1);
+        Self {
+            entries,
+            selected,
+            effort_idx,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+            self.sync_default_effort();
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.entries.len() {
+            self.selected += 1;
+            self.sync_default_effort();
+        }
+    }
+
+    pub fn prev_effort(&mut self) {
+        self.effort_idx = if self.effort_idx == 0 {
+            PICKER_EFFORTS.len() - 1
+        } else {
+            self.effort_idx - 1
+        };
+    }
+
+    pub fn next_effort(&mut self) {
+        self.effort_idx = (self.effort_idx + 1) % PICKER_EFFORTS.len();
+    }
+
+    pub fn selected_effort(&self) -> &'static str {
+        PICKER_EFFORTS[self.effort_idx]
+    }
+
+    pub fn selected_entry(&self) -> Option<&ModelPickerEntry> {
+        self.entries.get(self.selected)
+    }
+
+    fn sync_default_effort(&mut self) {
+        if let Some(def) = self
+            .entries
+            .get(self.selected)
+            .and_then(|e| e.default_effort.as_deref())
+            && let Some(idx) = PICKER_EFFORTS.iter().position(|&l| l == def)
+        {
+            self.effort_idx = idx;
+        }
+    }
+}
+
 pub enum Overlay {
     None,
     Rewind(RewindModal),
+    ModelPicker(ModelPickerModal),
 }
 
 pub struct AppState {
+    pub profile: String,
     pub model: String,
     pub session_id: String,
     pub workdir: String,
@@ -295,6 +377,7 @@ impl AppState {
         };
 
         Self {
+            profile: String::new(),
             model,
             session_id,
             workdir,

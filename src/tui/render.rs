@@ -1,5 +1,6 @@
 use super::state::{
-    AppState, Block, FocusMode, InputLayout, KeepwarmState, Overlay, compute_input_layout,
+    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay,
+    compute_input_layout,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -39,6 +40,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     match &state.overlay {
         Overlay::None => {}
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
+        Overlay::ModelPicker(m) => draw_model_picker_overlay(frame, area, m),
     }
 }
 
@@ -60,8 +62,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("  {model}")),
     ];
+    if !state.profile.is_empty() && state.profile != state.model {
+        spans.push(Span::styled(
+            format!("  {}", state.profile),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::raw(model));
+    } else {
+        spans.push(Span::raw(format!("  {model}")));
+    }
     if state.last_input_tokens > 0 {
         let ctx =
             super::state::format_ctx_usage(state.last_input_tokens, state.last_cached_tokens);
@@ -544,6 +557,91 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &ModelPickerModal) {
+    let popup = centered_rect(64, 70, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Model Picker (/model <profile>[/<model>] [effort]) ");
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_line = 0usize;
+    let mut last_group: Option<&str> = None;
+    for (idx, entry) in m.entries.iter().enumerate() {
+        if last_group != Some(entry.group.as_str()) {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {} ", entry.group),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            last_group = Some(entry.group.as_str());
+        }
+        let is_sel = idx == m.selected;
+        if is_sel {
+            selected_line = lines.len();
+        }
+        let cursor = if is_sel { "▸" } else { " " };
+        let active = if entry.is_active { "●" } else { " " };
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if entry.is_active {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {cursor} {active} {}", entry.label),
+            style,
+        )));
+    }
+
+    let view_h = chunks[0].height as usize;
+    let scroll = if selected_line + 2 > view_h {
+        (selected_line + 2).saturating_sub(view_h)
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll as u16, 0)),
+        chunks[0],
+    );
+
+    let footer = Line::from(vec![
+        Span::styled(" ↑/↓ ", Style::default().fg(Color::Cyan)),
+        Span::raw("select  "),
+        Span::styled("←/→ ", Style::default().fg(Color::Cyan)),
+        Span::raw("effort: "),
+        Span::styled(
+            m.selected_effort(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled("Enter ", Style::default().fg(Color::Green)),
+        Span::raw("apply  "),
+        Span::styled("Esc ", Style::default().fg(Color::DarkGray)),
+        Span::raw("close"),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
 fn blank_line<'a>() -> VisualLine<'a> {
