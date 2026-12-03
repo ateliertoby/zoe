@@ -54,6 +54,19 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_path: Option<String>,
     },
+    /// Tool call executed internally by an ACP subprocess (stored structurally for TUI
+    /// resume, history, and brief snapshots; omitted from direct-API tool_use arrays).
+    AcpTool {
+        id: String,
+        name: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        input: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        output: String,
+        #[serde(default)]
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
