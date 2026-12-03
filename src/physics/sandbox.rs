@@ -110,6 +110,7 @@ pub fn proxy_env_vars(proxy_port: u16, ca_cert_path: Option<&Path>) -> Vec<(&'st
         ("http_proxy", proxy_url.clone()),
         ("https_proxy", proxy_url.clone()),
         ("all_proxy", proxy_url),
+        ("ZOE_PROXY_PORT", proxy_port.to_string()),
         ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
         ("no_proxy", "localhost,127.0.0.1,::1".to_string()),
     ];

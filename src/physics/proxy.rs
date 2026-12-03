@@ -26,13 +26,23 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 /// so operator edits to `config.toml` take effect without restarting zoe.
 pub struct GuardPolicy {
     allow_hosts: RwLock<HashSet<String>>,
+    allow_tcp: RwLock<HashSet<String>>,
     config_path: Option<PathBuf>,
 }
 
 impl GuardPolicy {
     pub fn new(allow_hosts: &[String], config_path: Option<PathBuf>) -> Self {
+        Self::new_with_tcp(allow_hosts, &[], config_path)
+    }
+
+    pub fn new_with_tcp(
+        allow_hosts: &[String],
+        allow_tcp: &[String],
+        config_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             allow_hosts: RwLock::new(normalize_hosts(allow_hosts)),
+            allow_tcp: RwLock::new(normalize_tcp_targets(allow_tcp)),
             config_path,
         }
     }
@@ -56,6 +66,25 @@ impl GuardPolicy {
         allowed
     }
 
+    /// Whether raw TCP CONNECT passthrough to `host:port` is pre-approved (e.g. SSH),
+    /// hot-reloading `config.toml` on a miss.
+    pub fn is_tcp_allowed(&self, host: &str, port: u16) -> bool {
+        let key = format_tcp_key(host, port);
+        if self.allow_tcp.read().unwrap().contains(&key) {
+            return true;
+        }
+        let Some(path) = self.config_path.as_deref() else {
+            return false;
+        };
+        let Ok(cfg) = crate::config::load_file_config(Some(path)) else {
+            return false;
+        };
+        let fresh = normalize_tcp_targets(&cfg.guard.allow_tcp);
+        let allowed = fresh.contains(&key);
+        self.allow_tcp.write().unwrap().extend(fresh);
+        allowed
+    }
+
     /// Allow `host` for the remainder of this process without modifying `config.toml`.
     pub fn allow_session(&self, host: &str) -> bool {
         let key = host.trim().to_ascii_lowercase();
@@ -63,6 +92,13 @@ impl GuardPolicy {
             return false;
         }
         self.allow_hosts.write().unwrap().insert(key)
+    }
+
+    /// Allow raw TCP `host:port` (bare host defaults to `:22`) for this process only.
+    pub fn allow_tcp_session(&self, target: &str) -> Option<String> {
+        let key = crate::config::normalize_tcp_target(target)?;
+        self.allow_tcp.write().unwrap().insert(key.clone());
+        Some(key)
     }
 
     /// Sorted snapshot of all currently allowed hosts (including any hot-reloaded from config).
@@ -79,6 +115,21 @@ impl GuardPolicy {
         hosts.sort();
         hosts
     }
+
+    /// Sorted snapshot of all currently allowed raw TCP endpoints (`host:port`).
+    pub fn allowed_tcp(&self) -> Vec<String> {
+        if let Some(path) = self.config_path.as_deref()
+            && let Ok(cfg) = crate::config::load_file_config(Some(path))
+        {
+            self.allow_tcp
+                .write()
+                .unwrap()
+                .extend(normalize_tcp_targets(&cfg.guard.allow_tcp));
+        }
+        let mut targets: Vec<String> = self.allow_tcp.read().unwrap().iter().cloned().collect();
+        targets.sort();
+        targets
+    }
 }
 
 fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
@@ -87,6 +138,26 @@ fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty())
         .collect()
+}
+
+fn normalize_tcp_targets(targets: &[String]) -> HashSet<String> {
+    targets
+        .iter()
+        .filter_map(|t| crate::config::normalize_tcp_target(t))
+        .collect()
+}
+
+fn format_tcp_key(host: &str, port: u16) -> String {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
 }
 
 fn display_url(scheme: &str, host: &str, port: u16, path: &str) -> String {
@@ -103,6 +174,15 @@ pub fn blocked_message(method: &str, url: &str) -> String {
     format!(
         "[zoe-guard] Blocked irreversible outbound request: {method} {url} \
          (host not in [guard].allow_hosts in ~/.config/zoe/config.toml)\n"
+    )
+}
+
+/// Plain-text `403` body returned for a blocked raw TCP/SSH CONNECT tunnel.
+pub fn blocked_tcp_message(host: &str, port: u16) -> String {
+    format!(
+        "[zoe-guard] Blocked outbound TCP/SSH connection: {host}:{port} \
+         (not in [guard].allow_tcp in ~/.config/zoe/config.toml; \
+         use /allow --tcp {host}:{port} or /allow --tcp --session {host}:{port})\n"
     )
 }
 
@@ -219,14 +299,28 @@ pub struct MitmProxy {
 
 impl MitmProxy {
     /// Start the proxy with a pre-approved host list and an optional `config.toml` path used
-    /// to hot-reload `[guard].allow_hosts`.
+    /// to hot-reload `[guard].allow_hosts` and `[guard].allow_tcp`.
     pub async fn start(
         ca_cert_path: PathBuf,
         allow_hosts: &[String],
         config_path: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::start_with_options(ca_cert_path, GuardPolicy::new(allow_hosts, config_path), Vec::new())
-            .await
+        Self::start_with_tcp(ca_cert_path, allow_hosts, &[], config_path).await
+    }
+
+    /// Start the proxy with both `[guard].allow_hosts` and `[guard].allow_tcp`.
+    pub async fn start_with_tcp(
+        ca_cert_path: PathBuf,
+        allow_hosts: &[String],
+        allow_tcp: &[String],
+        config_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        Self::start_with_options(
+            ca_cert_path,
+            GuardPolicy::new_with_tcp(allow_hosts, allow_tcp, config_path),
+            Vec::new(),
+        )
+        .await
     }
 
     /// Start the proxy, optionally trusting extra upstream root CAs (used by offline tests).
@@ -310,8 +404,16 @@ impl MitmProxy {
         self.policy.allow_session(host)
     }
 
+    pub fn allow_tcp_session(&self, target: &str) -> Option<String> {
+        self.policy.allow_tcp_session(target)
+    }
+
     pub fn allowed_hosts(&self) -> Vec<String> {
         self.policy.allowed_hosts()
+    }
+
+    pub fn allowed_tcp(&self) -> Vec<String> {
+        self.policy.allowed_tcp()
     }
 }
 
@@ -338,6 +440,44 @@ async fn handle_proxy_request(
         };
         let host = authority.host().to_string();
         let port = authority.port_u16().unwrap_or(443);
+
+        // Pre-approved raw TCP endpoints (e.g. trusted SSH servers in `[guard].allow_tcp`)
+        // bypass TLS MITM and get a direct bidirectional TCP tunnel.
+        if state.policy.is_tcp_allowed(&host, port) {
+            let dial_host = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let mut upstream = match TcpStream::connect((dial_host.as_str(), port)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(text_response(
+                        StatusCode::BAD_GATEWAY,
+                        format!("[zoe-guard] TCP connect to {host}:{port} failed: {e}\n"),
+                    ));
+                }
+            };
+            tokio::spawn(async move {
+                if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                    let mut client = TokioIo::new(upgraded);
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap());
+        }
+
+        // Standard SSH ports fail fast with 403 when not in `[guard].allow_tcp` so `ssh`
+        // surfaces a clear `[zoe-guard]` error instead of an opaque TLS handshake failure.
+        if matches!(port, 22 | 2222) {
+            return Ok(text_response(
+                StatusCode::FORBIDDEN,
+                blocked_tcp_message(&host, port),
+            ));
+        }
+
         let st = Arc::clone(&state);
 
         tokio::spawn(async move {
@@ -676,5 +816,85 @@ mod tests {
         assert!(push_ok.trim_end().ends_with("200"));
         let del_ok = run_curl("DELETE", "/api/item/1", None).await;
         assert!(del_ok.trim_end().ends_with("200"), "got: {del_ok}");
+    }
+
+    #[tokio::test]
+    async fn connect_raw_tcp_blocks_unlisted_ssh_and_tunnels_allowed_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a local dummy TCP echo server simulating an SSH server banner + echo.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"SSH-2.0-zoe-test\r\n").await;
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let ca_path = dir.path().join("ca.pem");
+        let proxy = MitmProxy::start_with_tcp(ca_path, &[], &[], Some(cfg_path.clone()))
+            .await
+            .unwrap();
+        let proxy_addr = proxy.addr();
+
+        // 1. Unlisted SSH port 22 fails fast with 403 and actionable [zoe-guard] message.
+        {
+            let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+            stream
+                .write_all(b"CONNECT github.com:22 HTTP/1.1\r\nHost: github.com:22\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = vec![0u8; 1024];
+            let n = stream.read(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp[..n]);
+            assert!(text.starts_with("HTTP/1.1 403"), "got: {text}");
+            assert!(text.contains("[guard].allow_tcp"), "got: {text}");
+        }
+
+        // 2. Allow the echo server via session-only allow_tcp_session -> raw TCP tunnel works.
+        let target = format!("127.0.0.1:{echo_port}");
+        assert_eq!(proxy.allow_tcp_session(&target).as_deref(), Some(target.as_str()));
+        {
+            let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+
+            // Read HTTP 200 response header (plus any immediately pipelined SSH banner).
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before CONNECT 200");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr = String::from_utf8_lossy(&buf[..header_end]);
+            assert!(hdr.starts_with("HTTP/1.1 200"), "got: {hdr}");
+
+            let mut banner = buf[header_end..].to_vec();
+            while !banner.ends_with(b"\n") {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                banner.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(String::from_utf8_lossy(&banner), "SSH-2.0-zoe-test\r\n");
+
+            stream.write_all(b"ping").await.unwrap();
+            let mut pong = [0u8; 4];
+            stream.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"ping");
+        }
     }
 }

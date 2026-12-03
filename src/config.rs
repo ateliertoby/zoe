@@ -77,6 +77,10 @@ pub struct GuardConfig {
     /// like `claude -p` or `codex exec`: `api.anthropic.com`, `chatgpt.com`).
     #[serde(default)]
     pub allow_hosts: Vec<String>,
+    /// `host:port` endpoints pre-approved for raw TCP CONNECT passthrough (e.g. SSH to
+    /// trusted servers or private Gitea `100.121.158.111:2222`). Bare hosts default to `:22`.
+    #[serde(default)]
+    pub allow_tcp: Vec<String>,
 }
 
 /// Harness-managed auto-compaction thresholds (`[context]`).
@@ -265,9 +269,95 @@ pub fn load_file_config(path: Option<&Path>) -> Result<FileConfig> {
     Ok(cfg)
 }
 
+/// Normalize a raw TCP target (e.g. `mybox`, `user@mybox:2222`, `ssh://git@gitea:2222`)
+/// into canonical lowercase `host:port` form (defaulting to port `22` when omitted).
+/// Returns `None` if empty or malformed.
+pub fn normalize_tcp_target(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("ssh://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("tcp://") {
+        s = rest;
+    }
+    if let Some(idx) = s.find('/') {
+        s = &s[..idx];
+    }
+    if let Some(idx) = s.rfind('@') {
+        s = &s[idx + 1..];
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('[') {
+        let close = s.find(']')?;
+        let host = s[1..close].trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let rest = &s[close + 1..];
+        let port: u16 = if rest.is_empty() {
+            22
+        } else {
+            rest.strip_prefix(':')?.parse().ok()?
+        };
+        if port == 0 {
+            return None;
+        }
+        return Some(format!("[{host}]:{port}"));
+    }
+    let (host_raw, port) = if let Some((h, p)) = s.rsplit_once(':') {
+        if h.contains(':') {
+            // Unbracketed IPv6 literal without explicit port.
+            (s, 22u16)
+        } else {
+            let port: u16 = p.parse().ok()?;
+            (h, port)
+        }
+    } else {
+        (s, 22u16)
+    };
+    let host = host_raw.trim().to_ascii_lowercase();
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    if host.contains(':') {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
 /// Persist one or more hosts into `[guard].allow_hosts` in `config.toml` while preserving
 /// existing comments and formatting. Returns the hosts that were newly added.
 pub fn persist_allow_hosts(path: Option<&Path>, hosts: &[String]) -> Result<Vec<String>> {
+    let normalized: Vec<String> = hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    persist_guard_list(path, "allow_hosts", &normalized, |cfg| &cfg.guard.allow_hosts)
+}
+
+/// Persist one or more `host:port` endpoints into `[guard].allow_tcp` in `config.toml` while
+/// preserving existing comments and formatting. Returns the targets that were newly added.
+pub fn persist_allow_tcp(path: Option<&Path>, targets: &[String]) -> Result<Vec<String>> {
+    let normalized: Vec<String> = targets
+        .iter()
+        .filter_map(|t| normalize_tcp_target(t))
+        .collect();
+    persist_guard_list(path, "allow_tcp", &normalized, |cfg| &cfg.guard.allow_tcp)
+}
+
+fn persist_guard_list(
+    path: Option<&Path>,
+    key: &str,
+    items: &[String],
+    extract: impl Fn(&FileConfig) -> &[String],
+) -> Result<Vec<String>> {
     let p = path
         .map(PathBuf::from)
         .or_else(default_config_path)
@@ -283,24 +373,23 @@ pub fn persist_allow_hosts(path: Option<&Path>, hosts: &[String]) -> Result<Vec<
         toml::from_str(&raw).with_context(|| format!("parse config {}", p.display()))?
     };
 
-    let mut merged = existing.guard.allow_hosts.clone();
+    let mut merged: Vec<String> = extract(&existing).to_vec();
     let mut added = Vec::new();
-    for h in hosts {
-        let norm = h.trim().to_ascii_lowercase();
-        if norm.is_empty() {
+    for item in items {
+        if item.is_empty() {
             continue;
         }
-        if !merged.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
-            merged.push(norm.clone());
-            added.push(norm);
+        if !merged.iter().any(|e| e.eq_ignore_ascii_case(item)) {
+            merged.push(item.clone());
+            added.push(item.clone());
         }
     }
     if added.is_empty() {
         return Ok(added);
     }
 
-    let formatted = format_allow_hosts_toml(&merged);
-    let updated = splice_guard_allow_hosts(&raw, &formatted);
+    let formatted = format_guard_list_toml(key, &merged);
+    let updated = splice_guard_list(&raw, key, &formatted);
     // Validate before touching disk so we never write malformed TOML.
     let _: FileConfig = toml::from_str(&updated)
         .context("internal error: updated config.toml failed validation")?;
@@ -313,19 +402,19 @@ pub fn persist_allow_hosts(path: Option<&Path>, hosts: &[String]) -> Result<Vec<
     Ok(added)
 }
 
-fn format_allow_hosts_toml(hosts: &[String]) -> String {
-    let quoted: Vec<String> = hosts
+fn format_guard_list_toml(key: &str, items: &[String]) -> String {
+    let quoted: Vec<String> = items
         .iter()
         .map(|h| serde_json::to_string(h).unwrap_or_else(|_| format!("\"{h}\"")))
         .collect();
     if quoted.len() <= 2 {
-        format!("allow_hosts = [{}]", quoted.join(", "))
+        format!("{key} = [{}]", quoted.join(", "))
     } else {
-        format!("allow_hosts = [\n  {},\n]", quoted.join(",\n  "))
+        format!("{key} = [\n  {},\n]", quoted.join(",\n  "))
     }
 }
 
-fn splice_guard_allow_hosts(raw: &str, assignment: &str) -> String {
+fn splice_guard_list(raw: &str, key: &str, assignment: &str) -> String {
     // Find `[guard]` header line and the byte range of its section.
     let mut offset = 0usize;
     let mut guard_body_start: Option<usize> = None;
@@ -357,12 +446,12 @@ fn splice_guard_allow_hosts(raw: &str, assignment: &str) -> String {
         return out;
     };
 
-    // Look for an existing `allow_hosts = [...]` assignment inside `[guard]`.
+    // Look for an existing `<key> = [...]` assignment inside `[guard]`.
     let section = &raw[body_start..guard_body_end];
     let mut sec_off = 0usize;
     for line in section.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("allow_hosts")
+        if let Some(rest) = trimmed.strip_prefix(key)
             && rest.trim_start().starts_with('=')
         {
             let key_start = body_start + sec_off;
@@ -386,7 +475,7 @@ fn splice_guard_allow_hosts(raw: &str, assignment: &str) -> String {
         sec_off += line.len();
     }
 
-    // `[guard]` exists without `allow_hosts`: insert right after `[guard]\n`.
+    // `[guard]` exists without `<key>`: insert right after `[guard]\n`.
     let mut out = String::with_capacity(raw.len() + assignment.len() + 2);
     out.push_str(&raw[..body_start]);
     if !raw[..body_start].ends_with('\n') {
@@ -1191,5 +1280,42 @@ reasoning_effort = "low"
         assert_eq!(r.model, "gemini-4-neon");
         assert_eq!(r.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r.command.as_deref(), Some("agy"));
+    }
+
+    #[test]
+    fn normalize_and_persist_allow_tcp_coexists_with_allow_hosts() {
+        assert_eq!(normalize_tcp_target("mybox").as_deref(), Some("mybox:22"));
+        assert_eq!(
+            normalize_tcp_target("ssh://git@Gitea:2222/toby/zoe.git").as_deref(),
+            Some("gitea:2222")
+        );
+        assert_eq!(
+            normalize_tcp_target("toby@100.121.158.111:22").as_deref(),
+            Some("100.121.158.111:22")
+        );
+        assert_eq!(normalize_tcp_target("[::1]:2222").as_deref(), Some("[::1]:2222"));
+        assert_eq!(normalize_tcp_target("bad:0"), None);
+        assert_eq!(normalize_tcp_target("bad:notaport"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep\n[guard]\nallow_hosts = [\"api.anthropic.com\"]\n\n[cache]\nkeepwarm_secs = 0\n",
+        )
+        .unwrap();
+
+        let added = persist_allow_tcp(
+            Some(&path),
+            &["mybox".into(), "ssh://git@100.121.158.111:2222".into(), "MYBOX:22".into()],
+        )
+        .unwrap();
+        assert_eq!(added, vec!["mybox:22", "100.121.158.111:2222"]);
+
+        let parsed = load_file_config(Some(&path)).unwrap();
+        assert_eq!(parsed.guard.allow_hosts, vec!["api.anthropic.com"]);
+        assert_eq!(parsed.guard.allow_tcp, vec!["mybox:22", "100.121.158.111:2222"]);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep"));
     }
 }
