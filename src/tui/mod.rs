@@ -56,6 +56,7 @@ enum WorkerCmd {
     },
     CompactContext(Option<String>),
     ShowBrief,
+    CheckQuota,
     AllowHosts {
         hosts: Vec<String>,
         session_only: bool,
@@ -97,6 +98,67 @@ enum WorkerEvent {
     Compacted(Result<String, String>),
     /// Keepwarm status change, with the ping's usage and optional diagnostic notice.
     Keepwarm(KeepwarmState, Option<Usage>, Option<String>),
+    /// Plan quota refresh result: `header` is `Some(Some(badge))` to set, `Some(None)` to clear,
+    /// `None` to keep the previous badge; `detail` is shown as a conversation notice for `/quota`.
+    QuotaUpdated {
+        header: Option<Option<String>>,
+        detail: Option<String>,
+        is_error: bool,
+    },
+}
+
+const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Spawn a non-blocking plan quota fetch (`agy`, `codex`, `opencode-go`).
+fn spawn_quota_refresh(
+    resolved: ResolvedModel,
+    ev_tx: mpsc::UnboundedSender<WorkerEvent>,
+    show_detail: bool,
+) {
+    tokio::spawn(async move {
+        if !crate::quota::supports_quota(&resolved) {
+            let detail = show_detail.then(|| {
+                format!(
+                    "[quota] `{}` ({}) is a metered API provider (no subscription plan quota).",
+                    resolved.name, resolved.model
+                )
+            });
+            let _ = ev_tx.send(WorkerEvent::QuotaUpdated {
+                header: Some(None),
+                detail,
+                is_error: false,
+            });
+            return;
+        }
+        match crate::quota::fetch_quota(&resolved).await {
+            Ok(Some(snap)) => {
+                let _ = ev_tx.send(WorkerEvent::QuotaUpdated {
+                    header: Some(Some(snap.compact_header())),
+                    detail: show_detail.then(|| snap.format_detail()),
+                    is_error: false,
+                });
+            }
+            Ok(None) => {
+                let detail = show_detail.then(|| {
+                    format!("[quota] no plan quota reported for `{}`.", resolved.name)
+                });
+                let _ = ev_tx.send(WorkerEvent::QuotaUpdated {
+                    header: Some(None),
+                    detail,
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                if show_detail {
+                    let _ = ev_tx.send(WorkerEvent::QuotaUpdated {
+                        header: None,
+                        detail: Some(format!("[quota error] {e:#}")),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+    });
 }
 
 /// Pause keepwarm after this many consecutive ping failures.
@@ -513,6 +575,11 @@ pub async fn run_tui(
         }
         // Startup / `--resume`: a resumed session gets a complete log from Turn 1 at once.
         refresh_history(&agent, &ev_tx);
+        let mut last_quota_refresh: Option<Instant> = None;
+        if let Some(r) = agent.resolved_model().cloned() {
+            spawn_quota_refresh(r, ev_tx.clone(), false);
+            last_quota_refresh = Some(Instant::now());
+        }
         loop {
             // The worker runs one command at a time, so a keepwarm tick can only fire while
             // idle (no turn, compaction, or review in flight).
@@ -595,6 +662,19 @@ pub async fn run_tui(
                             let _ = ev_tx.send(WorkerEvent::TurnError(format!("{e:#}")));
                         }
                     }
+                    // Refresh subscription quota in the background (throttled to 60s).
+                    // Codex already updates live on every turn via HTTP response headers.
+                    if let Some(r) = agent.resolved_model().cloned() {
+                        let due = last_quota_refresh
+                            .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_INTERVAL);
+                        if due
+                            && r.provider != ProviderKind::Codex
+                            && crate::quota::supports_quota(&r)
+                        {
+                            spawn_quota_refresh(r, ev_tx.clone(), false);
+                            last_quota_refresh = Some(Instant::now());
+                        }
+                    }
                 }
                 WorkerCmd::LoadTimeline => {
                     let tl = agent.physics().snapshots().timeline();
@@ -671,6 +751,10 @@ pub async fn run_tui(
                             profile = Some(target.clone());
                             // Prompt caches are per model: the old cache cannot be kept warm.
                             keepwarm_change = keepwarm.pause();
+                            if let Some(r) = agent.resolved_model().cloned() {
+                                spawn_quota_refresh(r, ev_tx.clone(), false);
+                                last_quota_refresh = Some(Instant::now());
+                            }
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
@@ -755,6 +839,17 @@ pub async fn run_tui(
                         Ok(brief::read_brief(agent.workdir()).map(|b| (b, false)))
                     };
                     let _ = ev_tx.send(WorkerEvent::Brief(res.map_err(|e| format!("{e:#}"))));
+                }
+                WorkerCmd::CheckQuota => {
+                    if let Some(r) = agent.resolved_model().cloned() {
+                        spawn_quota_refresh(r, ev_tx.clone(), true);
+                        last_quota_refresh = Some(Instant::now());
+                    } else {
+                        let _ = ev_tx.send(WorkerEvent::Notice {
+                            text: "[quota] active model configuration unavailable".into(),
+                            is_error: true,
+                        });
+                    }
                 }
                 WorkerCmd::CompactContext(focus) => {
                     let res = agent
@@ -918,6 +1013,7 @@ fn handle_worker_event(
             state.profile = profile;
             state.model = model;
             state.effort = effort;
+            state.quota_info = None;
             state.push_notice(notice, false);
         }
         WorkerEvent::ReviewDone(res) => {
@@ -986,6 +1082,18 @@ fn handle_worker_event(
             }
             if let Some(msg) = note {
                 state.push_notice(msg, false);
+            }
+        }
+        WorkerEvent::QuotaUpdated {
+            header,
+            detail,
+            is_error,
+        } => {
+            if let Some(h) = header {
+                state.quota_info = h;
+            }
+            if let Some(msg) = detail {
+                state.push_notice(msg, is_error);
             }
         }
     }
@@ -1271,6 +1379,10 @@ fn handle_key(
                         state.streaming = true;
                         state.set_status_notice("reading .zoe/brief.md...");
                         let _ = cmd_tx.send(WorkerCmd::ShowBrief);
+                    }
+                    "/quota" | "/usage" => {
+                        state.set_status_notice("fetching plan quota...");
+                        let _ = cmd_tx.send(WorkerCmd::CheckQuota);
                     }
                     _ if slash_arg(trimmed, "/compact").is_some() => {
                         let focus = slash_arg(trimmed, "/compact").flatten().map(str::to_string);

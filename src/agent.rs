@@ -73,6 +73,7 @@ impl Backend {
 pub struct Agent {
     workdir: PathBuf,
     backend: Backend,
+    resolved: Option<ResolvedModel>,
     session: Session,
     physics: PhysicsRuntime,
     system_prompt: String,
@@ -106,7 +107,9 @@ impl Agent {
         session: Session,
         physics: PhysicsRuntime,
     ) -> Result<Self> {
-        Ok(Self::with_backend(workdir, Backend::from_resolved(resolved)?, session, physics))
+        let mut agent = Self::with_backend(workdir, Backend::from_resolved(resolved)?, session, physics);
+        agent.resolved = Some(resolved.clone());
+        Ok(agent)
     }
 
     fn with_backend(workdir: PathBuf, backend: Backend, session: Session, physics: PhysicsRuntime) -> Self {
@@ -116,6 +119,7 @@ impl Agent {
         let mut agent = Self {
             workdir,
             backend,
+            resolved: None,
             session,
             physics,
             system_prompt: String::new(),
@@ -208,6 +212,10 @@ impl Agent {
         &self.workdir
     }
 
+    pub fn resolved_model(&self) -> Option<&ResolvedModel> {
+        self.resolved.as_ref()
+    }
+
     pub fn system_prompt(&self) -> &str {
         &self.system_prompt
     }
@@ -230,6 +238,7 @@ impl Agent {
             }
             _ => self.backend = Backend::from_resolved(resolved)?,
         }
+        self.resolved = Some(resolved.clone());
         let selector = format!("{}/{}", resolved.name, resolved.model);
         let _ = self.session.record_model_change(
             Some(selector),
