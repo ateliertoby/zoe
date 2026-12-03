@@ -539,6 +539,10 @@ impl AppState {
                 self.last_input_tokens = u.input_tokens;
                 self.last_cached_tokens = u.cached_tokens;
             }
+            AgentEvent::ContextUsage { used, .. } => {
+                self.last_input_tokens = used;
+                self.last_cached_tokens = 0;
+            }
             AgentEvent::QuotaInfo(q) => {
                 self.quota_info = Some(q);
             }
@@ -1246,6 +1250,14 @@ mod tests {
         st.apply_agent_event(AgentEvent::Usage(Usage { input_tokens: 300, output_tokens: 7, cached_tokens: 90 }));
         assert_eq!(st.last_input_tokens, 300);
         assert_eq!(st.last_cached_tokens, 90);
+        assert_eq!(st.total_usage.input_tokens, 400);
+        // ACP ContextUsage overrides the header window fill without touching total_usage.
+        st.apply_agent_event(AgentEvent::ContextUsage {
+            used: 42_000,
+            size: Some(1_000_000),
+        });
+        assert_eq!(st.last_input_tokens, 42_000);
+        assert_eq!(st.last_cached_tokens, 0);
         assert_eq!(st.total_usage.input_tokens, 400);
     }
 
