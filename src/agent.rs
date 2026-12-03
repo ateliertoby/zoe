@@ -312,6 +312,14 @@ impl Agent {
         Ok(())
     }
 
+    /// Queue a concise 3-layer handoff for the next fresh ACP session (e.g. when switching
+    /// mid-conversation from an LLM API profile to an ACP backend).
+    pub fn seed_acp_handoff(&mut self, handoff: Option<String>) {
+        if let Backend::Acp(acp) = &mut self.backend {
+            acp.reset_session(handoff);
+        }
+    }
+
     /// Start a fresh ACP session seeded with the current zoe context (handoff / summary).
     fn reset_acp_session(&mut self) {
         let handoff = render_context(&self.session.context_messages());

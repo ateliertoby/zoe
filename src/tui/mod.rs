@@ -5,8 +5,9 @@ pub mod state;
 use crate::agent::{Agent, AgentEvent, run_review};
 use crate::brief;
 use crate::config::{
-    BriefConfig, FileConfig, ResolvedModel, available_profile_names, default_config_path,
-    load_file_config, overrides_for_profile, resolve_model,
+    BriefConfig, FileConfig, ProviderKind, ResolvedModel, available_profile_names,
+    default_config_path, load_file_config, overrides_for_profile, provider_group_label,
+    resolve_model, resolve_model_target,
 };
 use crate::provider::{Usage, build_provider};
 use crate::session::BoundaryKind;
@@ -24,7 +25,9 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::{AppState, FocusMode, KeepwarmState, Overlay, RewindModal};
+use state::{
+    AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, Overlay, RewindModal,
+};
 use std::io;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -40,7 +43,10 @@ enum WorkerCmd {
     },
     Rewind(usize),
     ListModels,
-    SwitchModel(String),
+    SwitchModel {
+        target: String,
+        effort: Option<String>,
+    },
     SetEffort(String),
     Review(Option<String>),
     /// `/clear` (`blank = false`: seamless pickup from `.zoe/brief.md`) or `/clear --blank`.
@@ -68,7 +74,9 @@ enum WorkerEvent {
         text: String,
         is_error: bool,
     },
+    ModelPicker(Vec<ModelPickerEntry>),
     ModelSwitched {
+        profile: String,
         model: String,
         effort: Option<String>,
         notice: String,
@@ -182,11 +190,93 @@ fn effort_label(model: &str, effort: Option<&str>) -> String {
     }
 }
 
-/// Resolve `profile` (optionally forcing an effort level) from the freshly reloaded config.
+/// Resolve `profile` (supporting `<profile>/<model>` and optional effort override) from the
+/// freshly reloaded config.
 fn resolve_profile(profile: Option<&str>, effort: Option<String>) -> Result<ResolvedModel> {
     let cfg = reload_config()?;
-    let ov = overrides_for_profile(&cfg, profile, effort);
-    resolve_model(&cfg, &ov)
+    resolve_model_target(&cfg, profile, effort)
+}
+
+/// Build grouped entries for the `/model` picker modal from `config.toml` + built-in presets.
+fn build_model_picker_entries(
+    cfg: &FileConfig,
+    active_profile: Option<&str>,
+    active_model: &str,
+) -> Vec<ModelPickerEntry> {
+    let active_track = active_profile
+        .map(|p| p.split('/').next().unwrap_or(p))
+        .or(cfg.default_model.as_deref());
+    let group_rank = |k: ProviderKind| match k {
+        ProviderKind::Acp => 0,
+        ProviderKind::Gemini => 1,
+        ProviderKind::Codex => 2,
+        ProviderKind::OpenCodeGo => 3,
+        ProviderKind::OpenRouter => 4,
+        ProviderKind::Anthropic => 5,
+        ProviderKind::OpenAi => 6,
+    };
+
+    let mut items: Vec<(u8, String, ModelPickerEntry)> = Vec::new();
+    for name in available_profile_names(cfg) {
+        let (kind, model_id, default_effort) = if let Some(prof) = cfg.models.get(&name) {
+            (
+                prof.provider,
+                prof.model.clone(),
+                prof.reasoning_effort.clone(),
+            )
+        } else {
+            let ov = overrides_for_profile(cfg, Some(&name), None);
+            let kind = ov.provider.unwrap_or(ProviderKind::OpenAi);
+            let default_m = match kind {
+                ProviderKind::Acp => "gemini-4-neon",
+                ProviderKind::Gemini => "gemini-4-neon",
+                ProviderKind::Codex => "gpt-5.3-codex",
+                ProviderKind::OpenCodeGo => "glm-5",
+                ProviderKind::OpenRouter => "anthropic/claude-sonnet-4",
+                ProviderKind::Anthropic => "claude-sonnet-4-20250514",
+                ProviderKind::OpenAi => "gpt-4o",
+            };
+            let def_e = matches!(kind, ProviderKind::Acp | ProviderKind::Gemini)
+                .then(|| "medium".to_string());
+            (kind, default_m.to_string(), def_e)
+        };
+        let is_active = active_track == Some(name.as_str()) && active_model == model_id;
+        items.push((
+            group_rank(kind),
+            name.clone(),
+            ModelPickerEntry {
+                group: provider_group_label(kind).to_string(),
+                target: name.clone(),
+                label: format!("{name} · {model_id}"),
+                default_effort,
+                is_active,
+            },
+        ));
+    }
+
+    // Add quick-pick Antigravity (ACP) subscription models under `agy/<model>` if not shadowed.
+    for (sub_model, def_eff) in [
+        ("gemini-4-carbon", "medium"),
+        ("claude-opus-5-5", "medium"),
+        ("claude-sonnet-5-5", "medium"),
+    ] {
+        let target = format!("agy/{sub_model}");
+        let is_active = active_track == Some("agy") && active_model == sub_model;
+        items.push((
+            group_rank(ProviderKind::Acp),
+            target.clone(),
+            ModelPickerEntry {
+                group: provider_group_label(ProviderKind::Acp).to_string(),
+                target,
+                label: format!("agy · {sub_model}"),
+                default_effort: Some(def_eff.to_string()),
+                is_active,
+            },
+        ));
+    }
+
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, _, e)| e).collect()
 }
 
 /// Verbatim recent exchanges carried by a seamless `/clear`, and their character budget.
@@ -400,6 +490,11 @@ pub async fn run_tui(
         &agent.session().timeline(),
     );
     state.effort = agent.reasoning_effort().map(str::to_string);
+    state.profile = profile
+        .as_deref()
+        .map(|p| p.split('/').next().unwrap_or(p).to_string())
+        .or_else(|| reload_config().ok().and_then(|c| c.default_model))
+        .unwrap_or_else(|| if agent.is_acp() { "agy".into() } else { String::new() });
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
@@ -525,16 +620,11 @@ pub async fn run_tui(
                 }
                 WorkerCmd::ListModels => {
                     let ev = match reload_config() {
-                        Ok(cfg) => WorkerEvent::Notice {
-                            text: format!(
-                                "[model] active: {}  profile: {}\navailable: {}\nusage: /model <name> · /effort <{}>",
-                                effort_label(agent.model_name(), agent.reasoning_effort()),
-                                profile.as_deref().unwrap_or("(default)"),
-                                available_profile_names(&cfg).join(", "),
-                                EFFORT_LEVELS.join("|"),
-                            ),
-                            is_error: false,
-                        },
+                        Ok(cfg) => WorkerEvent::ModelPicker(build_model_picker_entries(
+                            &cfg,
+                            profile.as_deref(),
+                            agent.model_name(),
+                        )),
                         Err(e) => WorkerEvent::Notice {
                             text: format!("[model error] {e:#}"),
                             is_error: true,
@@ -542,30 +632,61 @@ pub async fn run_tui(
                     };
                     let _ = ev_tx.send(ev);
                 }
-                WorkerCmd::SwitchModel(name) => {
+                WorkerCmd::SwitchModel { target, effort } => {
+                    let was_acp = agent.is_acp();
+                    let has_history = !agent.session().messages().is_empty();
                     let res = async {
-                        let resolved = resolve_profile(Some(&name), None)?;
-                        agent.switch_model(&resolved).await
+                        let resolved = resolve_profile(Some(&target), effort.clone())?;
+                        let switching_into_acp = resolved.provider == ProviderKind::Acp && !was_acp;
+                        // When crossing mid-conversation from an LLM API profile into ACP,
+                        // prepare the concise 3-layer handoff so the fresh ACP session picks up
+                        // seamlessly without dumping raw 200k tool output.
+                        let acp_handoff = if switching_into_acp && has_history && brief_cfg.enabled {
+                            let history_written = refresh_history(&agent, &ev_tx);
+                            let recent_tail = brief::extract_recent_tail(
+                                &agent.session().timeline(),
+                                CLEAR_TAIL_TURNS,
+                                CLEAR_TAIL_MAX_CHARS,
+                            );
+                            await_brief_task(&mut brief_task).await;
+                            let brief = brief::read_brief(agent.workdir());
+                            brief::compose_clear_handoff(
+                                brief.as_deref(),
+                                &recent_tail,
+                                history_written,
+                            )
+                        } else {
+                            None
+                        };
+                        agent.switch_model(&resolved).await?;
+                        if let Some(h) = acp_handoff {
+                            agent.seed_acp_handoff(Some(h));
+                        }
+                        anyhow::Ok(resolved.name)
                     }
                     .await;
                     let ev = match res {
-                        Ok(()) => {
-                            profile = Some(name.clone());
+                        Ok(track_name) => {
+                            profile = Some(target.clone());
                             // Prompt caches are per model: the old cache cannot be kept warm.
                             keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
                                 notice: format!(
-                                    "[model] switched to `{name}` → {}",
+                                    "[model] switched to `{track_name}` → {}",
                                     effort_label(&model, effort.as_deref())
                                 ),
+                                profile: track_name,
                                 model,
                                 effort,
                             }
                         }
                         Err(e) => WorkerEvent::Notice {
-                            text: format!("[model error] `{name}`: {e:#} (keeping {})", agent.model_name()),
+                            text: format!(
+                                "[model error] `{target}`: {e:#} (keeping {})",
+                                agent.model_name()
+                            ),
                             is_error: true,
                         },
                     };
@@ -574,11 +695,12 @@ pub async fn run_tui(
                 WorkerCmd::SetEffort(level) => {
                     let res = async {
                         let resolved = resolve_profile(profile.as_deref(), Some(level.clone()))?;
-                        agent.switch_model(&resolved).await
+                        agent.switch_model(&resolved).await?;
+                        anyhow::Ok(resolved.name)
                     }
                     .await;
                     let ev = match res {
-                        Ok(()) => {
+                        Ok(track_name) => {
                             keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
@@ -587,6 +709,7 @@ pub async fn run_tui(
                                     "[effort] set to {level} → {}",
                                     effort_label(&model, effort.as_deref())
                                 ),
+                                profile: track_name,
                                 model,
                                 effort,
                             }
@@ -777,11 +900,21 @@ fn handle_worker_event(
             }
         }
         WorkerEvent::Notice { text, is_error } => state.push_notice(text, is_error),
+        WorkerEvent::ModelPicker(entries) => {
+            if entries.is_empty() {
+                state.push_notice("[model] no profiles configured", true);
+            } else {
+                state.overlay =
+                    Overlay::ModelPicker(ModelPickerModal::new(entries, state.effort.as_deref()));
+            }
+        }
         WorkerEvent::ModelSwitched {
+            profile,
             model,
             effort,
             notice,
         } => {
+            state.profile = profile;
             state.model = model;
             state.effort = effort;
             state.push_notice(notice, false);
@@ -1001,6 +1134,31 @@ fn handle_key(
         return;
     }
 
+    // 1b. Active Model Picker Modal
+    if let Overlay::ModelPicker(ref mut modal) = state.overlay {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.overlay = Overlay::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => modal.move_up(),
+            KeyCode::Down | KeyCode::Char('j') => modal.move_down(),
+            KeyCode::Left | KeyCode::Char('h') => modal.prev_effort(),
+            KeyCode::Right | KeyCode::Char('l') => modal.next_effort(),
+            KeyCode::Enter => {
+                if let Some(entry) = modal.selected_entry() {
+                    let target = entry.target.clone();
+                    let effort = Some(modal.selected_effort().to_string());
+                    state.overlay = Overlay::None;
+                    let _ = cmd_tx.send(WorkerCmd::SwitchModel { target, effort });
+                } else {
+                    state.overlay = Overlay::None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     // 2. Global shortcuts available in both Input & Browse modes
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -1135,8 +1293,14 @@ fn handle_key(
                             None => {
                                 let _ = cmd_tx.send(WorkerCmd::ListModels);
                             }
-                            Some(name) => {
-                                let _ = cmd_tx.send(WorkerCmd::SwitchModel(name.to_string()));
+                            Some(arg) => {
+                                let mut parts = arg.split_whitespace();
+                                let target = parts.next().unwrap_or("").to_string();
+                                let effort = parts
+                                    .next()
+                                    .filter(|e| EFFORT_LEVELS.contains(e))
+                                    .map(str::to_string);
+                                let _ = cmd_tx.send(WorkerCmd::SwitchModel { target, effort });
                             }
                         }
                     }
