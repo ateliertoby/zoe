@@ -197,7 +197,12 @@ fn sessions_dir(workdir: &Path) -> PathBuf {
 }
 
 /// Build the agent from config + flags. Returns the loaded config for frontend settings.
-async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<(Agent, FileConfig)> {
+async fn init_agent(
+    workdir: &Path,
+    store: &Path,
+    flags: &AgentFlags,
+    ephemeral_if_new: bool,
+) -> Result<(Agent, FileConfig)> {
     let file_cfg = load_file_config(None)?;
     let overrides = ModelOverrides {
         model: flags.model.clone(),
@@ -218,6 +223,7 @@ async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<
             let p = sdir.join(format!("{id}.jsonl"));
             Session::open(&p).with_context(|| format!("resume session {id}"))?
         }
+        None if ephemeral_if_new => Session::create_ephemeral(&resolved.model),
         None => Session::create(&sdir, workdir, &resolved.model)?,
     };
 
@@ -395,7 +401,7 @@ fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, byte
 }
 
 async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
-    let (mut agent, _) = init_agent(workdir, store, &flags).await?;
+    let (mut agent, _) = init_agent(workdir, store, &flags, false).await?;
     eprintln!(
         "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
         agent.model_name(),
@@ -474,7 +480,7 @@ async fn main() -> Result<()> {
             } else {
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
-                let (agent, file_cfg) = init_agent(&wd, &st, &flags).await?;
+                let (agent, file_cfg) = init_agent(&wd, &st, &flags, false).await?;
                 // Active profile for live `/effort` re-resolution: explicit `-m`, else the
                 // built-in preset matching `--provider`, else config default / auto-detect.
                 let profile = flags.model.clone().or_else(|| {
@@ -505,7 +511,7 @@ async fn main() -> Result<()> {
                 bail!("prompt cannot be empty");
             }
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let (mut agent, _) = init_agent(&wd, &st, &flags).await?;
+            let (mut agent, _) = init_agent(&wd, &st, &flags, true).await?;
             run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
         }
         Commands::Auth { action } => match action {
