@@ -87,6 +87,13 @@ pub fn build_provider(resolved: &ResolvedModel) -> Result<Box<dyn LlmProvider>> 
             resolved.name,
             resolved.command.as_deref().unwrap_or("agy"),
         ),
+        ProviderKind::ClaudeCode => anyhow::bail!(
+            "profile `{}` is a Claude Code agent backend (`{}`): it runs interactive turns \
+             (or `zoe delegate`) only and cannot serve tool-free one-shot requests (review, \
+             brief); pick an LLM profile instead",
+            resolved.name,
+            resolved.command.as_deref().unwrap_or(crate::config::CLAUDE_COMMAND),
+        ),
     }
 }
 

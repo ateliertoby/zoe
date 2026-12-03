@@ -46,6 +46,9 @@ enum CliProvider {
     Codex,
     /// Agent Client Protocol stdio agent (defaults to the `agy` preset).
     Acp,
+    /// Claude Code CLI (`claude -p` stream-json) running inside zoe's sandbox.
+    #[value(name = "claude-code", alias = "claude")]
+    ClaudeCode,
 }
 
 impl From<CliProvider> for ProviderKind {
@@ -58,6 +61,7 @@ impl From<CliProvider> for ProviderKind {
             CliProvider::Openrouter => ProviderKind::OpenRouter,
             CliProvider::Codex => ProviderKind::Codex,
             CliProvider::Acp => ProviderKind::Acp,
+            CliProvider::ClaudeCode => ProviderKind::ClaudeCode,
         }
     }
 }
@@ -67,7 +71,7 @@ struct AgentFlags {
     /// Model profile name from ~/.config/zoe/config.toml or raw model id
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// Override provider kind (gemini | opencode-go | codex | openrouter | openai | anthropic | acp)
+    /// Override provider kind (gemini | opencode-go | codex | openrouter | openai | anthropic | acp | claude-code)
     #[arg(long, value_enum)]
     provider: Option<CliProvider>,
     /// Override API base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:1234/v1)
@@ -186,6 +190,21 @@ enum Commands {
         #[arg(short = 'c', long)]
         context: Option<String>,
     },
+    /// Delegate a one-shot task to Claude Code (`claude -p`) and print its final answer
+    Delegate {
+        /// Profile from ~/.config/zoe/config.toml (default: `opus` claude-code profile if
+        /// configured, else the first claude-code profile, else Claude Code `opus` / `medium`)
+        #[arg(short = 'm', long)]
+        profile: Option<String>,
+        /// Override the model id (e.g. `sonnet`, `claude-opus-5-5`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Override reasoning effort (`low`, `medium`, `high`, ...)
+        #[arg(long)]
+        effort: Option<String>,
+        /// Task prompt (read from stdin when omitted and stdin is piped)
+        prompt: Vec<String>,
+    },
     /// Run live verification of all 3 physics laws on this machine
     Verify,
 }
@@ -231,6 +250,7 @@ async fn init_agent(
             ProviderKind::OpenCodeGo => Some("opencode".to_string()),
             ProviderKind::OpenRouter => Some("openrouter".to_string()),
             ProviderKind::Acp => Some("agy".to_string()),
+            ProviderKind::ClaudeCode => Some("claude-code".to_string()),
             _ => None,
         })
     });
@@ -793,6 +813,19 @@ async fn main() -> Result<()> {
             };
             run_review_cli(&wd, profile.as_deref(), context.as_deref()).await?;
         }
+        Commands::Delegate {
+            profile,
+            model,
+            effort,
+            prompt,
+        } => {
+            let wd = match cli.workdir {
+                Some(p) => std::fs::canonicalize(&p)
+                    .with_context(|| format!("invalid workdir {}", p.display()))?,
+                None => std::env::current_dir()?,
+            };
+            run_delegate_cli(&wd, profile.as_deref(), model, effort, prompt).await?;
+        }
         Commands::Verify => {
             run_live_verify().await?;
         }
@@ -866,6 +899,131 @@ async fn run_review_cli(
     };
 
     println!("[review via {reviewer}]\n{review}");
+    Ok(())
+}
+
+/// Pick the `zoe delegate` profile: an explicit `profile` (`name` or `name/model`), else an
+/// `opus` claude-code profile, else the first claude-code profile, else Claude Code defaults
+/// (`opus` / `medium`); then apply the model / effort overrides.
+fn resolve_delegate_model(
+    cfg: &FileConfig,
+    profile: Option<&str>,
+    model_override: Option<String>,
+    effort_override: Option<String>,
+) -> Result<zoe::config::ResolvedModel> {
+    let is_claude = |name: &str| {
+        cfg.models.get(name).map(|p| p.provider) == Some(ProviderKind::ClaudeCode)
+    };
+    let chosen = profile
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| is_claude("opus").then(|| "opus".to_string()))
+        .or_else(|| cfg.models.keys().find(|n| is_claude(n)).cloned());
+    let resolved = match chosen.as_deref() {
+        Some(target) => {
+            let track = target.split('/').next().unwrap_or(target);
+            let kind = cfg
+                .models
+                .get(track)
+                .map(|p| p.provider)
+                .or_else(|| zoe::config::builtin_preset(track));
+            if let Some(k) = kind.filter(|k| *k != ProviderKind::ClaudeCode) {
+                bail!(
+                    "profile `{track}` is a {k:?} profile; `zoe delegate` currently supports only \
+                     `provider = \"claude-code\"` profiles"
+                );
+            }
+            if kind.is_none() {
+                bail!("unknown profile `{track}` (define it in ~/.config/zoe/config.toml with `provider = \"claude-code\"`)");
+            }
+            zoe::config::resolve_model_target(cfg, Some(target), effort_override)?
+        }
+        None => resolve_model(
+            cfg,
+            &ModelOverrides {
+                provider: Some(ProviderKind::ClaudeCode),
+                reasoning_effort: effort_override,
+                ..Default::default()
+            },
+        )?,
+    };
+    let mut resolved = resolved;
+    if let Some(m) = model_override.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) {
+        resolved.model = m;
+    }
+    Ok(resolved)
+}
+
+/// `12.3k` / `1.2M` style token counts.
+fn compact_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+async fn run_delegate_cli(
+    workdir: &Path,
+    profile: Option<&str>,
+    model: Option<String>,
+    effort: Option<String>,
+    prompt: Vec<String>,
+) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+
+    let mut prompt_text = prompt.join(" ");
+    if prompt_text.trim().is_empty() && !io::stdin().is_terminal() {
+        io::stdin().read_to_string(&mut prompt_text)?;
+    }
+    if prompt_text.trim().is_empty() {
+        bail!("prompt cannot be empty (pass it as arguments or pipe it on stdin)");
+    }
+
+    let cfg = load_file_config(None)?;
+    let resolved = resolve_delegate_model(&cfg, profile, model, effort)?;
+    let tag = format!("[delegate:{}]", resolved.model);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let progress_tag = tag.clone();
+    let printer = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::ToolStart { summary, .. } => eprintln!("{progress_tag} {summary}"),
+                AgentEvent::ToolDone {
+                    name, is_error: true, output, ..
+                } => {
+                    let first = output.lines().next().unwrap_or_default();
+                    eprintln!("{progress_tag}   └ {name} failed: {}", zoe::acp::sanitize_summary(first, 120));
+                }
+                AgentEvent::Notice(n) => eprintln!("{progress_tag} {n}"),
+                _ => {}
+            }
+        }
+    });
+
+    let res = zoe::claude::run_oneshot(workdir, &resolved, &prompt_text, &tx).await;
+    drop(tx);
+    let _ = printer.await;
+    let turn = res?;
+
+    let answer = turn.result_text.as_deref().unwrap_or(&turn.text).trim();
+    if !answer.is_empty() {
+        println!("{answer}");
+    }
+    let mut footer = format!("{tag} done");
+    if let Some(u) = &turn.usage {
+        footer.push_str(&format!(
+            " · in:{} out:{}",
+            compact_tokens(u.input_tokens),
+            compact_tokens(u.output_tokens)
+        ));
+    }
+    if let Some(cost) = turn.cost_usd {
+        footer.push_str(&format!(" · ${cost:.2}"));
+    }
+    eprintln!("{footer}");
     Ok(())
 }
 
@@ -1111,8 +1269,73 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentFlags, CliProvider, build_reload_args};
+    use super::{AgentFlags, CliProvider, build_reload_args, compact_tokens, resolve_delegate_model};
     use std::path::Path;
+    use zoe::config::{FileConfig, ProviderKind};
+
+    #[test]
+    fn resolve_delegate_model_picks_claude_code_profiles_and_applies_overrides() {
+        // No config: built-in Claude Code defaults.
+        let r = resolve_delegate_model(&FileConfig::default(), None, None, None).unwrap();
+        assert_eq!(r.provider, ProviderKind::ClaudeCode);
+        assert_eq!((r.model.as_str(), r.reasoning_effort.as_deref()), ("opus", Some("medium")));
+        assert_eq!(r.command.as_deref(), Some("claude"));
+
+        let cfg: FileConfig = toml::from_str(
+            r#"
+[models.a-sonnet]
+provider = "claude-code"
+model = "sonnet"
+
+[models.opus]
+provider = "claude-code"
+model = "claude-opus-5-5"
+reasoning_effort = "high"
+
+[models.sol]
+provider = "codex"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        // `opus` wins over the alphabetically-first claude-code profile.
+        let r = resolve_delegate_model(&cfg, None, None, None).unwrap();
+        assert_eq!((r.name.as_str(), r.model.as_str()), ("opus", "claude-opus-5-5"));
+        assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
+
+        let r = resolve_delegate_model(&cfg, Some("a-sonnet"), Some("haiku".into()), Some("low".into())).unwrap();
+        assert_eq!((r.name.as_str(), r.model.as_str()), ("a-sonnet", "haiku"));
+        assert_eq!(r.reasoning_effort.as_deref(), Some("low"));
+
+        let r = resolve_delegate_model(&cfg, Some("opus/sonnet"), None, None).unwrap();
+        assert_eq!(r.model, "sonnet");
+
+        // Without `opus`, the first claude-code profile is used.
+        let mut no_opus = cfg.clone();
+        no_opus.models.remove("opus");
+        let r = resolve_delegate_model(&no_opus, None, None, None).unwrap();
+        assert_eq!(r.name, "a-sonnet");
+
+        // The built-in `claude-code` preset works too.
+        let r = resolve_delegate_model(&cfg, Some("claude-code"), None, None).unwrap();
+        assert_eq!((r.provider, r.model.as_str()), (ProviderKind::ClaudeCode, "opus"));
+
+        // Other provider kinds and unknown names are rejected clearly.
+        let err = resolve_delegate_model(&cfg, Some("sol"), None, None).unwrap_err().to_string();
+        assert!(err.contains("supports only") && err.contains("claude-code"), "{err}");
+        let err = resolve_delegate_model(&cfg, Some("codex"), None, None).unwrap_err().to_string();
+        assert!(err.contains("supports only"), "{err}");
+        let err = resolve_delegate_model(&cfg, Some("nope"), None, None).unwrap_err().to_string();
+        assert!(err.contains("unknown profile"), "{err}");
+    }
+
+    #[test]
+    fn compact_tokens_formats_k_and_m() {
+        assert_eq!(compact_tokens(999), "999");
+        assert_eq!(compact_tokens(12_345), "12.3k");
+        assert_eq!(compact_tokens(1_400), "1.4k");
+        assert_eq!(compact_tokens(2_500_000), "2.5M");
+    }
 
     #[test]
     fn build_reload_args_resumes_session_and_omits_initial_model_overrides() {

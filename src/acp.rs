@@ -61,7 +61,7 @@ pub fn sanitize_summary(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_tool_input(raw: &Value) -> String {
+pub(crate) fn format_tool_input(raw: &Value) -> String {
     if raw.is_null() {
         return String::new();
     }
@@ -228,7 +228,7 @@ pub fn server_request_reply(msg: &Value) -> Value {
 }
 
 /// Join harness instructions, a one-shot context handoff, and the user's text.
-fn compose_prompt(instructions: Option<&str>, handoff: Option<&str>, text: &str) -> String {
+pub(crate) fn compose_prompt(instructions: Option<&str>, handoff: Option<&str>, text: &str) -> String {
     [instructions, handoff]
         .into_iter()
         .flatten()

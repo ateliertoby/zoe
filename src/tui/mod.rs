@@ -369,12 +369,13 @@ fn build_model_picker_entries(
         .or(cfg.default_model.as_deref());
     let group_rank = |k: ProviderKind| match k {
         ProviderKind::Acp => 0,
-        ProviderKind::Gemini => 1,
-        ProviderKind::Codex => 2,
-        ProviderKind::OpenCodeGo => 3,
-        ProviderKind::OpenRouter => 4,
-        ProviderKind::Anthropic => 5,
-        ProviderKind::OpenAi => 6,
+        ProviderKind::ClaudeCode => 1,
+        ProviderKind::Gemini => 2,
+        ProviderKind::Codex => 3,
+        ProviderKind::OpenCodeGo => 4,
+        ProviderKind::OpenRouter => 5,
+        ProviderKind::Anthropic => 6,
+        ProviderKind::OpenAi => 7,
     };
 
     let mut items: Vec<(u8, String, ModelPickerEntry)> = Vec::new();
@@ -390,6 +391,7 @@ fn build_model_picker_entries(
             let kind = ov.provider.unwrap_or(ProviderKind::OpenAi);
             let default_m = match kind {
                 ProviderKind::Acp => "gemini-4-neon",
+                ProviderKind::ClaudeCode => "opus",
                 ProviderKind::Gemini => "gemini-4-neon",
                 ProviderKind::Codex => "gpt-5.3-codex",
                 ProviderKind::OpenCodeGo => "glm-5",
@@ -397,7 +399,7 @@ fn build_model_picker_entries(
                 ProviderKind::Anthropic => "claude-sonnet-4-20250514",
                 ProviderKind::OpenAi => "gpt-4o",
             };
-            let def_e = matches!(kind, ProviderKind::Acp | ProviderKind::Gemini)
+            let def_e = matches!(kind, ProviderKind::Acp | ProviderKind::ClaudeCode | ProviderKind::Gemini)
                 .then(|| "medium".to_string());
             (kind, default_m.to_string(), def_e)
         };
@@ -656,7 +658,10 @@ pub async fn run_tui(
         .as_deref()
         .map(|p| p.split('/').next().unwrap_or(p).to_string())
         .or_else(|| reload_config().ok().and_then(|c| c.default_model))
-        .unwrap_or_else(|| if agent.is_acp() { "agy".into() } else { String::new() });
+        .unwrap_or_else(|| match agent.resolved_model() {
+            Some(r) if agent.is_external_agent() => r.name.clone(),
+            _ => String::new(),
+        });
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
@@ -753,8 +758,8 @@ pub async fn run_tui(
                     match res {
                         // An end-of-turn auto-clear/compact leaves a context that was never sent
                         // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
-                        // ACP agents manage their own prompt cache: never arm keepwarm.
-                        Ok(()) if agent.last_input_tokens() > 0 && !agent.is_acp() => {
+                        // External agents manage their own prompt cache: never arm keepwarm.
+                        Ok(()) if agent.last_input_tokens() > 0 && !agent.is_external_agent() => {
                             keepwarm_change = keepwarm.arm()
                         }
                         Ok(()) => keepwarm_change = keepwarm.pause(),
@@ -814,15 +819,19 @@ pub async fn run_tui(
                     let _ = ev_tx.send(ev);
                 }
                 WorkerCmd::SwitchModel { target, effort } => {
-                    let was_acp = agent.is_acp();
+                    let prev_provider = agent.resolved_model().map(|r| r.provider);
                     let has_history = !agent.session().messages().is_empty();
                     let res = async {
                         let resolved = resolve_profile(Some(&target), effort.clone())?;
-                        let switching_into_acp = resolved.provider == ProviderKind::Acp && !was_acp;
-                        // When crossing mid-conversation from an LLM API profile into ACP,
-                        // prepare the concise 3-layer handoff so the fresh ACP session picks up
-                        // seamlessly without dumping raw 200k tool output.
-                        let acp_handoff = if switching_into_acp && has_history && brief_cfg.enabled {
+                        let switching_into_external = matches!(
+                            resolved.provider,
+                            ProviderKind::Acp | ProviderKind::ClaudeCode
+                        ) && prev_provider != Some(resolved.provider);
+                        // When crossing mid-conversation into a different external agent
+                        // backend (LLM -> ACP/Claude Code, or ACP <-> Claude Code), prepare the
+                        // concise 3-layer handoff so its fresh session picks up seamlessly
+                        // without dumping raw 200k tool output.
+                        let acp_handoff = if switching_into_external && has_history && brief_cfg.enabled {
                             let history_written = refresh_history(&agent, &ev_tx);
                             let recent_tail = brief::extract_recent_tail(
                                 &agent.session().timeline(),
