@@ -280,6 +280,12 @@ fn exec_edit(input: &Value, workdir: &Path, physics: &mut PhysicsRuntime) -> Too
     if crate::secrets::is_inside_secrets(&path) {
         return err_exec("refused: cannot edit inside zoe's protected secrets vault");
     }
+    if is_protected_config_file(&path) {
+        return err_exec(
+            "refused: ~/.config/zoe/config.toml is read-only to the agent \
+             (ask the operator to run `/allow <host>` or edit it directly)",
+        );
+    }
 
     // Protect zoe's own snapshot store from accidental Edit tool writes too.
     if let (Ok(store), Some(parent)) = (
@@ -419,6 +425,21 @@ fn detect_image_mime(data: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn is_protected_config_file(path: &Path) -> bool {
+    let Some(cfg) = crate::config::default_config_path() else {
+        return false;
+    };
+    let norm = |p: &Path| -> PathBuf {
+        fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent)
+                .map(|c| c.join(name))
+                .unwrap_or_else(|_| p.to_path_buf()),
+            _ => p.to_path_buf(),
+        })
+    };
+    norm(path) == norm(&cfg)
 }
 
 fn resolve_path(workdir: &Path, raw: &str) -> PathBuf {

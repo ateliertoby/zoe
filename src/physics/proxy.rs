@@ -55,6 +55,30 @@ impl GuardPolicy {
         self.allow_hosts.write().unwrap().extend(fresh);
         allowed
     }
+
+    /// Allow `host` for the remainder of this process without modifying `config.toml`.
+    pub fn allow_session(&self, host: &str) -> bool {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        self.allow_hosts.write().unwrap().insert(key)
+    }
+
+    /// Sorted snapshot of all currently allowed hosts (including any hot-reloaded from config).
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        if let Some(path) = self.config_path.as_deref()
+            && let Ok(cfg) = crate::config::load_file_config(Some(path))
+        {
+            self.allow_hosts
+                .write()
+                .unwrap()
+                .extend(normalize_hosts(&cfg.guard.allow_hosts));
+        }
+        let mut hosts: Vec<String> = self.allow_hosts.read().unwrap().iter().cloned().collect();
+        hosts.sort();
+        hosts
+    }
 }
 
 fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
@@ -182,13 +206,14 @@ impl CertAuthority {
 struct ProxyState {
     ca: Arc<CertAuthority>,
     upstream_tls: Arc<ClientConfig>,
-    policy: GuardPolicy,
+    policy: Arc<GuardPolicy>,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
 pub struct MitmProxy {
     addr: SocketAddr,
     ca_cert_path: PathBuf,
+    policy: Arc<GuardPolicy>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -225,10 +250,11 @@ impl MitmProxy {
             .with_no_client_auth();
         upstream_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
+        let policy = Arc::new(policy);
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
-            policy,
+            policy: Arc::clone(&policy),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -263,6 +289,7 @@ impl MitmProxy {
         Ok(Self {
             addr,
             ca_cert_path,
+            policy,
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -278,6 +305,14 @@ impl MitmProxy {
     pub fn ca_cert_path(&self) -> &Path {
         &self.ca_cert_path
     }
+
+    pub fn allow_session(&self, host: &str) -> bool {
+        self.policy.allow_session(host)
+    }
+
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.policy.allowed_hosts()
+    }
 }
 
 impl Drop for MitmProxy {
@@ -285,6 +320,7 @@ impl Drop for MitmProxy {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        let _ = fs::remove_file(&self.ca_cert_path);
     }
 }
 
