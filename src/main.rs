@@ -196,14 +196,38 @@ fn sessions_dir(workdir: &Path) -> PathBuf {
     workdir.join(".zoe").join("sessions")
 }
 
-/// Build the agent from config + flags. Returns the loaded config for frontend settings.
+/// Build the agent from config + flags. Returns the loaded config and active profile selector
+/// (for TUI header badge and `/effort` re-resolution).
 async fn init_agent(
     workdir: &Path,
     store: &Path,
     flags: &AgentFlags,
     ephemeral_if_new: bool,
-) -> Result<(Agent, FileConfig)> {
+) -> Result<(Agent, FileConfig, Option<String>)> {
     let file_cfg = load_file_config(None)?;
+    let sdir = sessions_dir(workdir);
+    let resumed_session = match flags.resume.as_deref() {
+        Some("latest") => Session::open_latest(&sdir)?,
+        Some(id) => {
+            let p = sdir.join(format!("{id}.jsonl"));
+            Some(Session::open(&p).with_context(|| format!("resume session {id}"))?)
+        }
+        None => None,
+    };
+
+    let cli_profile = flags.model.clone().or_else(|| {
+        flags.provider.and_then(|p| match ProviderKind::from(p) {
+            ProviderKind::Gemini => Some("gemini".to_string()),
+            ProviderKind::Codex => Some("codex".to_string()),
+            ProviderKind::OpenCodeGo => Some("opencode".to_string()),
+            ProviderKind::OpenRouter => Some("openrouter".to_string()),
+            ProviderKind::Acp => Some("agy".to_string()),
+            _ => None,
+        })
+    });
+    let has_cli_model =
+        flags.model.is_some() || flags.provider.is_some() || flags.base_url.is_some();
+
     let overrides = ModelOverrides {
         model: flags.model.clone(),
         provider: flags.provider.map(Into::into),
@@ -211,20 +235,68 @@ async fn init_agent(
         api_key: None,
         reasoning_effort: flags.effort.clone(),
     };
-    let resolved = resolve_model(&file_cfg, &overrides)?;
 
-    let sdir = sessions_dir(workdir);
-    let session = match flags.resume.as_deref() {
-        Some("latest") => match Session::open_latest(&sdir)? {
-            Some(s) => s,
-            None => Session::create(&sdir, workdir, &resolved.model)?,
-        },
-        Some(id) => {
-            let p = sdir.join(format!("{id}.jsonl"));
-            Session::open(&p).with_context(|| format!("resume session {id}"))?
+    let (resolved, active_profile) = if !has_cli_model
+        && let Some(saved) = resumed_session.as_ref().and_then(|s| s.last_model())
+    {
+        let saved_target = saved
+            .profile
+            .clone()
+            .unwrap_or_else(|| saved.model.clone());
+        let effort = flags
+            .effort
+            .clone()
+            .or_else(|| saved.reasoning_effort.clone());
+        match zoe::config::resolve_model_target(&file_cfg, Some(&saved_target), effort) {
+            Ok(r) => {
+                let prof = saved
+                    .profile
+                    .clone()
+                    .unwrap_or_else(|| format!("{}/{}", r.name, r.model));
+                (r, Some(prof))
+            }
+            // Fall back to default config if the previously used profile/key was removed.
+            Err(_) => {
+                let r = resolve_model(&file_cfg, &overrides)?;
+                let prof = Some(r.name.clone());
+                (r, prof)
+            }
+        }
+    } else if flags.model.as_deref().is_some_and(|m| m.contains('/'))
+        && flags.provider.is_none()
+        && flags.base_url.is_none()
+    {
+        let r = zoe::config::resolve_model_target(
+            &file_cfg,
+            flags.model.as_deref(),
+            flags.effort.clone(),
+        )?;
+        (r, cli_profile)
+    } else {
+        let r = resolve_model(&file_cfg, &overrides)?;
+        let prof = cli_profile.or_else(|| Some(r.name.clone()));
+        (r, prof)
+    };
+
+    let session = match resumed_session {
+        Some(mut s) => {
+            if has_cli_model || flags.effort.is_some() {
+                let _ = s.record_model_change(
+                    active_profile.clone(),
+                    resolved.model.clone(),
+                    resolved.reasoning_effort.clone(),
+                );
+            }
+            s
         }
         None if ephemeral_if_new => Session::create_ephemeral(&resolved.model),
-        None => Session::create(&sdir, workdir, &resolved.model)?,
+        None => Session::create_with_model(
+            &sdir,
+            workdir,
+            active_profile.clone(),
+            &resolved.model,
+            resolved.reasoning_effort.clone(),
+        )?,
     };
 
     let physics = PhysicsRuntime::start_with_guard(
@@ -242,7 +314,7 @@ async fn init_agent(
         file_cfg.context.compact_buffer_tokens,
     );
     agent.set_max_tool_rounds(file_cfg.max_tool_rounds);
-    Ok((agent, file_cfg))
+    Ok((agent, file_cfg, active_profile))
 }
 
 async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> Result<()> {
@@ -402,7 +474,7 @@ fn print_diff(eng: &SnapshotEngine, from: Option<usize>, to: Option<usize>, byte
 }
 
 async fn run_chat_plain(workdir: &Path, store: &Path, flags: AgentFlags) -> Result<()> {
-    let (mut agent, _) = init_agent(workdir, store, &flags, false).await?;
+    let (mut agent, _, _) = init_agent(workdir, store, &flags, false).await?;
     eprintln!(
         "\x1b[1mzoe\x1b[0m  model={}  session={}  proxy=127.0.0.1:{}",
         agent.model_name(),
@@ -481,19 +553,7 @@ async fn main() -> Result<()> {
             } else {
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
-                let (agent, file_cfg) = init_agent(&wd, &st, &flags, false).await?;
-                // Active profile for live `/effort` re-resolution: explicit `-m`, else the
-                // built-in preset matching `--provider`, else config default / auto-detect.
-                let profile = flags.model.clone().or_else(|| {
-                    flags.provider.and_then(|p| match ProviderKind::from(p) {
-                        ProviderKind::Gemini => Some("gemini".to_string()),
-                        ProviderKind::Codex => Some("codex".to_string()),
-                        ProviderKind::OpenCodeGo => Some("opencode".to_string()),
-                        ProviderKind::OpenRouter => Some("openrouter".to_string()),
-                        ProviderKind::Acp => Some("agy".to_string()),
-                        _ => None,
-                    })
-                });
+                let (agent, file_cfg, profile) = init_agent(&wd, &st, &flags, false).await?;
                 zoe::tui::run_tui(
                     agent,
                     profile,
@@ -512,7 +572,7 @@ async fn main() -> Result<()> {
                 bail!("prompt cannot be empty");
             }
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let (mut agent, _) = init_agent(&wd, &st, &flags, true).await?;
+            let (mut agent, _, _) = init_agent(&wd, &st, &flags, true).await?;
             run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
         }
         Commands::Auth { action } => match action {

@@ -217,6 +217,12 @@ impl Agent {
             }
             _ => self.backend = Backend::from_resolved(resolved)?,
         }
+        let selector = format!("{}/{}", resolved.name, resolved.model);
+        let _ = self.session.record_model_change(
+            Some(selector),
+            resolved.model.clone(),
+            resolved.reasoning_effort.clone(),
+        );
         self.refresh_prompts();
         Ok(())
     }
