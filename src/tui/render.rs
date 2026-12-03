@@ -1,3 +1,4 @@
+use super::markdown;
 use super::state::{
     AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay,
     compute_input_layout,
@@ -278,17 +279,11 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 }
             }
             Block::Assistant { text } => {
-                for raw_line in text.lines() {
-                    if raw_line.is_empty() {
-                        vlines.push(blank_line());
-                        continue;
-                    }
-                    for wrapped in wrap_text(raw_line, width) {
-                        vlines.push(VisualLine {
-                            line: Line::from(wrapped),
-                            clickable_block: None,
-                        });
-                    }
+                for line in markdown::render_markdown(text, width) {
+                    vlines.push(VisualLine {
+                        line,
+                        clickable_block: None,
+                    });
                 }
             }
             Block::Divider {
