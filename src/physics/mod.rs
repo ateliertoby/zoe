@@ -4,7 +4,7 @@ pub mod snapshot;
 
 use anyhow::Result;
 use proxy::MitmProxy;
-use sandbox::{SandboxBackend, SandboxConfig, build_shell_command};
+use sandbox::{SandboxBackend, SandboxConfig, build_program_command, build_shell_command};
 use snapshot::{Snapshot, SnapshotEngine};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -65,6 +65,10 @@ impl PhysicsRuntime {
         })
     }
 
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
     pub fn snapshots(&self) -> &SnapshotEngine {
         &self.snapshots
     }
@@ -96,6 +100,17 @@ impl PhysicsRuntime {
             ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
             enabled: self.sandbox_enabled,
         }
+    }
+
+    /// Wrap a long-lived child (e.g. an ACP agent) in the same Law 2 sandbox, Law 3 proxy env,
+    /// and API-key scrubbing as agent `Bash` commands, rooted at the workdir with all three
+    /// stdio streams piped.
+    pub fn build_sandboxed_command(&self, program: &str, args: &[String]) -> tokio::process::Command {
+        let (mut cmd, _) = build_program_command(program, args, &self.workdir, &self.sandbox_config());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
     }
 
     /// Run an inspection command (e.g. `git diff`) under the same Law 2 confinement as agent

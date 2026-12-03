@@ -81,6 +81,21 @@ reasoning_effort = "high"
 [models.openrouter]
 provider = "openrouter"
 model = "anthropic/claude-sonnet-4"
+
+# Any ACP v1 stdio agent (the built-in `agy` preset needs no profile).
+[models.myacp]
+provider = "acp"
+command = "agy"                # default; `args` default to the `agy` preset's
+args = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"]
+model = "claude-opus-5-5"
+reasoning_effort = "high"      # sent as the ACP `thought_level` config option
+```
+
+#### ACP agents (Google Antigravity `agy`)
+The built-in `agy` preset runs `agy acp --dangerously-skip-permissions --disable-telemetry` (model `gemini-4-neon`, effort `medium`) as an [ACP v1](https://agentclientprotocol.com) backend; it uses its own login, so no API key is needed. The agent runs its own tools, but the whole process lives inside zoe's Law 2 sandbox and Law 3 proxy, and every turn is captured as a Law 1 snapshot (`/rewind` works). `/model`, `/effort`, `/clear` (handoff into a fresh ACP session), `.zoe/history.md`, and the rolling brief (via a separate LLM profile such as `deepseek`) work as usual. Allow its OAuth/API hosts once:
+```toml
+[guard]
+allow_hosts = ["oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
 ```
 
 ### 4. Run
@@ -88,6 +103,7 @@ model = "anthropic/claude-sonnet-4"
 ./target/release/zoe                       # Launch TUI with default_model
 ./target/release/zoe -m codex              # Launch TUI with Codex subscription
 ./target/release/zoe -m opencode           # Launch TUI with OpenCode Go
+./target/release/zoe -m agy                # Launch TUI with Google Antigravity over ACP
 ./target/release/zoe --resume latest       # Resume latest session
 ./target/release/zoe --plain               # Plain line REPL
 ./target/release/zoe ask "run tests"       # One-shot prompt

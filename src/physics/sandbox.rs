@@ -136,6 +136,16 @@ pub fn proxy_env_vars(proxy_port: u16, ca_cert_path: Option<&Path>) -> Vec<(&'st
 /// - `bwrap` sets `PR_SET_NO_NEW_PRIVS` in kernel: Red Line 2 (blocks sudo/su/setuid forever)
 /// - `--ro-bind <store> <store>`: Red Line 3 (snapshot store mounted read-only at kernel level)
 pub fn linux_bwrap_args(cfg: &SandboxConfig, workdir: &Path, shell_cmd: &str) -> Vec<String> {
+    linux_bwrap_argv(cfg, workdir, "/bin/sh", &["-c".to_string(), shell_cmd.to_string()])
+}
+
+/// [`linux_bwrap_args`] for an arbitrary `program` + `argv` (e.g. a long-lived ACP agent).
+pub fn linux_bwrap_argv(
+    cfg: &SandboxConfig,
+    workdir: &Path,
+    program: &str,
+    argv: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "--dev-bind".to_string(),
         "/".to_string(),
@@ -161,9 +171,8 @@ pub fn linux_bwrap_args(cfg: &SandboxConfig, workdir: &Path, shell_cmd: &str) ->
     args.push("--chdir".to_string());
     args.push(workdir.to_string_lossy().into_owned());
     args.push("--".to_string());
-    args.push("/bin/sh".to_string());
-    args.push("-c".to_string());
-    args.push(shell_cmd.to_string());
+    args.push(program.to_string());
+    args.extend(argv.iter().cloned());
     args
 }
 
@@ -178,37 +187,45 @@ fn find_bwrap() -> Option<PathBuf> {
     None
 }
 
-/// Build a `tokio::process::Command` wrapped in Law 2 confinement + proxy env vars.
+/// Build a `tokio::process::Command` running `/bin/sh -c <shell_cmd>` wrapped in Law 2
+/// confinement + Law 3 proxy env vars.
 pub fn build_shell_command(
     shell_cmd: &str,
     workdir: &Path,
     cfg: &SandboxConfig,
 ) -> (Command, SandboxBackend) {
+    build_program_command("/bin/sh", &["-c".to_string(), shell_cmd.to_string()], workdir, cfg)
+}
+
+/// Build a `tokio::process::Command` running `program args...` (resolved via `PATH`) wrapped
+/// in Law 2 confinement + Law 3 proxy env vars, with host API keys scrubbed.
+pub fn build_program_command(
+    program: &str,
+    args: &[String],
+    workdir: &Path,
+    cfg: &SandboxConfig,
+) -> (Command, SandboxBackend) {
     let (mut cmd, backend) = if !cfg.enabled {
-        let mut c = Command::new("/bin/sh");
-        c.arg("-c").arg(shell_cmd);
+        let mut c = Command::new(program);
+        c.args(args);
         (c, SandboxBackend::Disabled)
     } else if cfg!(target_os = "macos") {
         let profile = macos_seatbelt_profile(cfg);
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p")
-            .arg(profile)
-            .arg("/bin/sh")
-            .arg("-c")
-            .arg(shell_cmd);
+        c.arg("-p").arg(profile).arg(program).args(args);
         (c, SandboxBackend::MacOsSeatbelt)
     } else {
         #[cfg(target_os = "linux")]
         {
             if let Some(bwrap) = find_bwrap() {
                 let mut c = Command::new(bwrap);
-                c.args(linux_bwrap_args(cfg, workdir, shell_cmd));
+                c.args(linux_bwrap_argv(cfg, workdir, program, args));
                 (c, SandboxBackend::LinuxBubblewrap)
             } else {
                 // Fallback without bwrap: irreversibly set PR_SET_NO_NEW_PRIVS in child kernel state
                 // so sudo/su/setuid privilege escalation is still impossible.
-                let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg(shell_cmd);
+                let mut c = Command::new(program);
+                c.args(args);
                 unsafe {
                     c.pre_exec(|| {
                         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -222,8 +239,8 @@ pub fn build_shell_command(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(shell_cmd);
+            let mut c = Command::new(program);
+            c.args(args);
             (c, SandboxBackend::UnsupportedOs)
         }
     };
@@ -279,6 +296,51 @@ mod tests {
         assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/var/zoe-store", "/var/zoe-store"]));
         assert!(args.windows(2).any(|w| w == ["--tmpfs", "/home/u/.config/zoe/secrets"]));
+    }
+
+    #[test]
+    fn program_command_wraps_argv_sets_proxy_env_and_scrubs_secrets() {
+        let cfg = SandboxConfig {
+            protected_write_paths: vec![PathBuf::from("/tmp/zoe-store-test")],
+            protected_secret_paths: Vec::new(),
+            proxy_port: Some(4321),
+            ca_cert_path: Some(PathBuf::from("/tmp/zoe-ca.pem")),
+            enabled: true,
+        };
+        let argv = vec!["acp".to_string(), "--disable-telemetry".to_string()];
+        let (cmd, backend) = build_program_command("agy", &argv, Path::new("/tmp"), &cfg);
+        let std_cmd = cmd.as_std();
+        let args: Vec<String> =
+            std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.ends_with(&["agy".into(), "acp".into(), "--disable-telemetry".into()]), "{args:?}");
+        if backend == SandboxBackend::MacOsSeatbelt {
+            assert_eq!(std_cmd.get_program(), "/usr/bin/sandbox-exec");
+            assert_eq!(args[0], "-p");
+            assert!(args[1].starts_with("(version 1)\n(allow default)"));
+        }
+        assert_eq!(std_cmd.get_current_dir(), Some(Path::new("/tmp")));
+
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        let get = |k: &str| envs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("HTTPS_PROXY"), Some(Some("http://127.0.0.1:4321".into())));
+        assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(Some("/tmp/zoe-ca.pem".into())));
+        for secret in crate::secrets::SCRUBBED_ENV_VARS {
+            assert_eq!(get(secret), Some(None), "{secret} must be removed");
+        }
+
+        let (cmd, backend) = build_program_command(
+            "agy",
+            &argv,
+            Path::new("/tmp"),
+            &SandboxConfig { enabled: false, ..cfg },
+        );
+        assert_eq!(backend, SandboxBackend::Disabled);
+        assert_eq!(cmd.as_std().get_program(), "agy");
     }
 
     #[test]

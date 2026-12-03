@@ -11,7 +11,6 @@ use zoe::physics::PhysicsRuntime;
 use zoe::physics::proxy::MitmProxy;
 use zoe::physics::sandbox::{SandboxConfig, build_shell_command};
 use zoe::physics::snapshot::{DiffContent, SnapshotEngine};
-use zoe::provider::build_provider;
 use zoe::session::Session;
 
 #[derive(Parser)]
@@ -45,6 +44,8 @@ enum CliProvider {
     OpencodeGo,
     Openrouter,
     Codex,
+    /// Agent Client Protocol stdio agent (defaults to the `agy` preset).
+    Acp,
 }
 
 impl From<CliProvider> for ProviderKind {
@@ -56,6 +57,7 @@ impl From<CliProvider> for ProviderKind {
             CliProvider::OpencodeGo => ProviderKind::OpenCodeGo,
             CliProvider::Openrouter => ProviderKind::OpenRouter,
             CliProvider::Codex => ProviderKind::Codex,
+            CliProvider::Acp => ProviderKind::Acp,
         }
     }
 }
@@ -65,7 +67,7 @@ struct AgentFlags {
     /// Model profile name from ~/.config/zoe/config.toml or raw model id
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// Override provider kind (gemini | opencode-go | codex | openrouter | openai | anthropic)
+    /// Override provider kind (gemini | opencode-go | codex | openrouter | openai | anthropic | acp)
     #[arg(long, value_enum)]
     provider: Option<CliProvider>,
     /// Override API base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:1234/v1)
@@ -205,7 +207,6 @@ async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<
         reasoning_effort: flags.effort.clone(),
     };
     let resolved = resolve_model(&file_cfg, &overrides)?;
-    let provider = build_provider(&resolved)?;
 
     let sdir = sessions_dir(workdir);
     let session = match flags.resume.as_deref() {
@@ -229,7 +230,7 @@ async fn init_agent(workdir: &Path, store: &Path, flags: &AgentFlags) -> Result<
     )
     .await?;
 
-    let mut agent = Agent::new(workdir.to_path_buf(), provider, session, physics);
+    let mut agent = Agent::new_from_resolved(workdir.to_path_buf(), &resolved, session, physics)?;
     agent.set_context_limits(
         file_cfg.context.compact_at_tokens,
         file_cfg.context.compact_buffer_tokens,
@@ -482,6 +483,7 @@ async fn main() -> Result<()> {
                         ProviderKind::Codex => Some("codex".to_string()),
                         ProviderKind::OpenCodeGo => Some("opencode".to_string()),
                         ProviderKind::OpenRouter => Some("openrouter".to_string()),
+                        ProviderKind::Acp => Some("agy".to_string()),
                         _ => None,
                     })
                 });

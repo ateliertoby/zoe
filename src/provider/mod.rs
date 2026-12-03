@@ -81,6 +81,12 @@ pub fn build_provider(resolved: &ResolvedModel) -> Result<Box<dyn LlmProvider>> 
             resolved.clone(),
         ))),
         ProviderKind::Codex => Ok(Box::new(codex::CodexProvider::new(resolved.clone())?)),
+        ProviderKind::Acp => anyhow::bail!(
+            "profile `{}` is an ACP agent backend (`{}`): it runs interactive turns only and \
+             cannot serve one-shot requests (review, brief); pick an LLM profile instead",
+            resolved.name,
+            resolved.command.as_deref().unwrap_or("agy"),
+        ),
     }
 }
 
