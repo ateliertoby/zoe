@@ -129,6 +129,17 @@ struct Boundary {
     summary: Option<String>,
 }
 
+/// Last active track/model/effort recorded in a session so `--resume` restores the same
+/// backend without requiring the operator to re-run `/model` or `/effort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModelState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEntry {
@@ -136,7 +147,19 @@ pub enum SessionEntry {
         id: String,
         workdir: PathBuf,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
         created_unix_ms: u64,
+    },
+    ModelChange {
+        ts_unix_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
     },
     Message {
         ts_unix_ms: u64,
@@ -175,24 +198,43 @@ pub struct Session {
     path: PathBuf,
     messages: Vec<Message>,
     boundaries: Vec<Boundary>,
+    last_model: Option<SessionModelState>,
 }
 
 impl Session {
     pub fn create(sessions_dir: &Path, workdir: &Path, model: &str) -> Result<Self> {
+        Self::create_with_model(sessions_dir, workdir, None, model, None)
+    }
+
+    pub fn create_with_model(
+        sessions_dir: &Path,
+        workdir: &Path,
+        profile: Option<String>,
+        model: &str,
+        reasoning_effort: Option<String>,
+    ) -> Result<Self> {
         fs::create_dir_all(sessions_dir)?;
         let now = now_unix_ms();
         let id = format!("s-{now}-{}", std::process::id());
         let path = sessions_dir.join(format!("{id}.jsonl"));
+        let last_model = Some(SessionModelState {
+            profile: profile.clone(),
+            model: model.to_string(),
+            reasoning_effort: reasoning_effort.clone(),
+        });
         let session = Self {
             id: id.clone(),
             path,
             messages: Vec::new(),
             boundaries: Vec::new(),
+            last_model,
         };
         session.append_entry(&SessionEntry::Meta {
             id,
             workdir: workdir.to_path_buf(),
             model: model.to_string(),
+            profile,
+            reasoning_effort,
             created_unix_ms: now,
         })?;
         Ok(session)
@@ -202,12 +244,16 @@ impl Session {
     /// invocations so throwaway CLI prompts never hijack `--resume latest`).
     pub fn create_ephemeral(model: &str) -> Self {
         let now = now_unix_ms();
-        let _ = model;
         Self {
             id: format!("ephemeral-{now}-{}", std::process::id()),
             path: PathBuf::new(),
             messages: Vec::new(),
             boundaries: Vec::new(),
+            last_model: Some(SessionModelState {
+                profile: None,
+                model: model.to_string(),
+                reasoning_effort: None,
+            }),
         }
     }
 
@@ -223,6 +269,7 @@ impl Session {
             .into_owned();
         let mut messages = Vec::new();
         let mut boundaries = Vec::new();
+        let mut last_model = None;
 
         for line in reader.lines() {
             let line = line?;
@@ -232,7 +279,34 @@ impl Session {
             let entry: SessionEntry = serde_json::from_str(&line)
                 .with_context(|| format!("parse session line in {}", path.display()))?;
             match entry {
-                SessionEntry::Meta { id: meta_id, .. } => id = meta_id,
+                SessionEntry::Meta {
+                    id: meta_id,
+                    model,
+                    profile,
+                    reasoning_effort,
+                    ..
+                } => {
+                    id = meta_id;
+                    if !model.is_empty() || profile.is_some() {
+                        last_model = Some(SessionModelState {
+                            profile,
+                            model,
+                            reasoning_effort,
+                        });
+                    }
+                }
+                SessionEntry::ModelChange {
+                    profile,
+                    model,
+                    reasoning_effort,
+                    ..
+                } => {
+                    last_model = Some(SessionModelState {
+                        profile,
+                        model,
+                        reasoning_effort,
+                    });
+                }
                 SessionEntry::Message { message, .. } => messages.push(message),
                 SessionEntry::Rewind { keep_messages, .. } => {
                     messages.truncate(keep_messages);
@@ -253,7 +327,33 @@ impl Session {
             path,
             messages,
             boundaries,
+            last_model,
         })
+    }
+
+    pub fn last_model(&self) -> Option<&SessionModelState> {
+        self.last_model.as_ref()
+    }
+
+    pub fn record_model_change(
+        &mut self,
+        profile: Option<String>,
+        model: String,
+        reasoning_effort: Option<String>,
+    ) -> Result<()> {
+        let state = SessionModelState {
+            profile: profile.clone(),
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+        };
+        self.append_entry(&SessionEntry::ModelChange {
+            ts_unix_ms: now_unix_ms(),
+            profile,
+            model,
+            reasoning_effort,
+        })?;
+        self.last_model = Some(state);
+        Ok(())
     }
 
     pub fn open_latest(sessions_dir: &Path) -> Result<Option<Self>> {
@@ -311,6 +411,7 @@ impl Session {
                             model = m;
                             created_unix_ms = ts;
                         }
+                        SessionEntry::ModelChange { model: m, .. } => model = m,
                         SessionEntry::Message { message, .. } => msgs.push(message),
                         SessionEntry::Rewind { keep_messages, .. } => msgs.truncate(keep_messages),
                         SessionEntry::ContextBoundary { .. } => {}
@@ -641,5 +742,67 @@ mod tests {
         s.push_boundary(BoundaryKind::Clear, Some("brief".into())).unwrap();
         assert_eq!(s.messages().len(), 2);
         assert_eq!(s.context_messages().len(), 1);
+    }
+
+    #[test]
+    fn model_state_persists_across_switches_and_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let sdir = tmp.path().join("sessions");
+        let mut s = Session::create_with_model(
+            &sdir,
+            tmp.path(),
+            Some("gemini".into()),
+            "gemini-4-neon",
+            Some("medium".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            s.last_model(),
+            Some(&SessionModelState {
+                profile: Some("gemini".into()),
+                model: "gemini-4-neon".into(),
+                reasoning_effort: Some("medium".into()),
+            })
+        );
+
+        s.record_model_change(
+            Some("agy/claude-opus-5-5".into()),
+            "claude-opus-5-5".into(),
+            Some("high".into()),
+        )
+        .unwrap();
+
+        let reopened = Session::open(s.path()).unwrap();
+        assert_eq!(
+            reopened.last_model(),
+            Some(&SessionModelState {
+                profile: Some("agy/claude-opus-5-5".into()),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some("high".into()),
+            })
+        );
+
+        let list = Session::list(&sdir).unwrap();
+        assert_eq!(list[0].model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn legacy_meta_without_profile_still_loads_model_state() {
+        let tmp = TempDir::new().unwrap();
+        let legacy = tmp.path().join("legacy.jsonl");
+        std::fs::write(
+            &legacy,
+            "{\"kind\":\"meta\",\"id\":\"legacy\",\"workdir\":\"/tmp\",\"model\":\"gpt-6.2-sol\",\"created_unix_ms\":1}\n",
+        )
+        .unwrap();
+        let opened = Session::open(&legacy).unwrap();
+        assert_eq!(
+            opened.last_model(),
+            Some(&SessionModelState {
+                profile: None,
+                model: "gpt-6.2-sol".into(),
+                reasoning_effort: None,
+            })
+        );
     }
 }
