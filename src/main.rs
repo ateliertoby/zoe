@@ -177,6 +177,15 @@ enum Commands {
         /// Snapshot step number to restore
         step: usize,
     },
+    /// Run an independent tool-free code review (uses zoe's local bridge when sandboxed)
+    Review {
+        /// Reviewer profile from ~/.config/zoe/config.toml (default: `sol` if configured, else `codex`)
+        #[arg(short = 'p', long)]
+        profile: Option<String>,
+        /// Optional spec, invariants, or focus notes passed alongside the diff
+        #[arg(short = 'c', long)]
+        context: Option<String>,
+    },
     /// Run live verification of all 3 physics laws on this machine
     Verify,
 }
@@ -776,12 +785,108 @@ async fn main() -> Result<()> {
                 rep.target_step, rep.restored, rep.removed, rep.duration_ms
             );
         }
+        Commands::Review { profile, context } => {
+            let wd = match cli.workdir {
+                Some(p) => std::fs::canonicalize(&p)
+                    .with_context(|| format!("invalid workdir {}", p.display()))?,
+                None => std::env::current_dir()?,
+            };
+            run_review_cli(&wd, profile.as_deref(), context.as_deref()).await?;
+        }
         Commands::Verify => {
             run_live_verify().await?;
         }
     }
 
     Ok(())
+}
+
+async fn run_review_cli(
+    workdir: &Path,
+    profile: Option<&str>,
+    context: Option<&str>,
+) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+
+    let payload = if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        collect_git_diff_local(workdir)?
+    };
+    if payload.trim().is_empty() {
+        bail!("nothing to review (working tree clean and stdin empty)");
+    }
+
+    let (reviewer, review) = match (
+        std::env::var("ZOE_PROXY_PORT").ok(),
+        std::env::var("ZOE_BRIDGE_TOKEN").ok(),
+    ) {
+        (Some(port), Some(token)) if !port.is_empty() && !token.is_empty() => {
+            let url = format!(
+                "http://127.0.0.1:{port}{}",
+                zoe::physics::proxy::REVIEW_BRIDGE_PATH
+            );
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?;
+            let body = serde_json::json!({
+                "profile": profile,
+                "context": context,
+                "payload": payload,
+            });
+            let resp = client
+                .post(&url)
+                .header(zoe::physics::proxy::BRIDGE_TOKEN_HEADER, token)
+                .json(&body)
+                .send()
+                .await
+                .with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                bail!("review bridge failed ({status}): {}", err_text.trim());
+            }
+            let parsed: serde_json::Value = resp.json().await?;
+            let reviewer = parsed
+                .get("reviewer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("reviewer")
+                .to_string();
+            let review = parsed
+                .get("review")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (reviewer, review)
+        }
+        _ => zoe::agent::run_configured_review(profile, &payload, context).await?,
+    };
+
+    println!("[review via {reviewer}]\n{review}");
+    Ok(())
+}
+
+fn collect_git_diff_local(workdir: &Path) -> Result<String> {
+    let run_git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workdir)
+            .output()
+            .with_context(|| format!("run git {}", args.join(" ")))?;
+        if !out.status.success() {
+            return Ok(String::new());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let diff = run_git(&["diff", "HEAD"])?;
+    if !diff.trim().is_empty() {
+        return Ok(diff);
+    }
+    let show = run_git(&["show", "HEAD", "--stat", "-p"])?;
+    Ok(show)
 }
 
 fn read_secret_no_echo(prompt: &str) -> Result<String> {
@@ -873,6 +978,7 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
         protected_secret_paths: vec![secrets_tmp.to_path_buf()],
         proxy_port: Some(proxy.port()),
         ca_cert_path: Some(ca_path),
+        bridge_token: None,
         enabled: true,
     };
 

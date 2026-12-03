@@ -13,6 +13,8 @@ pub struct SandboxConfig {
     pub proxy_port: Option<u16>,
     /// Path to zoe's ephemeral public CA certificate PEM (injected via env vars only).
     pub ca_cert_path: Option<PathBuf>,
+    /// Per-process shared secret for localhost `/__zoe/review` bridge calls.
+    pub bridge_token: Option<String>,
     /// Whether OS-level confinement is active.
     pub enabled: bool,
 }
@@ -24,6 +26,7 @@ impl Default for SandboxConfig {
             protected_secret_paths: Vec::new(),
             proxy_port: None,
             ca_cert_path: None,
+            bridge_token: None,
             enabled: true,
         }
     }
@@ -255,6 +258,9 @@ pub fn build_program_command(
             cmd.env(k, v);
         }
     }
+    if let Some(tok) = &cfg.bridge_token {
+        cmd.env("ZOE_BRIDGE_TOKEN", tok);
+    }
     (cmd, backend)
 }
 
@@ -269,6 +275,7 @@ mod tests {
             protected_secret_paths: vec![PathBuf::from("/tmp/zoe-secrets-test")],
             proxy_port: Some(18080),
             ca_cert_path: Some(PathBuf::from("/tmp/zoe-ca.pem")),
+            bridge_token: None,
             enabled: true,
         };
         let profile = macos_seatbelt_profile(&cfg);
@@ -289,6 +296,7 @@ mod tests {
             protected_secret_paths: vec![PathBuf::from("/home/u/.config/zoe/secrets")],
             proxy_port: Some(18080),
             ca_cert_path: None,
+            bridge_token: None,
             enabled: true,
         };
         let args = linux_bwrap_args(&cfg, Path::new("/work"), "echo hi");
@@ -306,6 +314,7 @@ mod tests {
             protected_secret_paths: Vec::new(),
             proxy_port: Some(4321),
             ca_cert_path: Some(PathBuf::from("/tmp/zoe-ca.pem")),
+            bridge_token: Some("tok123".into()),
             enabled: true,
         };
         let argv = vec!["acp".to_string(), "--disable-telemetry".to_string()];
