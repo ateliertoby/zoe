@@ -387,8 +387,18 @@ fn splice_guard_allow_hosts(raw: &str, assignment: &str) -> String {
 
 /// Resolve a model from: CLI overrides -> named profile in `config.toml` -> secrets vault / env auto-detect.
 pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedModel> {
-    // 1. Check if requested name (or default_model) matches a profile in config.toml
-    let requested_name = ov.model.as_deref().or(cfg.default_model.as_deref());
+    // 1. Check if requested name (or default_model) matches a profile in config.toml.
+    //    When the caller explicitly forced a provider or base_url without naming a model
+    //    (e.g. built-in presets like `agy` via `overrides_for_profile`, or `--provider acp`),
+    //    never fall back to `cfg.default_model`, otherwise that unrelated profile's name,
+    //    model id, and settings would bleed into the requested provider.
+    let requested_name = if ov.model.is_some() {
+        ov.model.as_deref()
+    } else if ov.provider.is_none() && ov.base_url.is_none() {
+        cfg.default_model.as_deref()
+    } else {
+        None
+    };
 
     // A built-in preset name (`-m agy`, `default_model = "codex"`) selects its provider with
     // the preset's default model unless a configured profile of the same name shadows it.
@@ -557,7 +567,9 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
     };
 
     Ok(ResolvedModel {
-        name: preset.map(str::to_string).unwrap_or_else(|| model.clone()),
+        name: preset
+            .map(str::to_string)
+            .unwrap_or_else(|| default_track_name(provider).to_string()),
         provider,
         model,
         base_url,
@@ -575,6 +587,19 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         command,
         args,
     })
+}
+
+/// Canonical track/preset name for a provider when no named profile was matched.
+fn default_track_name(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::Acp => "agy",
+        ProviderKind::Gemini => "gemini",
+        ProviderKind::Codex => "codex",
+        ProviderKind::OpenCodeGo => "opencode",
+        ProviderKind::OpenRouter => "openrouter",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::OpenAi => "openai",
+    }
 }
 
 /// Codex (OAuth file) and ACP agents (own login) need no API key.
@@ -1126,6 +1151,26 @@ model = "claude-opus-5-5"
         assert_eq!(r.name, "agy");
         assert_eq!(r.model, "claude-opus-5-5");
         assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(r.command.as_deref(), Some("agy"));
+    }
+
+    #[test]
+    fn switching_to_builtin_preset_does_not_inherit_default_profile() {
+        let toml_str = r#"
+default_model = "gemini"
+
+[models.gemini]
+provider = "gemini"
+model = "gemini-custom-id"
+api_key = "k-test"
+reasoning_effort = "low"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let r = resolve_model_target(&cfg, Some("agy"), None).unwrap();
+        assert_eq!(r.provider, ProviderKind::Acp);
+        assert_eq!(r.name, "agy");
+        assert_eq!(r.model, "gemini-4-neon");
+        assert_eq!(r.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r.command.as_deref(), Some("agy"));
     }
 }
