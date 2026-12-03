@@ -25,6 +25,7 @@ const TOOL_OUTPUT_MAX_CHARS: usize = 2000;
 /// Outcome of one `session/prompt` turn.
 #[derive(Debug, Default)]
 pub struct AcpTurnResult {
+    pub thinking: String,
     pub text: String,
     pub tool_calls: Vec<AcpToolCall>,
     pub usage: Option<Usage>,
@@ -32,6 +33,7 @@ pub struct AcpTurnResult {
     pub context_used: Option<u64>,
     pub context_size: Option<u64>,
     pub stop_reason: Option<String>,
+    last_was_thought: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,16 +94,26 @@ impl AcpTurnResult {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_thought_chunk" => {
                 if let Some(t) = text() {
+                    if !self.thinking.is_empty()
+                        && !self.last_was_thought
+                        && !self.thinking.ends_with('\n')
+                    {
+                        self.thinking.push_str("\n\n");
+                    }
+                    self.thinking.push_str(&t);
+                    self.last_was_thought = true;
                     let _ = events.send(AgentEvent::ThinkingDelta(t));
                 }
             }
             "agent_message_chunk" => {
                 if let Some(t) = text() {
+                    self.last_was_thought = false;
                     self.text.push_str(&t);
                     let _ = events.send(AgentEvent::TextDelta(t));
                 }
             }
             kind @ ("tool_call" | "tool_call_update") => {
+                self.last_was_thought = false;
                 let id = update["toolCallId"].as_str().unwrap_or_default().to_string();
                 let idx = match self.tool_calls.iter().position(|t| t.id == id) {
                     Some(i) => i,
@@ -755,6 +767,7 @@ pub(crate) mod tests {
                 },
             ]
         );
+        assert_eq!(turn.thinking, "hmm");
         assert_eq!(turn.transcript(), "Hello world\n\n[ACP tool calls]\n- Run ls (completed)\n- Edit b.rs (failed)");
 
         let events = drain(&mut rx);

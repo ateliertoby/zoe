@@ -840,6 +840,13 @@ impl Agent {
         };
 
         let mut blocks = Vec::new();
+        let thinking = turn.thinking.trim();
+        if !thinking.is_empty() {
+            blocks.push(ContentBlock::Thinking {
+                text: thinking.to_string(),
+                signature: None,
+            });
+        }
         for t in &turn.tool_calls {
             blocks.push(ContentBlock::AcpTool {
                 id: t.id.clone(),
@@ -1703,6 +1710,10 @@ mod tests {
         assert_eq!(ctx.len(), 3);
         assert_eq!(ctx[1].text_summary(), "build it");
         assert_eq!(ctx[2].text_summary(), "Hello world");
+        assert!(ctx[2].content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking { text, signature: None } if text == "hmm"
+        )));
         assert!(ctx[2].content.iter().any(|b| matches!(
             b,
             ContentBlock::AcpTool { name, summary, is_error: false, .. }
