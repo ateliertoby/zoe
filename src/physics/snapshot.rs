@@ -200,6 +200,16 @@ impl SnapshotEngine {
         let step = self.timeline.snapshots.len();
         let prev_entries = parent_idx.map(|i| &self.timeline.snapshots[i].entries);
 
+        // If a previous run was interrupted (e.g. Ctrl+C) while capturing this
+        // uncommitted step, remove its partial blob tree so `clonefile(2)` never
+        // fails with EEXIST on retry.
+        let step_blob_dir = self.store_dir.join("blobs").join(step.to_string());
+        if step_blob_dir.exists() {
+            fs::remove_dir_all(&step_blob_dir).with_context(|| {
+                format!("clean partial snapshot dir {}", step_blob_dir.display())
+            })?;
+        }
+
         let mut entries = BTreeMap::new();
         let mut diff = StepDiff::default();
 
@@ -800,5 +810,41 @@ mod tests {
         fs::write(&src, b"hello apfs").unwrap();
         let backend = clone_file(&src, &dst).unwrap();
         assert_eq!(backend, CloneBackend::ApfsCow);
+    }
+
+    #[test]
+    fn recovers_from_interrupted_partial_step_blobs() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(work.join("sub")).unwrap();
+        fs::write(work.join("sub/file.txt"), "v1\n").unwrap();
+
+        // Simulate an interrupted baseline capture: blobs/0 already has files,
+        // but timeline.json was never written.
+        let partial0 = store.join("blobs/0/sub");
+        fs::create_dir_all(&partial0).unwrap();
+        fs::write(partial0.join("file.txt"), "stale\n").unwrap();
+
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(eng.timeline().snapshots.len(), 1);
+        assert_eq!(
+            fs::read_to_string(store.join("blobs/0/sub/file.txt")).unwrap(),
+            "v1\n"
+        );
+
+        // Simulate an interrupted step 1 capture: blobs/1 has stale files while
+        // timeline still only has step 0.
+        let partial1 = store.join("blobs/1/sub");
+        fs::create_dir_all(&partial1).unwrap();
+        fs::write(partial1.join("file.txt"), "stale-1\n").unwrap();
+
+        fs::write(work.join("sub/file.txt"), "v2\n").unwrap();
+        let snap1 = eng.capture("step 1").unwrap();
+        assert_eq!(snap1.step, 1);
+        assert_eq!(
+            fs::read_to_string(store.join("blobs/1/sub/file.txt")).unwrap(),
+            "v2\n"
+        );
     }
 }
