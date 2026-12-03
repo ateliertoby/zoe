@@ -665,7 +665,8 @@ fn build_system_prompt(
          - Bash: primary tool for shell commands, git, builds, tests, search (`rg`, `fd`, `git ls-files`).\n\
          - Read: read text files with line numbers.\n\
          - Edit: surgically edit files (or pass empty old_string to create/overwrite).\n\
-         - View: inspect images (PNG, JPEG, GIF, WebP).\n\n\
+         - View: inspect images (PNG, JPEG, GIF, WebP).\n\
+         - Web: search the web (Brave/Tavily/Gemini grounding) or read a URL as clean Markdown (Jina Reader).\n\n\
          Safety net:\n\
          - Every Bash command and Edit is automatically snapshotted on disk (CoW) so local changes are always reversible.\n\
          - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) fail fast with 403 unless the host is in the operator's `[guard].allow_hosts`; if one is blocked, report it to the operator instead of retrying or working around it.\n\

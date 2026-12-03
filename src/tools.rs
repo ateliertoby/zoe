@@ -20,7 +20,7 @@ pub struct ToolExecution {
     pub extra_blocks: Vec<ContentBlock>,
 }
 
-/// The 4 minimal tools: Bash (primary), Read, Edit (also creates files), View (media).
+/// The 5 minimal tools: Bash (primary), Read, Edit (also creates files), View (media), Web.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -73,6 +73,19 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
+        ToolDefinition {
+            name: "Web".into(),
+            description: "Read-only web access. Pass `query` to search the web (Brave/Tavily/Gemini grounding), or `url` to read a public page as clean Markdown (Jina Reader). Exactly one of query/url.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Web search query" },
+                    "url": { "type": "string", "description": "Public http(s) URL to read as Markdown" },
+                    "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "gemini"], "description": "Search backend for `query` (default auto: brave -> tavily -> gemini)" },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Number of search results (default 5)" }
+                }
+            }),
+        },
     ]
 }
 
@@ -87,6 +100,17 @@ pub fn summarize_call(name: &str, input: &Value) -> String {
         "Read" | "Edit" | "View" => {
             let p = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
             truncate_chars(p, 80)
+        }
+        "Web" => {
+            let field = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !field("url").is_empty() {
+                return truncate_chars(&format!("fetch: {}", field("url")), 80);
+            }
+            let line = match field("provider") {
+                "" | "auto" => format!("search: {}", field("query")),
+                p => format!("search: {} [{p}]", field("query")),
+            };
+            truncate_chars(&line, 80)
         }
         _ => truncate_chars(&input.to_string(), 80),
     }
@@ -103,8 +127,9 @@ pub async fn execute_tool(
         "Read" => exec_read(input, workdir),
         "Edit" => exec_edit(input, workdir, physics),
         "View" => exec_view(input, workdir),
+        "Web" => exec_web(input).await,
         other => ToolExecution {
-            content: format!("Unknown tool: {other}. Available tools: Bash, Read, Edit, View."),
+            content: format!("Unknown tool: {other}. Available tools: Bash, Read, Edit, View, Web."),
             is_error: true,
             snapshot_step: None,
             diff_summary: None,
@@ -172,6 +197,15 @@ async fn exec_bash(input: &Value, physics: &mut PhysicsRuntime) -> ToolExecution
                 extra_blocks: Vec::new(),
             }
         }
+    }
+}
+
+/// Runs in the main process (outside the sandbox) so search/reader keys never reach Bash.
+async fn exec_web(input: &Value) -> ToolExecution {
+    let cfg = crate::config::load_file_config(None).map(|c| c.web).unwrap_or_default();
+    match crate::web::execute(input, &cfg).await {
+        Ok(text) => ok_exec(text),
+        Err(e) => err_exec(e),
     }
 }
 
@@ -478,5 +512,19 @@ mod tests {
         assert!(!v.is_error);
         assert_eq!(v.extra_blocks.len(), 1);
         assert!(matches!(&v.extra_blocks[0], ContentBlock::Image { media_type, .. } if media_type == "image/png"));
+    }
+
+    #[test]
+    fn summarize_web_search_and_fetch() {
+        assert_eq!(summarize_call("Web", &json!({"query": "rust 2024"})), "search: rust 2024");
+        assert_eq!(
+            summarize_call("Web", &json!({"query": "rust", "provider": "tavily"})),
+            "search: rust [tavily]"
+        );
+        assert_eq!(
+            summarize_call("Web", &json!({"url": "https://example.com/a"})),
+            "fetch: https://example.com/a"
+        );
+        assert!(tool_definitions().iter().any(|t| t.name == "Web"));
     }
 }

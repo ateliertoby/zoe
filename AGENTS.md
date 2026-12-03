@@ -2,7 +2,7 @@
 
 ## Architecture Boundaries
 - Keep `zoe` a single, self-contained Rust package with zero external workspace dependencies.
-- Keep the tool surface strictly minimal: `Bash`, `Read`, `Edit`, `View`. Do not add redundant single-purpose tools.
+- Keep the tool surface strictly minimal: `Bash`, `Read`, `Edit`, `View`, `Web`. Do not add redundant single-purpose tools.
 - Enforce safety through the three OS physics laws (CoW disk snapshots, allow-default process sandbox with five red lines, and local MITM network guard) rather than command allowlists.
 - Keep the system prompt lean; never add hidden auto-memory or implicit hook injection.
 
