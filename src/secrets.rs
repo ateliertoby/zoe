@@ -15,6 +15,9 @@ pub const SCRUBBED_ENV_VARS: &[&str] = &[
     "DEEPSEEK_API_KEY",
     "ANTHROPIC_API_KEY",
     "ZOE_API_KEY",
+    "BRAVE_API_KEY",
+    "TAVILY_API_KEY",
+    "JINA_API_KEY",
 ];
 
 /// Base zoe config directory (`$ZOE_CONFIG_DIR`, `$XDG_CONFIG_HOME/zoe`, or `~/.config/zoe`).

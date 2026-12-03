@@ -138,6 +138,28 @@ impl BriefConfig {
     }
 }
 
+/// Read-only `Web` tool tuning (`[web]`). Keys come from the vault / env, never from here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Max characters returned from a page fetch.
+    pub fetch_cap: usize,
+    /// Per-request HTTP timeout in seconds.
+    pub timeout_secs: u64,
+    /// Gemini model used for Google Search grounding.
+    pub gemini_model: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            fetch_cap: 16_000,
+            timeout_secs: 20,
+            gemini_model: "gemini-2.5-flash".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     #[serde(default)]
@@ -150,6 +172,8 @@ pub struct FileConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub brief: BriefConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -727,6 +751,20 @@ api_key = "k"
         .unwrap();
         assert_eq!(explicit.brief.resolve_profile(&explicit).as_deref(), Some("gemini"));
         assert!(explicit.brief.enabled);
+    }
+
+    #[test]
+    fn web_defaults_and_overrides() {
+        let cfg = FileConfig::default();
+        assert_eq!(cfg.web.fetch_cap, 16_000);
+        assert_eq!(cfg.web.timeout_secs, 20);
+        assert_eq!(cfg.web.gemini_model, "gemini-2.5-flash");
+
+        let parsed: FileConfig =
+            toml::from_str("[web]\nfetch_cap = 4000\ngemini_model = \"gemini-x\"\n").unwrap();
+        assert_eq!(parsed.web.fetch_cap, 4000);
+        assert_eq!(parsed.web.timeout_secs, 20);
+        assert_eq!(parsed.web.gemini_model, "gemini-x");
     }
 
     #[test]

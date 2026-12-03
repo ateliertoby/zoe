@@ -4,7 +4,7 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
 
 ## Philosophy
 
-1. **Minimal tools**: `Bash` is the primary tool. Only add a dedicated tool when Bash cannot do it (`View` for images/media) or is significantly better (`Read` / `Edit`).
+1. **Minimal tools**: `Bash` is the primary tool. Only add a dedicated tool when Bash cannot do it (`View` for images/media; `Web` for keyed search, so API keys stay out of the sandbox) or is significantly better (`Read` / `Edit`).
 2. **Trust the agent, catch the physics**: Don't block local work. Separate everything into:
    - **Reversible** (local disk) → instant OS-native Copy-on-Write snapshots & per-command text/byte diffs.
    - **Irreversible** (external network writes / privilege escalation / killing host processes / leaking credentials) → enforced at the OS & proxy boundary.
@@ -34,9 +34,13 @@ cargo build --release
 ./target/release/zoe auth set gemini       # Hidden prompt -> ~/.config/zoe/secrets/gemini.key (0600)
 ./target/release/zoe auth set opencode-go  # Hidden prompt -> ~/.config/zoe/secrets/opencode-go.key (0600)
 ./target/release/zoe auth set openrouter   # Optional backup
+./target/release/zoe auth set brave        # Optional: Web search (or tavily / gemini; fallback order brave -> tavily -> gemini)
+./target/release/zoe auth set jina         # Optional: higher rate limits for Web page reads (works keyless)
 ./target/release/zoe login codex           # OpenAI device-code OAuth -> ~/.config/zoe/secrets/codex_auth.json
 ./target/release/zoe auth list             # Verify stored names (never prints values)
 ```
+
+The read-only `Web` tool (search via Brave/Tavily/Gemini grounding, or read a URL as Markdown via Jina Reader) runs in the main process, so these keys never enter the Bash sandbox; env vars `BRAVE_API_KEY` / `TAVILY_API_KEY` / `GEMINI_API_KEY` / `JINA_API_KEY` also work. Page reads refuse localhost/private hosts. Optional tuning: `[web]` with `fetch_cap` (16000 chars), `timeout_secs` (20), `gemini_model` (`gemini-2.5-flash`).
 
 ### 3. Configure Profiles (`~/.config/zoe/config.toml`)
 ```toml

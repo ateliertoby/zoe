@@ -7,3 +7,4 @@ pub mod secrets;
 pub mod session;
 pub mod tools;
 pub mod tui;
+pub mod web;
