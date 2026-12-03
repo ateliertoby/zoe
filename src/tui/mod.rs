@@ -59,6 +59,7 @@ enum WorkerCmd {
     CheckQuota,
     AllowHosts {
         hosts: Vec<String>,
+        tcp: bool,
         session_only: bool,
     },
 }
@@ -862,20 +863,81 @@ pub async fn run_tui(
                     }
                     let _ = ev_tx.send(WorkerEvent::Compacted(res));
                 }
-                WorkerCmd::AllowHosts { hosts, session_only } => {
+                WorkerCmd::AllowHosts {
+                    hosts,
+                    tcp,
+                    session_only,
+                } => {
                     if hosts.is_empty() {
                         let allowed = agent.physics().allowed_hosts();
-                        let list = if allowed.is_empty() {
+                        let allowed_tcp = agent.physics().allowed_tcp();
+                        let http_list = if allowed.is_empty() {
                             "(none)".to_string()
                         } else {
                             allowed.join(", ")
                         };
+                        let tcp_list = if allowed_tcp.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            allowed_tcp.join(", ")
+                        };
                         let _ = ev_tx.send(WorkerEvent::Notice {
                             text: format!(
-                                "[guard] allowed hosts: {list}\nusage: /allow [--session] <host> [host2 ...]"
+                                "[guard] allowed hosts (HTTP/S): {http_list}\n[guard] allowed tcp (SSH/raw):  {tcp_list}\nusage: /allow [--session] [--tcp|--ssh] <host[:port]> ..."
                             ),
                             is_error: false,
                         });
+                    } else if tcp {
+                        let mut normalized = Vec::new();
+                        let mut invalid = Vec::new();
+                        for raw in &hosts {
+                            if let Some(norm) = crate::config::normalize_tcp_target(raw) {
+                                normalized.push(norm);
+                            } else {
+                                invalid.push(raw.clone());
+                            }
+                        }
+                        if normalized.is_empty() {
+                            let _ = ev_tx.send(WorkerEvent::Notice {
+                                text: format!(
+                                    "[guard] invalid TCP target(s): {} (expected host or host:port)",
+                                    invalid.join(", ")
+                                ),
+                                is_error: true,
+                            });
+                        } else if session_only {
+                            for t in &normalized {
+                                agent.physics().allow_tcp_session(t);
+                            }
+                            let _ = ev_tx.send(WorkerEvent::Notice {
+                                text: format!(
+                                    "[guard] allowed TCP for this session only: {}",
+                                    normalized.join(", ")
+                                ),
+                                is_error: false,
+                            });
+                        } else {
+                            for t in &normalized {
+                                agent.physics().allow_tcp_session(t);
+                            }
+                            let msg = match crate::config::persist_allow_tcp(None, &normalized) {
+                                Ok(added) if added.is_empty() => format!(
+                                    "[guard] TCP target already allowed in config.toml: {}",
+                                    normalized.join(", ")
+                                ),
+                                Ok(added) => format!(
+                                    "[guard] allowed TCP & saved to ~/.config/zoe/config.toml: {}",
+                                    added.join(", ")
+                                ),
+                                Err(e) => format!(
+                                    "[guard] allowed TCP for this session, but failed to save config.toml: {e:#}"
+                                ),
+                            };
+                            let _ = ev_tx.send(WorkerEvent::Notice {
+                                text: msg,
+                                is_error: false,
+                            });
+                        }
                     } else if session_only {
                         for h in &hosts {
                             agent.physics().allow_host_session(h);
@@ -1431,10 +1493,18 @@ fn handle_key(
                     _ if slash_arg(trimmed, "/allow").is_some() => {
                         let arg = slash_arg(trimmed, "/allow").flatten().unwrap_or("");
                         let mut session_only = false;
+                        let mut tcp = false;
                         let mut hosts = Vec::new();
                         for tok in arg.split_whitespace() {
                             if tok == "--session" || tok == "--once" {
                                 session_only = true;
+                            } else if tok == "--tcp" || tok == "--ssh" {
+                                tcp = true;
+                            } else if tcp {
+                                let clean = tok.trim();
+                                if !clean.is_empty() {
+                                    hosts.push(clean.to_string());
+                                }
                             } else {
                                 let clean = tok
                                     .trim()
@@ -1449,14 +1519,15 @@ fn handle_key(
                                 }
                             }
                         }
-                        if session_only && hosts.is_empty() {
+                        if (session_only || tcp) && hosts.is_empty() {
                             state.push_notice(
-                                "usage: /allow [--session] <host> [host2 ...]",
+                                "usage: /allow [--session] [--tcp|--ssh] <host[:port]> ...",
                                 true,
                             );
                         } else {
                             let _ = cmd_tx.send(WorkerCmd::AllowHosts {
                                 hosts,
+                                tcp,
                                 session_only,
                             });
                         }

@@ -41,15 +41,16 @@ impl PhysicsRuntime {
         store_dir: impl AsRef<Path>,
         sandbox_enabled: bool,
     ) -> Result<Self> {
-        Self::start_with_guard(workdir, store_dir, sandbox_enabled, &[], None).await
+        Self::start_with_guard(workdir, store_dir, sandbox_enabled, &[], &[], None).await
     }
 
-    /// Start with `[guard].allow_hosts`; `config_path` enables hot-reloading that list.
+    /// Start with `[guard].allow_hosts` and `[guard].allow_tcp`; `config_path` enables hot-reloading.
     pub async fn start_with_guard(
         workdir: impl AsRef<Path>,
         store_dir: impl AsRef<Path>,
         sandbox_enabled: bool,
         allow_hosts: &[String],
+        allow_tcp: &[String],
         config_path: Option<PathBuf>,
     ) -> Result<Self> {
         let workdir = std::fs::canonicalize(workdir.as_ref())?;
@@ -59,7 +60,7 @@ impl PhysicsRuntime {
         let ca_path = snapshots
             .store_dir()
             .join(format!("ca-{}.pem", std::process::id()));
-        let proxy = MitmProxy::start(ca_path, allow_hosts, config_path).await?;
+        let proxy = MitmProxy::start_with_tcp(ca_path, allow_hosts, allow_tcp, config_path).await?;
 
         Ok(Self {
             workdir,
@@ -94,9 +95,19 @@ impl PhysicsRuntime {
         self.proxy.allow_session(host)
     }
 
+    /// Allow raw TCP `host:port` (bare host defaults to `:22`) for this process only.
+    pub fn allow_tcp_session(&self, target: &str) -> Option<String> {
+        self.proxy.allow_tcp_session(target)
+    }
+
     /// Currently allowed hosts (persistent + session-only), sorted.
     pub fn allowed_hosts(&self) -> Vec<String> {
         self.proxy.allowed_hosts()
+    }
+
+    /// Currently allowed raw TCP endpoints (`host:port`, persistent + session-only), sorted.
+    pub fn allowed_tcp(&self) -> Vec<String> {
+        self.proxy.allowed_tcp()
     }
 
     fn sandbox_config(&self) -> SandboxConfig {

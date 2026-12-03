@@ -304,6 +304,7 @@ async fn init_agent(
         store,
         !flags.no_sandbox,
         &file_cfg.guard.allow_hosts,
+        &file_cfg.guard.allow_tcp,
         default_config_path(),
     )
     .await?;
@@ -640,14 +641,15 @@ async fn main() -> Result<()> {
         }
         Commands::Run { no_sandbox, cmd } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let allow_hosts = load_file_config(None)
-                .map(|c| c.guard.allow_hosts)
+            let guard_cfg = load_file_config(None)
+                .map(|c| c.guard)
                 .unwrap_or_default();
             let mut rt = PhysicsRuntime::start_with_guard(
                 &wd,
                 &st,
                 !no_sandbox,
-                &allow_hosts,
+                &guard_cfg.allow_hosts,
+                &guard_cfg.allow_tcp,
                 default_config_path(),
             )
             .await?;
