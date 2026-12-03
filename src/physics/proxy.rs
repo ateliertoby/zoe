@@ -283,10 +283,55 @@ impl CertAuthority {
     }
 }
 
+/// Origin-form localhost bridge path exposed on `MitmProxy` so sandboxed agents can request
+/// an independent, read-only review from the parent zoe process without accessing `secrets/`
+/// or adding reviewer API hosts to `[guard].allow_hosts`.
+pub const REVIEW_BRIDGE_PATH: &str = "/__zoe/review";
+/// Per-process shared secret header required on `/__zoe/review` requests.
+pub const BRIDGE_TOKEN_HEADER: &str = "x-zoe-token";
+/// Hard cap on `/__zoe/review` JSON request body size (256 KiB).
+const MAX_REVIEW_BRIDGE_BODY: usize = 256 * 1024;
+
+#[derive(serde::Deserialize)]
+struct ReviewBridgeRequest {
+    profile: Option<String>,
+    context: Option<String>,
+    payload: String,
+}
+
+#[derive(serde::Serialize)]
+struct ReviewBridgeResponse {
+    reviewer: String,
+    review: String,
+}
+
+fn generate_bridge_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let pid = std::process::id() as u128;
+        bytes = (nanos ^ (pid << 64)).to_le_bytes();
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 struct ProxyState {
     ca: Arc<CertAuthority>,
     upstream_tls: Arc<ClientConfig>,
     policy: Arc<GuardPolicy>,
+    bridge_token: String,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
@@ -294,6 +339,7 @@ pub struct MitmProxy {
     addr: SocketAddr,
     ca_cert_path: PathBuf,
     policy: Arc<GuardPolicy>,
+    bridge_token: String,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -345,10 +391,12 @@ impl MitmProxy {
         upstream_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         let policy = Arc::new(policy);
+        let bridge_token = generate_bridge_token();
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
             policy: Arc::clone(&policy),
+            bridge_token: bridge_token.clone(),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -384,12 +432,17 @@ impl MitmProxy {
             addr,
             ca_cert_path,
             policy,
+            bridge_token,
             shutdown_tx: Some(shutdown_tx),
         })
     }
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    pub fn bridge_token(&self) -> &str {
+        &self.bridge_token
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -494,6 +547,12 @@ async fn handle_proxy_request(
             .unwrap());
     }
 
+    // Localhost-only review bridge: origin-form `POST /__zoe/review` authenticated by per-process
+    // `ZOE_BRIDGE_TOKEN` so sandboxed agents can request a tool-free review without secret access.
+    if req.uri().authority().is_none() && req.uri().path() == REVIEW_BRIDGE_PATH {
+        return Ok(handle_review_bridge(state, req).await);
+    }
+
     // Plain HTTP proxy request: http://host[:port]/path
     let uri = req.uri().clone();
     let Some(authority) = uri.authority() else {
@@ -507,6 +566,84 @@ async fn handle_proxy_request(
         .unwrap_or_else(|| "/".to_string());
 
     Ok(guard_and_forward(state, "http", host, port, path, req).await)
+}
+
+async fn handle_review_bridge(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if req.method() != Method::POST {
+        return text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "[zoe-review] expected POST\n",
+        );
+    }
+    let provided = req
+        .headers()
+        .get(BRIDGE_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if provided.is_empty() || provided != state.bridge_token {
+        return text_response(
+            StatusCode::FORBIDDEN,
+            "[zoe-review] invalid or missing X-Zoe-Token\n",
+        );
+    }
+
+    let mut body_bytes = Vec::new();
+    let mut incoming = req.into_body();
+    while let Some(frame_res) = incoming.frame().await {
+        let Ok(frame) = frame_res else {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "[zoe-review] failed to read request body\n",
+            );
+        };
+        if let Some(data) = frame.data_ref() {
+            if body_bytes.len().saturating_add(data.len()) > MAX_REVIEW_BRIDGE_BODY {
+                return text_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "[zoe-review] request body exceeds 256 KiB limit\n",
+                );
+            }
+            body_bytes.extend_from_slice(data);
+        }
+    }
+
+    let parsed: ReviewBridgeRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                format!("[zoe-review] invalid JSON body: {e}\n"),
+            );
+        }
+    };
+    if parsed.payload.trim().is_empty() {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "[zoe-review] empty review payload\n",
+        );
+    }
+
+    match crate::agent::run_configured_review(
+        parsed.profile.as_deref(),
+        &parsed.payload,
+        parsed.context.as_deref(),
+    )
+    .await
+    {
+        Ok((reviewer, review)) => {
+            let resp = ReviewBridgeResponse { reviewer, review };
+            let json = serde_json::to_vec(&resp).unwrap_or_default();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(json)))
+                .unwrap()
+        }
+        Err(e) => text_response(StatusCode::BAD_GATEWAY, format!("[zoe-review] {e}\n")),
+    }
 }
 
 async fn serve_mitm_tunnel(
@@ -896,5 +1033,58 @@ mod tests {
             stream.read_exact(&mut pong).await.unwrap();
             assert_eq!(&pong, b"ping");
         }
+    }
+
+    #[tokio::test]
+    async fn review_bridge_enforces_method_token_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let proxy = MitmProxy::start(ca_path, &[], None).await.unwrap();
+        let url = format!("http://127.0.0.1:{}{REVIEW_BRIDGE_PATH}", proxy.port());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. GET -> 405 Method Not Allowed
+        let r = client.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 2. Missing token -> 403 Forbidden
+        let r = client
+            .post(&url)
+            .body(r#"{"payload":"diff"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // 3. Wrong token -> 403 Forbidden
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, "wrong-token")
+            .body(r#"{"payload":"diff"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // 4. Valid token + empty payload -> 400 Bad Request
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, proxy.bridge_token())
+            .body(r#"{"payload":"   "}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Oversized payload -> 413 Payload Too Large
+        let huge = "a".repeat(MAX_REVIEW_BRIDGE_BODY + 64);
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, proxy.bridge_token())
+            .body(huge)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

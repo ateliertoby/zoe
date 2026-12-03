@@ -1117,9 +1117,24 @@ End with exactly one final line: `Verdict: OK` or `Verdict: NEEDS FIXES`.";
 
 /// Send a single-turn, tool-free review request to `reviewer` and return its text output.
 pub async fn run_review(reviewer: &dyn LlmProvider, payload: &str) -> Result<String> {
-    let messages = vec![Message::user_text(format!(
-        "Review the following changes:\n\n```diff\n{payload}\n```"
-    ))];
+    run_review_with_context(reviewer, payload, None).await
+}
+
+/// Send a single-turn, tool-free review request to `reviewer`, optionally prefixed with caller
+/// context (spec, invariants, or focus areas).
+pub async fn run_review_with_context(
+    reviewer: &dyn LlmProvider,
+    payload: &str,
+    context: Option<&str>,
+) -> Result<String> {
+    let trimmed_ctx = context.map(str::trim).filter(|s| !s.is_empty());
+    let prompt = match trimmed_ctx {
+        Some(ctx) => format!(
+            "Context / focus:\n{ctx}\n\nReview the following changes:\n\n```diff\n{payload}\n```"
+        ),
+        None => format!("Review the following changes:\n\n```diff\n{payload}\n```"),
+    };
+    let messages = vec![Message::user_text(prompt)];
     let session_id = format!(
         "review-{}",
         std::time::SystemTime::now()
@@ -1139,6 +1154,38 @@ pub async fn run_review(reviewer: &dyn LlmProvider, payload: &str) -> Result<Str
         anyhow::bail!("reviewer returned no text");
     }
     Ok(text)
+}
+
+/// Resolve `profile` (defaulting to `sol` if configured, else `codex`) from `config.toml`,
+/// run a single-turn tool-free review in the unsandboxed parent process, and return
+/// `(reviewer_label, review_text)`.
+pub async fn run_configured_review(
+    profile: Option<&str>,
+    payload: &str,
+    context: Option<&str>,
+) -> Result<(String, String)> {
+    let cfg = crate::config::load_file_config(None)?;
+    let chosen = profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cfg.models.contains_key("sol") {
+                "sol".into()
+            } else {
+                "codex".into()
+            }
+        });
+    let ov = crate::config::overrides_for_profile(&cfg, Some(&chosen), None);
+    let resolved = crate::config::resolve_model(&cfg, &ov)?;
+    let reviewer = build_provider(&resolved)?;
+    let label = match reviewer.reasoning_effort() {
+        Some(eff) if !eff.is_empty() => format!("{} ({eff})", reviewer.model_name()),
+        _ => reviewer.model_name().to_string(),
+    };
+    let bounded_payload = truncate_utf8(payload.to_string(), REVIEW_MAX_BYTES);
+    let review = run_review_with_context(reviewer.as_ref(), &bounded_payload, context).await?;
+    Ok((label, review))
 }
 
 /// Truncate `s` to at most `max` bytes on a UTF-8 char boundary, appending a note if cut.

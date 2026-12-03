@@ -131,6 +131,7 @@ impl PhysicsRuntime {
             protected_secret_paths,
             proxy_port: Some(self.proxy.port()),
             ca_cert_path: Some(self.proxy.ca_cert_path().to_path_buf()),
+            bridge_token: Some(self.proxy.bridge_token().to_string()),
             enabled: self.sandbox_enabled,
         }
     }
