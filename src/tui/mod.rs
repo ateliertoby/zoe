@@ -1,4 +1,5 @@
 pub mod clip;
+pub mod markdown;
 pub mod render;
 pub mod state;
 
