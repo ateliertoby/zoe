@@ -33,6 +33,12 @@ pub enum AgentEvent {
         diff_summary: Option<String>,
     },
     Usage(Usage),
+    /// Authoritative current context window fill (e.g. ACP `usage_update.used`),
+    /// overriding the per-turn cumulative `Usage.input_tokens` in the header display.
+    ContextUsage {
+        used: u64,
+        size: Option<u64>,
+    },
     QuotaInfo(String),
     /// Context was compacted into a handoff summary (`auto` = triggered by the harness).
     Compacted {

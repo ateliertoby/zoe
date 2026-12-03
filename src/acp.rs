@@ -153,6 +153,12 @@ impl AcpTurnResult {
             "usage_update" => {
                 self.context_used = update["used"].as_u64().or(self.context_used);
                 self.context_size = update["size"].as_u64().or(self.context_size);
+                if let Some(used) = self.context_used {
+                    let _ = events.send(AgentEvent::ContextUsage {
+                        used,
+                        size: self.context_size,
+                    });
+                }
             }
             _ => {}
         }
@@ -380,6 +386,14 @@ impl AcpClient {
             };
             let _ = events.send(AgentEvent::Usage(usage.clone()));
             turn.usage = Some(usage);
+        }
+        // In ACP, `result.usage.inputTokens` sums all internal tool rounds of this turn;
+        // re-assert `usage_update.used` so the TUI header reflects actual context window fill.
+        if let Some(used) = turn.context_used {
+            let _ = events.send(AgentEvent::ContextUsage {
+                used,
+                size: turn.context_size,
+            });
         }
         Ok(turn)
     }
@@ -753,9 +767,23 @@ pub(crate) mod tests {
         assert!(matches!(&events[4], AgentEvent::ToolStart { id, .. } if id == "t2"));
         assert!(matches!(&events[5], AgentEvent::ToolDone { id, is_error: true, output, .. }
             if id == "t2" && output == "denied"));
-        assert!(matches!(&events[6], AgentEvent::TextDelta(t) if t == "world"));
-        assert!(matches!(&events[7], AgentEvent::Usage(u) if u.cached_tokens == 800));
-        assert_eq!(events.len(), 8);
+        assert!(matches!(
+            &events[6],
+            AgentEvent::ContextUsage {
+                used: 1234,
+                size: Some(200_000)
+            }
+        ));
+        assert!(matches!(&events[7], AgentEvent::TextDelta(t) if t == "world"));
+        assert!(matches!(&events[8], AgentEvent::Usage(u) if u.cached_tokens == 800));
+        assert!(matches!(
+            &events[9],
+            AgentEvent::ContextUsage {
+                used: 1234,
+                size: Some(200_000)
+            }
+        ));
+        assert_eq!(events.len(), 10);
 
         let msgs = logged(&log);
         assert_eq!(msgs[0]["method"], "initialize");
