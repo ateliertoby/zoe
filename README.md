@@ -19,7 +19,8 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
 3. **Network (`src/physics/proxy.rs`)**: Cross-platform local MITM HTTP/HTTPS proxy with a per-PID ephemeral in-memory CA (injected via env vars only, never touches the system Keychain):
    - `GET` / `HEAD` / `OPTIONS` and `git fetch` (`POST .../git-upload-pack`) pass transparently
    - `POST` / `PUT` / `PATCH` / `DELETE` and `git push` (`POST .../git-receive-pack`) **fail fast** with `403` and an actionable `[zoe-guard]` message — no permission modals — unless the host is in `[guard].allow_hosts`
-   - `allow_hosts` hot-reloads: run `/allow [--session] <host>` right in chat or edit `~/.config/zoe/config.toml` and the next request passes, no restart needed
+   - Raw TCP / SSH `CONNECT` tunnels (e.g. `ssh`, `scp`, `git` over SSH via `ZOE_PROXY_PORT`) fail fast with `403` by default unless the `host:port` is in `[guard].allow_tcp`
+   - Both `allow_hosts` and `allow_tcp` hot-reload: run `/allow [--session] <host>` or `/allow --ssh [--session] <host[:port]>` right in chat (or edit `~/.config/zoe/config.toml`) and the next request passes, no restart needed
 
 ## Quick Start
 
@@ -43,71 +44,102 @@ cargo build --release
 The read-only `Web` tool (search via Brave/Tavily/Gemini grounding, or read a URL as Markdown via Jina Reader) runs in the main process, so these keys never enter the Bash sandbox; env vars `BRAVE_API_KEY` / `TAVILY_API_KEY` / `GEMINI_API_KEY` / `JINA_API_KEY` also work. Page reads refuse localhost/private hosts. Optional tuning: `[web]` with `fetch_cap` (16000 chars), `timeout_secs` (20), `gemini_model` (`gemini-2.5-flash`).
 
 ### 3. Configure Profiles (`~/.config/zoe/config.toml`)
+
+#### Author's Setup: 4-Subscription Multi-Model Workflow
+`zoe` is built to combine the strongest model from each subscription plan under one harness and one set of OS physics laws — picking the right model and effort for each role instead of forcing one model to do everything:
+
+| Role | Profile | Subscription / Provider | Model & Effort | Used For |
+| :--- | :--- | :--- | :--- | :--- |
+| **Lead / Daily Driver** | `agy` | Google Antigravity (`acp`) | `gemini-4-neon` (`medium`) | Planning, spec & scope, 1–3 file edits, adversarial diff review, orchestration |
+| **Heavy Builder** | `opus` | Claude Code (`claude-code`) | `opus` (`medium`) | Multi-file features & refactors via `zoe delegate` (or interactive `/model opus`) |
+| **High-Risk Auditor** | `sol` | OpenAI Codex (`codex`) | `gpt-6.2-sol` (`high`) | Read-only security, sandbox & architecture reviews via `zoe review` / `/review` |
+| **Fast Utility / Brief** | `deepseek` | OpenCode Go (`opencode-go`) | `deepseek-v4.1-flash` (`high`) | Background `.zoe/brief.md` updates after each turn and lightweight API runs |
+
 ```toml
-default_model = "gemini"
+default_model = "agy"
 max_tool_rounds = 100          # API tool-loop cap per turn (0 = unlimited); warns before stopping
 
 [guard]
-# Hosts allowed to receive mutating requests (e.g. sub-agent APIs like `claude -p` invoked via
-# Bash). Everything else gets a 403. Edits take effect without restarting zoe.
-allow_hosts = ["api.anthropic.com"]
+# Outbound HTTPS hosts allowed to receive mutating requests from inside the sandbox.
+# Only sandboxed CLI agents (agy ACP + claude-code) need entries here; Codex (`sol`) and
+# OpenCode Go (`deepseek`) run in the main zoe process (and `zoe review` uses the local
+# authenticated bridge), so chatgpt.com and OpenCode Go never need to be whitelisted.
+allow_hosts = [
+  "oauth2.googleapis.com",             # Antigravity (agy) OAuth
+  "daily-cloudcode-pa.googleapis.com", # Antigravity (agy) API
+  "api.anthropic.com",                 # Claude Code API
+  "platform.claude.com",               # Claude Code OAuth token refresh
+]
+
+# Raw TCP / SSH endpoints allowed through the proxy (bare hosts default to :22).
+# Keep public/irreversible targets (e.g. github.com:22) out of this list — approve them
+# per-session only when needed via `/allow --ssh --session github.com:22`.
+allow_tcp = [
+  # "100.x.y.z:2222",                  # Private Gitea / Git server over Tailscale
+  # "my-dev-box.local:22",             # Trusted LAN / Tailscale machine
+]
 
 [context]
-compact_at_tokens = 300000     # soft threshold: auto-clear with brief (or auto-compact if brief is off) after the turn (0 = off)
-compact_buffer_tokens = 50000  # hard ceiling = at + buffer: compact immediately mid-turn as a safety fuse
+compact_at_tokens = 300000     # soft threshold: auto-clear with brief after the turn (0 = off)
+compact_buffer_tokens = 50000  # hard ceiling = at + buffer: compact immediately mid-turn
 
 [cache]
-keepwarm_secs = 0              # opt-in idle keepwarm (e.g. 240 for Anthropic 5m TTL; 0 = off for Gemini implicit cache)
+keepwarm_secs = 0              # opt-in idle keepwarm (e.g. 240 for fixed-TTL caches; 0 = off)
 
 [brief]
 enabled = true                 # rolling .zoe/brief.md + recent tail, picked up by /clear
-# profile = "deepseek"         # brief updater; default: `deepseek` if configured, else the active profile
+profile = "deepseek"           # fast background brief updater (defaults to `deepseek` if present)
 max_chars = 8000               # hard cap so the brief stays crisp
 
-[models.gemini]
-provider = "gemini"
-model = "gemini-2.5-pro"
-reasoning_effort = "high"
+# --- 4 Subscription Plans ---
 
-[models.opencode]
-provider = "opencode-go"
-model = "glm-5"
+# 1. Google Antigravity (ACP v1) — Lead / daily driver
+[models.agy]
+provider = "acp"
+model = "gemini-4-neon"
 reasoning_effort = "medium"
 
-[models.codex]
+# 2. Claude Code (stream-json) — Heavy multi-file implementation (`zoe delegate` / `/model opus`)
+[models.opus]
+provider = "claude-code"
+model = "opus"
+reasoning_effort = "medium"
+
+# 3. OpenAI Codex (OAuth) — High-blast-radius security & architecture review (`zoe review` / `/review`)
+[models.sol]
 provider = "codex"
-model = "gpt-5.3-codex"
+model = "gpt-6.2-sol"
 reasoning_effort = "high"
 
-[models.openrouter]
-provider = "openrouter"
-model = "anthropic/claude-sonnet-4"
-
-# Any ACP v1 stdio agent (the built-in `agy` preset needs no profile).
-[models.myacp]
-provider = "acp"
-command = "agy"                # default; `args` default to the `agy` preset's
-args = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"]
-model = "claude-opus-5-5"
-reasoning_effort = "high"      # sent as the ACP `thought_level` config option
+# 4. OpenCode Go — Background rolling brief & lightweight API runs
+[models.deepseek]
+provider = "opencode-go"
+model = "deepseek-v4.1-flash"
+reasoning_effort = "high"
 ```
 
-#### ACP agents (Google Antigravity `agy`)
-The built-in `agy` preset runs `agy acp --dangerously-skip-permissions --disable-telemetry` (model `gemini-4-neon`, effort `medium`) as an [ACP v1](https://agentclientprotocol.com) backend; it uses its own login, so no API key is needed. The agent runs its own tools, but the whole process lives inside zoe's Law 2 sandbox and Law 3 proxy, and every turn is captured as a Law 1 snapshot (`/rewind` works). `/model`, `/effort`, `/clear` (handoff into a fresh ACP session), `.zoe/history.md`, and the rolling brief (via a separate LLM profile such as `deepseek`) work as usual. Allow its OAuth/API hosts once:
-```toml
-[guard]
-allow_hosts = ["oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
+#### Optional: Route SSH Through the Network Guard (`~/.ssh/config`)
+Add these two lines at the top of `~/.ssh/config`. Outside `zoe` they are a no-op; inside `zoe`, `ssh`, `scp`, `rsync`, and `git` over SSH automatically route through `127.0.0.1:$ZOE_PROXY_PORT` so trusted `[guard].allow_tcp` hosts work seamlessly while unapproved hosts (like `github.com:22`) fail fast with `403`:
+
+```sshconfig
+Match exec "test -n \"$ZOE_PROXY_PORT\""
+    ProxyCommand sh -c 'nc -X connect -x 127.0.0.1:$ZOE_PROXY_PORT "$1" "$2"' _ %h %p
 ```
+
+#### Sandboxed CLI Backends (`acp` & `claude-code`)
+Both `provider = "acp"` (defaulting to `agy acp --dangerously-skip-permissions --disable-telemetry`) and `provider = "claude-code"` (driving `claude` over its `stream-json` NDJSON protocol) use their own CLI logins — no API keys needed. Each agent runs its own tools, while the entire subprocess stays inside `zoe`'s Law 2 sandbox and Law 3 proxy, with Law 1 CoW snapshots on every turn (`/rewind`, `/clear` 3-layer handoff, `.zoe/history.md`, `.zoe/brief.md`, and `/quota` all work uniformly).
 
 ### 4. Run
 ```bash
-./target/release/zoe                       # Launch TUI with default_model
-./target/release/zoe -m codex              # Launch TUI with Codex subscription
-./target/release/zoe -m opencode           # Launch TUI with OpenCode Go
-./target/release/zoe -m agy                # Launch TUI with Google Antigravity over ACP
-./target/release/zoe --resume latest       # Resume latest session
+./target/release/zoe                       # Launch TUI with default_model (`agy`)
+./target/release/zoe -m opus               # Launch TUI with Claude Code (`claude-code`)
+./target/release/zoe -m sol                # Launch TUI with Codex (`gpt-6.2-sol`)
+./target/release/zoe -m deepseek           # Launch TUI with OpenCode Go (`deepseek-v4.1-flash`)
+./target/release/zoe --resume latest       # Resume latest session (restores active model & effort)
 ./target/release/zoe --plain               # Plain line REPL
 ./target/release/zoe ask "run tests"       # One-shot prompt
+./target/release/zoe delegate "<spec>"     # Delegate multi-file implementation to `[models.opus]`
+./target/release/zoe review                # Independent read-only diff review via `[models.sol]`
 ```
 
 ## TUI Controls
@@ -118,10 +150,11 @@ allow_hosts = ["oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
 - **Markdown & CJK-aware tables**: Assistant replies render headings, fenced code blocks, lists, inline styles, and `unicode-width`-aligned tables with per-cell wrapping that stays compatible with drag-to-copy.
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
 - **Live multi-model controls**: Press `/model` for a grouped modal picker (`↑/↓` select, `←/→` effort) or run `/model <profile>[/<model>] [effort]` directly (e.g. `/model agy/claude-opus-5-5 high`). The header shows `<profile> · <model> (<effort>)` alongside live `ctx` and `cached%`; switching `API → ACP` carries the 3-layer handoff automatically, and `--resume` restores your last active model and effort. Run `/review` for an independent cross-model diff review.
-- **Fail-fast Network Guard & `/allow`**: Unapproved `POST`/`DELETE`/`git push` requests are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Approve hosts anytime from chat via `/allow <host>` (persists to read-only `config.toml`) or `/allow --session <host>` (in-memory only).
+- **Fail-fast Network Guard & `/allow`**: Unapproved `POST`/`DELETE`/`git push` requests and raw TCP/SSH tunnels are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Approve HTTP hosts via `/allow [--session] <host>` or SSH/TCP endpoints via `/allow --ssh [--session] <host[:port]>` right from chat.
+- **Plan quota & in-place `/reload`**: Run `/quota` for per-window usage and reset countdowns (`agy`, `codex`, `opencode-go`). When the binary on disk is rebuilt, the status bar shows `↑ new build · /reload`; typing `/reload` runs a `--version` preflight and Unix `exec()`s into the new build in the same terminal with `--resume`.
 - **Harness auto-clear & mid-turn safety fuse**: Past `compact_at_tokens` the model is told to finish its current step cleanly; at the end of the turn, when `[brief]` is enabled, `zoe` waits for the background brief update and performs a zero-main-model-cost 3-layer auto-clear (falling back to compaction if the brief is disabled or unavailable). Hitting the hard ceiling (`+ compact_buffer_tokens`) mid-turn compacts immediately so long tool loops never overflow. Shown as a foldable divider (`Ctrl+O`); manual `/compact [focus]` and `/clear` remain available anytime.
 - **Rolling project brief (`.zoe/brief.md`)**: After every turn a non-blocking background request rewrites one explicit, human-readable file with four sections (current goal & why, settled decisions & constraints, repo state, active thread & next step), using the latest turn plus sandboxed `git log -n 5` / `git status -s` while preserving unchanged sections verbatim for prompt-cache stability. Failures only show a transient status note. The brief is never added to the system prompt, so ongoing conversation stays prompt-cached.
-- **Searchable history log (`.zoe/history.md`)**: A deterministic, zero-LLM-cost Markdown rendering of the full session timeline from Turn 1 (verbatim user/assistant text, one-line `- [tool] Bash: ...` summaries, `--- [boundary: clear|compact] ---` dividers; thinking and raw tool output omitted). Rewritten atomically (symlinks refused) on startup/`--resume` and after every turn, `/clear`, and `/compact`. Grep it with `rg` or open it with `Read`.
+- **Searchable history log (`.zoe/history.md`)**: A deterministic, zero-LLM-cost Markdown rendering of the full session timeline from Turn 1 (verbatim user/assistant text, complete `- [tool] Bash: ...` commands, `--- [boundary: clear|compact] ---` dividers; thinking and raw tool output omitted). Rewritten atomically (symlinks refused) on startup/`--resume` and after every turn, `/clear`, and `/compact`. Grep it with `rg` or open it with `Read`.
 - **`/clear` with 3-layer seamless pickup**: `/clear` starts a fresh context whose first message carries (1) a static pointer to `.zoe/history.md`, (2) `.zoe/brief.md`, and (3) the last 3 user↔assistant exchanges verbatim across seamless boundaries (≤4000 chars, no tool output) — ordered most-stable to least-stable to maximize prefix cache reuse — shown as a foldable divider. If no brief exists yet, it is generated first from the current context with the active model (reusing its warm prompt cache). The system prompt stays static. `/clear --blank` gives a truly empty context and resets the tail boundary. `/brief` shows the current brief, generating it if missing.
 - **Idle cache keepwarm (opt-in)**: Set `[cache] keepwarm_secs = 240` for fixed-TTL providers (such as Anthropic's 5-minute prompt cache) to re-send the exact context prefix while idle without mutating session history. Off (`0`) by default since providers like Gemini 4 use server-managed implicit RAM caching where keep-alive pings do not guarantee retention. There is no time cap; when enabled it stops only if a ping observes zero cached tokens or after 2 consecutive errors, and resumes after your next turn.
 

@@ -2,6 +2,27 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+- **First-class `claude-code` provider & `zoe delegate` CLI**: Native zero-dependency `stream-json` NDJSON integration (`src/claude.rs`) running Claude Code inside `zoe`'s three OS physics laws (live Thinking blocks, streaming text, tool cards, `ctx` fill, quota events, and CoW `/rewind`), paired with `zoe delegate` for structured multi-file implementation handoffs.
+- **Localhost review bridge & `zoe review` CLI**: Per-process authenticated `POST /__zoe/review` endpoint (`ZOE_BRIDGE_TOKEN`) on the local proxy allowing sandboxed agents to request zero-tool, read-only reviews from `[models.sol]` via `zoe review` without exposing OAuth tokens or whitelisting `chatgpt.com`.
+- **In-place `/reload` & automatic new-build detection**: Watches the running binary (`mtime`/`size`/`inode`), displays `↑ new build · /reload` in the status bar after rebuilds, verifies the new binary with `--version`, shuts down cleanly, and Unix `exec()`s in place with `--resume <session_id>`.
+- **Opt-in raw TCP / SSH tunnels (`[guard].allow_tcp`)**: Allows explicitly approved `host:port` endpoints (trusted LAN/Tailscale hosts, private Git servers) via HTTP `CONNECT` passthrough while failing fast with `403` on unapproved SSH ports (`22`/`2222`, e.g. `github.com:22`). Supports `/allow --ssh [--session] <host[:port]>` and exports `ZOE_PROXY_PORT` for `~/.ssh/config`.
+- **Plan quota tracking (`/quota`)**: Live header quota indicator and detailed `/quota` (`/usage`) breakdown with reset countdowns for `agy`, `codex`, and `opencode-go`.
+- **Transient disconnect auto-retry**: Automatically retries transient stream and ACP disconnects with visible TUI notices.
+- **`.zoeignore` & parallel CoW snapshots**: Support `.zoeignore` patterns, delta `timeline.jsonl`, parallel cloning, and startup progress reporting for large repositories.
+
+### Performance
+- **Constant-memory snapshot engine**: Keep only the current step's file map in memory and stream `timeline.jsonl` deltas with `BufReader` (reconstructing older steps on demand for `/diff` and `/rewind`), reducing RAM usage on large multi-step workspaces from ~1 GB+ to a flat `O(files)` footprint.
+
+### Fixed
+- **ACP `--resume` Thinking persistence**: Persist `agent_thought_chunk` blocks in session JSONL so Thinking blocks are restored on `--resume`.
+- **Full tool commands in `.zoe/history.md`**: Record complete single-line and multi-line `Bash` commands (and ACP `execute` commands) plus full `Read`/`Edit`/`View`/`Web` arguments instead of truncating to 80-character TUI summaries.
+- **Live ACP context window fill**: Show current context window usage in the TUI header rather than cumulative turn totals.
+- **Multi-line TUI notice wrapping**: Split `Block::Notice` on `\n` before wrapping so `/quota`, `/allow`, and `/help` display cleanly without clipping.
+- **Snapshot blob cleanup**: Remove partial uncommitted blob directories before capture.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
