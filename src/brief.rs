@@ -150,6 +150,12 @@ pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
                                 one_line(&summarize_call(name, input), 200)
                             ));
                         }
+                        ContentBlock::AcpTool { name, summary, .. } => {
+                            body.push_str(&format!(
+                                "- [tool] {name}: {}\n",
+                                one_line(summary, 200)
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -247,10 +253,13 @@ pub fn extract_recent_tail(timeline: &[TimelineEntry], max_turns: usize, max_cha
                     t.assistant = Some(text.trim().to_string());
                 }
                 for b in &m.content {
-                    if let ContentBlock::ToolUse { name, .. } = b
-                        && !t.tools.contains(name)
-                    {
-                        t.tools.push(name.clone());
+                    match b {
+                        ContentBlock::ToolUse { name, .. } | ContentBlock::AcpTool { name, .. }
+                            if !t.tools.contains(name) =>
+                        {
+                            t.tools.push(name.clone());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -432,6 +441,10 @@ pub fn turn_snapshot(messages: &[Message]) -> String {
                 }
                 (_, ContentBlock::ToolUse { name, input, .. }) => {
                     out.push_str(&format!("- {name}: {}\n", one_line(&summarize_call(name, input), 200)));
+                }
+                (_, ContentBlock::AcpTool { name, summary, is_error, .. }) => {
+                    let tag = if *is_error { "error" } else { "ok" };
+                    out.push_str(&format!("- {name}: {} ({tag})\n", one_line(summary, 200)));
                 }
                 (_, ContentBlock::ToolResult { content, is_error, .. }) => {
                     let tag = if *is_error { "error" } else { "ok" };

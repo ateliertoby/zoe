@@ -40,6 +40,34 @@ pub struct AcpToolCall {
     pub name: String,
     pub title: String,
     pub status: String,
+    pub input: String,
+    pub output: String,
+}
+
+/// Collapse whitespace/newlines into single spaces and truncate at `max_chars` with `…`.
+pub fn sanitize_summary(s: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    for word in s.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    match collapsed.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &collapsed[..cut]),
+        None => collapsed,
+    }
+}
+
+fn format_tool_input(raw: &Value) -> String {
+    if raw.is_null() {
+        return String::new();
+    }
+    let s = serde_json::to_string_pretty(raw).unwrap_or_default();
+    match s.char_indices().nth(TOOL_OUTPUT_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &s[..cut]),
+        None => s,
+    }
 }
 
 impl AcpTurnResult {
@@ -52,7 +80,7 @@ impl AcpTurnResult {
             }
             out.push_str("[ACP tool calls]");
             for t in &self.tool_calls {
-                out.push_str(&format!("\n- {} ({})", t.title, t.status));
+                out.push_str(&format!("\n- {} ({})", sanitize_summary(&t.title, 120), t.status));
             }
         }
         out
@@ -80,17 +108,21 @@ impl AcpTurnResult {
                     None => {
                         let name = str_field(update, &["kind", "name"]).unwrap_or("acp");
                         let title = str_field(update, &["title", "kind", "name"]).unwrap_or("tool");
+                        let raw_input = update.get("rawInput").cloned().unwrap_or(Value::Null);
+                        let summary = sanitize_summary(title, 120);
                         self.tool_calls.push(AcpToolCall {
                             id: id.clone(),
                             name: name.to_string(),
                             title: title.to_string(),
                             status: "pending".into(),
+                            input: format_tool_input(&raw_input),
+                            output: String::new(),
                         });
                         let _ = events.send(AgentEvent::ToolStart {
                             id: id.clone(),
                             name: name.to_string(),
-                            summary: title.to_string(),
-                            input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                            summary,
+                            input: raw_input,
                         });
                         self.tool_calls.len() - 1
                     }
@@ -106,11 +138,13 @@ impl AcpTurnResult {
                     call.status = status.to_string();
                 }
                 if !done && matches!(call.status.as_str(), "completed" | "failed") {
+                    let out = tool_output(update, &call.status);
+                    call.output = out.clone();
                     let _ = events.send(AgentEvent::ToolDone {
                         id,
                         name: call.name.clone(),
                         is_error: call.status == "failed",
-                        output: tool_output(update, &call.status),
+                        output: out,
                         snapshot_step: None,
                         diff_summary: None,
                     });
@@ -689,8 +723,22 @@ pub(crate) mod tests {
         assert_eq!(
             turn.tool_calls,
             vec![
-                AcpToolCall { id: "t1".into(), name: "execute".into(), title: "Run ls".into(), status: "completed".into() },
-                AcpToolCall { id: "t2".into(), name: "edit".into(), title: "Edit b.rs".into(), status: "failed".into() },
+                AcpToolCall {
+                    id: "t1".into(),
+                    name: "execute".into(),
+                    title: "Run ls".into(),
+                    status: "completed".into(),
+                    input: "{\n  \"command\": \"ls\"\n}".into(),
+                    output: "a.txt".into(),
+                },
+                AcpToolCall {
+                    id: "t2".into(),
+                    name: "edit".into(),
+                    title: "Edit b.rs".into(),
+                    status: "failed".into(),
+                    input: String::new(),
+                    output: "denied".into(),
+                },
             ]
         );
         assert_eq!(turn.transcript(), "Hello world\n\n[ACP tool calls]\n- Run ls (completed)\n- Edit b.rs (failed)");

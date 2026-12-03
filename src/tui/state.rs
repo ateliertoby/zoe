@@ -1092,7 +1092,28 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                         });
                     }
                     ContentBlock::Text { text } if !text.is_empty() => {
-                        blocks.push(Block::Assistant { text: text.clone() });
+                        hydrate_assistant_text(text, blocks);
+                    }
+                    ContentBlock::AcpTool {
+                        id,
+                        name,
+                        summary,
+                        input,
+                        output,
+                        is_error,
+                    } => {
+                        blocks.push(Block::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary: crate::acp::sanitize_summary(summary, 120),
+                            input: input.clone(),
+                            output: output.clone(),
+                            done: true,
+                            is_error: *is_error,
+                            snapshot_step: None,
+                            diff_summary: None,
+                            expanded: false,
+                        });
                     }
                     ContentBlock::ToolUse {
                         id, name, input, ..
@@ -1116,6 +1137,71 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
             }
         }
     }
+}
+
+/// Hydrate an assistant text block, also converting legacy flattened `[ACP tool calls]`
+/// sections (persisted before `ContentBlock::AcpTool`) into collapsible `Block::Tool` cards.
+fn hydrate_assistant_text(text: &str, blocks: &mut Vec<Block>) {
+    let (body, tools_section) = if let Some(rest) = text.strip_prefix("[ACP tool calls]\n") {
+        ("", Some(rest))
+    } else if let Some((head, tail)) = text.split_once("\n\n[ACP tool calls]\n") {
+        (head, Some(tail))
+    } else {
+        (text, None)
+    };
+
+    if let Some(section) = tools_section {
+        for (i, (title, is_error)) in parse_legacy_acp_tools(section).into_iter().enumerate() {
+            let summary = crate::acp::sanitize_summary(&title, 120);
+            blocks.push(Block::Tool {
+                id: format!("legacy-acp-{i}"),
+                name: "acp".to_string(),
+                summary,
+                input: title,
+                output: if is_error { "failed" } else { "completed" }.to_string(),
+                done: true,
+                is_error,
+                snapshot_step: None,
+                diff_summary: None,
+                expanded: false,
+            });
+        }
+    }
+
+    if !body.trim().is_empty() {
+        blocks.push(Block::Assistant {
+            text: body.to_string(),
+        });
+    }
+}
+
+/// Parse legacy `- <title> (completed|failed)` lines (supporting multi-line titles).
+fn parse_legacy_acp_tools(section: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for line in section.lines() {
+        if current.is_empty() {
+            if let Some(rest) = line.strip_prefix("- ") {
+                current.push_str(rest);
+            } else {
+                continue;
+            }
+        } else {
+            current.push('\n');
+            current.push_str(line);
+        }
+        if let Some(title) = current.strip_suffix(" (completed)") {
+            out.push((title.to_string(), false));
+            current.clear();
+        } else if let Some(title) = current.strip_suffix(" (failed)") {
+            out.push((title.to_string(), true));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        out.push((current, false));
+    }
+    out
 }
 
 /// Compact context-size + cache-hit label for the header, e.g. `ctx:28.4k (92% cached)`.
@@ -1343,5 +1429,51 @@ mod tests {
             st.blocks.last(),
             Some(Block::Divider { label, summary: None, .. }) if label == "fresh context (/clear --blank)"
         ));
+    }
+
+    #[test]
+    fn hydrate_acp_tools_structured_and_legacy() {
+        let structured = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::AcpTool {
+                    id: "t1".into(),
+                    name: "execute".into(),
+                    summary: "git commit -m \"line1\n\nline2\"".into(),
+                    input: "{\"command\":\"git commit\"}".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                },
+                ContentBlock::Text { text: "Done.".into() },
+            ],
+        };
+        let blocks = hydrate_timeline(&[TimelineEntry::Message(structured)]);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(
+            &blocks[0],
+            Block::Tool { name, summary, done: true, is_error: false, expanded: false, .. }
+            if name == "execute" && !summary.contains('\n') && summary.contains("line1 line2")
+        ));
+        assert!(matches!(&blocks[1], Block::Assistant { text } if text == "Done."));
+
+        let legacy = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "All fixed.\n\n[ACP tool calls]\n- git status (completed)\n- git commit -m \"title\n\nbody line\" (failed)".into(),
+            }],
+        };
+        let blocks = hydrate_timeline(&[TimelineEntry::Message(legacy)]);
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(
+            &blocks[0],
+            Block::Tool { summary, done: true, is_error: false, expanded: false, .. }
+            if summary == "git status"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            Block::Tool { summary, done: true, is_error: true, expanded: false, .. }
+            if !summary.contains('\n') && summary.contains("body line")
+        ));
+        assert!(matches!(&blocks[2], Block::Assistant { text } if text == "All fixed."));
     }
 }

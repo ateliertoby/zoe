@@ -696,11 +696,27 @@ impl Agent {
         let turn = res?;
         snap?;
 
-        let transcript = turn.transcript();
-        if !transcript.is_empty() {
+        let mut blocks = Vec::new();
+        for t in &turn.tool_calls {
+            blocks.push(ContentBlock::AcpTool {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                summary: crate::acp::sanitize_summary(&t.title, 120),
+                input: t.input.clone(),
+                output: t.output.clone(),
+                is_error: t.status == "failed",
+            });
+        }
+        let text = turn.text.trim();
+        if !text.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: text.to_string(),
+            });
+        }
+        if !blocks.is_empty() {
             self.session.push(Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: transcript }],
+                content: blocks,
             })?;
         }
         if let Some(n) = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens)) {
@@ -1403,7 +1419,12 @@ mod tests {
         let ctx = agent.session().context_messages();
         assert_eq!(ctx.len(), 3);
         assert_eq!(ctx[1].text_summary(), "build it");
-        assert!(ctx[2].text_summary().starts_with("Hello world\n\n[ACP tool calls]\n- Run ls (completed)"));
+        assert_eq!(ctx[2].text_summary(), "Hello world");
+        assert!(ctx[2].content.iter().any(|b| matches!(
+            b,
+            ContentBlock::AcpTool { name, summary, is_error: false, .. }
+            if name == "execute" && summary == "Run ls"
+        )));
 
         let prompt_text = |n: usize| {
             let prompts: Vec<Value> = crate::acp::tests::logged(&log)
