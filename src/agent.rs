@@ -1,5 +1,7 @@
+use crate::acp::AcpClient;
+use crate::config::{ProviderKind, ResolvedModel};
 use crate::physics::PhysicsRuntime;
-use crate::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage};
+use crate::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage, build_provider};
 use crate::session::{BoundaryKind, ContentBlock, Message, Role, Session};
 use crate::tools::{execute_tool, summarize_call, tool_definitions};
 use anyhow::Result;
@@ -42,9 +44,25 @@ pub enum AgentEvent {
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
 pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
 
+/// What runs a turn: an LLM driven by zoe's own tool loop, or an external ACP agent that runs
+/// its own tools inside zoe's sandbox.
+enum Backend {
+    Llm(Box<dyn LlmProvider>),
+    Acp(AcpClient),
+}
+
+impl Backend {
+    fn from_resolved(resolved: &ResolvedModel) -> Result<Self> {
+        Ok(match resolved.provider {
+            ProviderKind::Acp => Backend::Acp(AcpClient::from_resolved(resolved)),
+            _ => Backend::Llm(build_provider(resolved)?),
+        })
+    }
+}
+
 pub struct Agent {
     workdir: PathBuf,
-    provider: Box<dyn LlmProvider>,
+    backend: Backend,
     session: Session,
     physics: PhysicsRuntime,
     system_prompt: String,
@@ -65,26 +83,61 @@ impl Agent {
         session: Session,
         physics: PhysicsRuntime,
     ) -> Self {
+        Self::with_backend(workdir, Backend::Llm(provider), session, physics)
+    }
+
+    /// Build an agent for any resolved profile: LLM providers or ACP agent backends.
+    pub fn new_from_resolved(
+        workdir: PathBuf,
+        resolved: &ResolvedModel,
+        session: Session,
+        physics: PhysicsRuntime,
+    ) -> Result<Self> {
+        Ok(Self::with_backend(workdir, Backend::from_resolved(resolved)?, session, physics))
+    }
+
+    fn with_backend(workdir: PathBuf, backend: Backend, session: Session, physics: PhysicsRuntime) -> Self {
         let user_agents = std::env::var_os("HOME")
             .map(PathBuf::from)
             .map(|h| h.join(".config").join("zoe").join("AGENTS.md"));
-        let system_prompt = build_system_prompt(
-            &workdir,
-            provider.model_name(),
-            provider.reasoning_effort(),
-            user_agents.as_deref(),
-        );
-        Self {
+        let mut agent = Self {
             workdir,
-            provider,
+            backend,
             session,
             physics,
-            system_prompt,
+            system_prompt: String::new(),
             user_agents,
             compact_at_tokens: DEFAULT_COMPACT_AT_TOKENS,
             compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
             last_input_tokens: 0,
             defer_soft_compact: false,
+        };
+        agent.refresh_prompts();
+        agent
+    }
+
+    /// Rebuild the system prompt (LLM) / first-prompt instructions (ACP) for the backend.
+    fn refresh_prompts(&mut self) {
+        self.system_prompt = build_system_prompt(
+            &self.workdir,
+            self.model_name(),
+            self.reasoning_effort(),
+            self.user_agents.as_deref(),
+        );
+        if let Backend::Acp(acp) = &mut self.backend {
+            acp.set_instructions(Some(build_acp_instructions(&self.workdir, self.user_agents.as_deref())));
+        }
+    }
+
+    /// `true` when turns run on an external ACP agent rather than zoe's own tool loop.
+    pub fn is_acp(&self) -> bool {
+        matches!(self.backend, Backend::Acp(_))
+    }
+
+    fn llm(&self) -> Result<&dyn LlmProvider> {
+        match &self.backend {
+            Backend::Llm(p) => Ok(p.as_ref()),
+            Backend::Acp(_) => anyhow::bail!("not available on an ACP agent backend"),
         }
     }
 
@@ -118,11 +171,17 @@ impl Agent {
     }
 
     pub fn model_name(&self) -> &str {
-        self.provider.model_name()
+        match &self.backend {
+            Backend::Llm(p) => p.model_name(),
+            Backend::Acp(a) => a.model(),
+        }
     }
 
     pub fn reasoning_effort(&self) -> Option<&str> {
-        self.provider.reasoning_effort()
+        match &self.backend {
+            Backend::Llm(p) => p.reasoning_effort(),
+            Backend::Acp(a) => a.reasoning_effort(),
+        }
     }
 
     pub fn workdir(&self) -> &Path {
@@ -136,13 +195,23 @@ impl Agent {
     /// Hot-swap the active model provider and refresh the system prompt so the
     /// `Active model:` line reflects the new model and effort on the next turn.
     pub fn set_provider(&mut self, provider: Box<dyn LlmProvider>) {
-        self.provider = provider;
-        self.system_prompt = build_system_prompt(
-            &self.workdir,
-            self.provider.model_name(),
-            self.provider.reasoning_effort(),
-            self.user_agents.as_deref(),
-        );
+        self.backend = Backend::Llm(provider);
+        self.refresh_prompts();
+    }
+
+    /// Switch to any resolved profile (`/model`, `/effort`), in either direction between LLM
+    /// providers and ACP agents. Re-selecting the same ACP agent keeps its live session and
+    /// only pushes the new model / thought level; a fresh ACP session is seeded from the
+    /// current zoe context on its first turn.
+    pub async fn switch_model(&mut self, resolved: &ResolvedModel) -> Result<()> {
+        match &mut self.backend {
+            Backend::Acp(acp) if resolved.provider == ProviderKind::Acp && acp.same_agent(resolved) => {
+                acp.reconfigure(&resolved.model, resolved.reasoning_effort.clone()).await?;
+            }
+            _ => self.backend = Backend::from_resolved(resolved)?,
+        }
+        self.refresh_prompts();
+        Ok(())
     }
 
     /// Append an independent reviewer's verdict to the session so the main model can
@@ -239,13 +308,42 @@ impl Agent {
     pub fn clear_context(&mut self, handoff: Option<String>) -> Result<()> {
         self.session.push_boundary(BoundaryKind::Clear, handoff)?;
         self.last_input_tokens = 0;
+        self.reset_acp_session();
         Ok(())
+    }
+
+    /// Start a fresh ACP session seeded with the current zoe context (handoff / summary).
+    fn reset_acp_session(&mut self) {
+        let handoff = render_context(&self.session.context_messages());
+        if let Backend::Acp(acp) = &mut self.backend {
+            acp.reset_session(handoff);
+        }
+    }
+
+    /// A brand-new ACP session (first turn, resumed session, model switch, or respawn after a
+    /// crash) starts from the zoe context so far unless a handoff is already queued.
+    fn seed_acp_session(&mut self) {
+        let Backend::Acp(acp) = &mut self.backend else { return };
+        if !acp.is_session_live() && !acp.has_pending_handoff() {
+            acp.reset_session(render_context(&self.session.context_messages()));
+        }
+    }
+
+    /// One tool-free-in-spirit request on the ACP session; its stream is discarded.
+    async fn acp_oneshot(&mut self, instruction: &str) -> Result<String> {
+        self.seed_acp_session();
+        let Backend::Acp(acp) = &mut self.backend else {
+            anyhow::bail!("not on an ACP agent backend");
+        };
+        let (sink, _) = mpsc::unbounded_channel();
+        let turn = acp.prompt(&self.physics, instruction, &sink).await?;
+        Ok(turn.text.trim().to_string())
     }
 
     /// Bootstrap `.zoe/brief.md` content from the current context with the active provider.
     /// Sends the same `tools -> system -> messages` prefix as a normal turn so the request
     /// hits the warm prompt cache; any tool call in the reply is ignored.
-    pub async fn generate_brief(&self, git: &str, max_chars: usize) -> Result<String> {
+    pub async fn generate_brief(&mut self, git: &str, max_chars: usize) -> Result<String> {
         let mut messages = self.session.context_messages();
         if messages.is_empty() {
             anyhow::bail!("nothing to brief in current context");
@@ -253,6 +351,14 @@ impl Agent {
         let existing = crate::brief::read_brief(&self.workdir);
         let instruction =
             crate::brief::brief_instruction(max_chars, existing.as_deref(), git, None);
+        if self.is_acp() {
+            // The ACP agent holds the live context itself.
+            let text = self.acp_oneshot(&instruction).await?;
+            if text.is_empty() {
+                anyhow::bail!("brief generation returned no text");
+            }
+            return Ok(text);
+        }
         match messages.last_mut() {
             Some(last) if last.role == Role::User => {
                 last.content.push(ContentBlock::Text { text: instruction })
@@ -267,7 +373,7 @@ impl Agent {
             session_id: self.session.id(),
             max_tokens_override: None,
         };
-        let text = collect_text(self.provider.as_ref(), req).await?;
+        let text = collect_text(self.llm()?, req).await?;
         if text.is_empty() {
             anyhow::bail!("brief generation returned no text");
         }
@@ -285,6 +391,17 @@ impl Agent {
         if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
             instruction.push_str(&format!("\n\nPay particular attention to: {f}"));
         }
+        if self.is_acp() {
+            let summary = self.acp_oneshot(&instruction).await?;
+            if summary.is_empty() {
+                anyhow::bail!("compaction returned no text");
+            }
+            self.session
+                .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
+            self.last_input_tokens = 0;
+            self.reset_acp_session();
+            return Ok(summary);
+        }
         // Keep strict user/assistant alternation for providers that require it.
         match messages.last_mut() {
             Some(last) if last.role == Role::User => {
@@ -299,7 +416,7 @@ impl Agent {
             session_id: self.session.id(),
             max_tokens_override: None,
         };
-        let summary = collect_text(self.provider.as_ref(), req).await?;
+        let summary = collect_text(self.llm()?, req).await?;
         if summary.is_empty() {
             anyhow::bail!("compaction returned no text");
         }
@@ -325,7 +442,12 @@ impl Agent {
     /// The request carries the same system prompt *and tool definitions* as a normal turn:
     /// providers key the cache on `tools -> system -> messages`, so a tool-free request would
     /// never hit the cache it is meant to keep warm. Any tool call in the reply is discarded.
-    pub async fn keepwarm_ping(&self) -> Result<Usage> {
+    /// `Ok(None)` on ACP backends, whose agent manages its own cache.
+    pub async fn keepwarm_ping(&self) -> Result<Option<Usage>> {
+        let provider = match &self.backend {
+            Backend::Llm(p) => p.as_ref(),
+            Backend::Acp(_) => return Ok(None),
+        };
         let mut messages = self.session.context_messages();
         if messages.is_empty() {
             anyhow::bail!("empty context");
@@ -356,9 +478,10 @@ impl Agent {
             }
             usage
         });
-        self.provider.stream(req, tx).await?;
+        provider.stream(req, tx).await?;
         collector
             .await?
+            .map(Some)
             .ok_or_else(|| anyhow::anyhow!("keepwarm ping returned no usage"))
     }
 
@@ -368,6 +491,9 @@ impl Agent {
         user_prompt: &str,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        if self.is_acp() {
+            return self.send_turn_acp(user_prompt, events).await;
+        }
         self.session.push(Message::user_text(user_prompt))?;
         let tools = tool_definitions();
         // Whether the soft-threshold wrap-up note was already sent since the last compaction.
@@ -434,7 +560,7 @@ impl Agent {
                 (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens)
             });
 
-            self.provider.stream(req, tx).await?;
+            self.llm()?.stream(req, tx).await?;
             let (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens) =
                 collector.await?;
             if let Some(n) = input_tokens {
@@ -544,6 +670,92 @@ impl Agent {
         let _ = events.send(AgentEvent::TurnFinished);
         Ok(())
     }
+
+    /// One turn on an ACP agent: the agent runs its own tools inside the Law 2/3 sandbox,
+    /// then a Law 1 snapshot records everything the turn changed on disk.
+    async fn send_turn_acp(
+        &mut self,
+        user_prompt: &str,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        self.seed_acp_session();
+        let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
+        self.session.push(Message::user_text(user_prompt))?;
+
+        let res = acp.prompt(&self.physics, user_prompt, &events).await;
+        let label = format!("acp: {}", truncate_chars(user_prompt.lines().next().unwrap_or_default(), 60));
+        let snap = self.physics.snapshots_mut().capture(label).map(|s| s.step);
+        let turn = res?;
+        snap?;
+
+        let transcript = turn.transcript();
+        if !transcript.is_empty() {
+            self.session.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: transcript }],
+            })?;
+        }
+        if let Some(n) = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens)) {
+            self.last_input_tokens = n;
+        }
+        if !self.defer_soft_compact && self.over_soft_limit() {
+            self.auto_compact(&events).await?;
+        }
+        let _ = events.send(AgentEvent::TurnFinished);
+        Ok(())
+    }
+}
+
+/// Max characters of prior zoe context replayed into a brand-new ACP session (newest kept).
+const ACP_HANDOFF_MAX_CHARS: usize = 32_000;
+
+/// Render context messages as a plain-text handoff for a fresh ACP session.
+fn render_context(messages: &[Message]) -> Option<String> {
+    let body = messages
+        .iter()
+        .filter_map(|m| {
+            let text = m.text_summary();
+            let text = text.trim();
+            let who = if m.role == Role::User { "User" } else { "Assistant" };
+            (!text.is_empty()).then(|| format!("{who}: {text}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if body.is_empty() {
+        return None;
+    }
+    let total = body.chars().count();
+    let body = if total > ACP_HANDOFF_MAX_CHARS {
+        let skip = body.char_indices().nth(total - ACP_HANDOFF_MAX_CHARS).map_or(0, |(i, _)| i);
+        format!("[…earlier context elided…]\n{}", &body[skip..])
+    } else {
+        body
+    };
+    Some(format!("[Prior conversation in this zoe session]\n{body}"))
+}
+
+fn truncate_chars(s: &str, max: usize) -> &str {
+    s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
+}
+
+/// Lean harness note + AGENTS.md layers prepended to the first prompt of each ACP session.
+fn build_acp_instructions(workdir: &Path, user_agents_path: Option<&Path>) -> String {
+    let mut out = format!(
+        "[zoe harness] You run inside zoe (working directory: {}). Every turn is snapshotted on \
+         disk (CoW), so local changes are reversible. Outbound GET requests pass freely; \
+         mutating requests (POST/PUT/PATCH/DELETE, git push) fail fast with 403 unless the host \
+         is in the operator's `[guard].allow_hosts` — report a block instead of working around it.",
+        workdir.display()
+    );
+    if let Some(text) = user_agents_path.and_then(read_nonempty_agents) {
+        out.push_str("\n\n# User instructions (~/.config/zoe/AGENTS.md)\n");
+        out.push_str(&text);
+    }
+    if let Some(text) = read_nonempty_agents(&workdir.join("AGENTS.md")) {
+        out.push_str("\n\n# Project instructions (AGENTS.md)\n");
+        out.push_str(&text);
+    }
+    out
 }
 
 const COMPACT_PROMPT: &str = "Context compaction: write a structured handoff note so a fresh model \
@@ -1107,7 +1319,7 @@ mod tests {
             .unwrap();
         let before = agent.session().messages().len();
 
-        let u = agent.keepwarm_ping().await.unwrap();
+        let u = agent.keepwarm_ping().await.unwrap().unwrap();
         assert_eq!((u.input_tokens, u.cached_tokens), (5000, 4800));
         assert_eq!(agent.session().messages().len(), before, "session history is untouched");
         assert_eq!(agent.session().context_messages().len(), 2);
@@ -1130,6 +1342,109 @@ mod tests {
         assert_eq!(req.messages.len(), 3);
         assert_eq!(req.messages[2].content.len(), 2);
         assert_eq!(agent.session().messages().len(), before + 1);
+    }
+
+    fn acp_resolved(command: String, args: Vec<String>, model: &str) -> ResolvedModel {
+        ResolvedModel {
+            name: "mockacp".into(),
+            provider: ProviderKind::Acp,
+            model: model.into(),
+            base_url: String::new(),
+            api_key: String::new(),
+            max_tokens: 8192,
+            thinking_budget: None,
+            reasoning_effort: Some("medium".into()),
+            headers: Default::default(),
+            session_header: None,
+            reasoning_passback: false,
+            cache_style: Default::default(),
+            command: Some(command),
+            args,
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_turns_snapshot_log_session_and_carry_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join("AGENTS.md"), "Keep it tiny.\n").unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let mut session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        session.push(Message::user_text("earlier question")).unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_agent(dir.path());
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = Agent::new_from_resolved(workdir.clone(), &resolved, session, physics).unwrap();
+        assert!(agent.is_acp());
+        assert_eq!((agent.model_name(), agent.reasoning_effort()), ("gemini-4-carbon", Some("medium")));
+        assert!(agent.keepwarm_ping().await.unwrap().is_none(), "keepwarm is a no-op on ACP");
+        let steps_before = agent.physics().snapshots().timeline().snapshots.len();
+
+        let events = run_turn(&mut agent, "build it").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { summary, .. } if summary == "Run ls")));
+        assert_eq!(agent.last_input_tokens(), 1234, "context fill from usage_update");
+
+        // Law 1: the turn's disk changes are one rewindable snapshot step.
+        let tl = agent.physics().snapshots().timeline();
+        assert_eq!(tl.snapshots.len(), steps_before + 1);
+        let snap = tl.snapshots.last().unwrap();
+        assert_eq!(snap.label, "acp: build it");
+        assert!(snap.diff.added.iter().any(|p| p.ends_with("acp_out.txt")), "{:?}", snap.diff);
+
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.len(), 3);
+        assert_eq!(ctx[1].text_summary(), "build it");
+        assert!(ctx[2].text_summary().starts_with("Hello world\n\n[ACP tool calls]\n- Run ls (completed)"));
+
+        let prompt_text = |n: usize| {
+            let prompts: Vec<Value> = crate::acp::tests::logged(&log)
+                .into_iter()
+                .filter(|m| m["method"] == "session/prompt")
+                .collect();
+            prompts[n]["params"]["prompt"][0]["text"].as_str().unwrap().to_string()
+        };
+        // First prompt of a new session: harness note + AGENTS.md + prior zoe context.
+        let first = prompt_text(0);
+        assert!(first.starts_with("[zoe harness]"), "{first}");
+        assert!(first.contains("# Project instructions (AGENTS.md)\nKeep it tiny."));
+        assert!(first.contains("[Prior conversation in this zoe session]\nUser: earlier question"));
+        assert!(first.ends_with("\n\n---\n\nbuild it"));
+
+        // `/clear` with a handoff opens a fresh ACP session that starts from it.
+        agent.clear_context(Some("## Current Goal & Why\nship".into())).unwrap();
+        assert_eq!(agent.last_input_tokens(), 0);
+        run_turn(&mut agent, "continue").await;
+        let second = prompt_text(1);
+        assert!(second.contains("## Current Goal & Why\nship") && !second.contains("earlier question"), "{second}");
+        assert!(second.ends_with("continue"));
+
+        // `/effort` on the same agent keeps the session; switching to an LLM and back works.
+        let mut effort = resolved.clone();
+        effort.reasoning_effort = Some("high".into());
+        agent.switch_model(&effort).await.unwrap();
+        assert_eq!(agent.reasoning_effort(), Some("high"));
+        run_turn(&mut agent, "third").await;
+        assert_eq!(prompt_text(2), "third");
+
+        agent.set_provider(Box::new(MockProvider { model: "llm", effort: None }));
+        assert!(!agent.is_acp());
+        assert_eq!(agent.model_name(), "llm");
+        agent.switch_model(&resolved).await.unwrap();
+        assert!(agent.is_acp());
+        run_turn(&mut agent, "back").await;
+        assert!(prompt_text(3).contains("User: third"), "fresh session replays the zoe context");
+
+        // A brief on a not-yet-live ACP session is seeded with the zoe context too.
+        agent.switch_model(&acp_resolved(resolved.command.clone().unwrap(), resolved.args.clone(), "x")).await.unwrap();
+        agent.set_provider(Box::new(MockProvider { model: "llm", effort: None }));
+        agent.switch_model(&resolved).await.unwrap();
+        agent.generate_brief("(clean)", 8000).await.unwrap();
+        assert!(prompt_text(4).contains("User: back"), "{}", prompt_text(4));
+
+        // One-shot LLM providers refuse ACP profiles with a clear message.
+        let err = build_provider(&resolved).err().unwrap();
+        assert!(err.to_string().contains("ACP agent backend"), "{err}");
     }
 
     #[test]

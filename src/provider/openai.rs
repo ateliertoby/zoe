@@ -445,6 +445,8 @@ mod tests {
             session_header: None,
             reasoning_passback: passback,
             cache_style,
+            command: None,
+            args: Vec::new(),
         }
     }
 

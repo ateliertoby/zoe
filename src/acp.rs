@@ -1,0 +1,768 @@
+//! Minimal Agent Client Protocol (ACP v1) client: newline-delimited JSON-RPC 2.0 over the
+//! stdio of a sandboxed agent subprocess (e.g. Google Antigravity `agy acp`).
+//!
+//! The agent runs its own tools; zoe confines it with the same three physics laws as `Bash`
+//! (Law 2 sandbox + Law 3 proxy at spawn, Law 1 snapshot after every turn in `Agent`).
+
+use crate::agent::AgentEvent;
+use crate::config::ResolvedModel;
+use crate::physics::PhysicsRuntime;
+use crate::provider::Usage;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub const PROTOCOL_VERSION: u64 = 1;
+/// Upper bound for non-prompt requests (`initialize`, `session/new`, config changes).
+const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+const STDERR_TAIL_BYTES: usize = 2000;
+const TOOL_OUTPUT_MAX_CHARS: usize = 2000;
+
+/// Outcome of one `session/prompt` turn.
+#[derive(Debug, Default)]
+pub struct AcpTurnResult {
+    pub text: String,
+    pub tool_calls: Vec<AcpToolCall>,
+    pub usage: Option<Usage>,
+    /// Context window fill reported by `usage_update` (`used` / `size`).
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpToolCall {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub status: String,
+}
+
+impl AcpTurnResult {
+    /// Assistant text plus a one-line-per-call tool summary, for the zoe session log.
+    pub fn transcript(&self) -> String {
+        let mut out = self.text.trim().to_string();
+        if !self.tool_calls.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("[ACP tool calls]");
+            for t in &self.tool_calls {
+                out.push_str(&format!("\n- {} ({})", t.title, t.status));
+            }
+        }
+        out
+    }
+
+    /// Fold one `session/update` payload into the turn and forward it as `AgentEvent`s.
+    fn apply(&mut self, update: &Value, events: &UnboundedSender<AgentEvent>) {
+        let text = || update["content"]["text"].as_str().map(str::to_string);
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_thought_chunk" => {
+                if let Some(t) = text() {
+                    let _ = events.send(AgentEvent::ThinkingDelta(t));
+                }
+            }
+            "agent_message_chunk" => {
+                if let Some(t) = text() {
+                    self.text.push_str(&t);
+                    let _ = events.send(AgentEvent::TextDelta(t));
+                }
+            }
+            kind @ ("tool_call" | "tool_call_update") => {
+                let id = update["toolCallId"].as_str().unwrap_or_default().to_string();
+                let idx = match self.tool_calls.iter().position(|t| t.id == id) {
+                    Some(i) => i,
+                    None => {
+                        let name = str_field(update, &["kind", "name"]).unwrap_or("acp");
+                        let title = str_field(update, &["title", "kind", "name"]).unwrap_or("tool");
+                        self.tool_calls.push(AcpToolCall {
+                            id: id.clone(),
+                            name: name.to_string(),
+                            title: title.to_string(),
+                            status: "pending".into(),
+                        });
+                        let _ = events.send(AgentEvent::ToolStart {
+                            id: id.clone(),
+                            name: name.to_string(),
+                            summary: title.to_string(),
+                            input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                        });
+                        self.tool_calls.len() - 1
+                    }
+                };
+                let call = &mut self.tool_calls[idx];
+                if kind == "tool_call_update" {
+                    if let Some(t) = update["title"].as_str() {
+                        call.title = t.to_string();
+                    }
+                }
+                let done = matches!(call.status.as_str(), "completed" | "failed");
+                if let Some(status) = update["status"].as_str() {
+                    call.status = status.to_string();
+                }
+                if !done && matches!(call.status.as_str(), "completed" | "failed") {
+                    let _ = events.send(AgentEvent::ToolDone {
+                        id,
+                        name: call.name.clone(),
+                        is_error: call.status == "failed",
+                        output: tool_output(update, &call.status),
+                        snapshot_step: None,
+                        diff_summary: None,
+                    });
+                }
+            }
+            "usage_update" => {
+                self.context_used = update["used"].as_u64().or(self.context_used);
+                self.context_size = update["size"].as_u64().or(self.context_size);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+}
+
+/// Concise tool output: text content blocks, diff paths, else `rawOutput`, else the status.
+fn tool_output(update: &Value, status: &str) -> String {
+    let mut parts = Vec::new();
+    for c in update["content"].as_array().into_iter().flatten() {
+        match c["type"].as_str() {
+            Some("content") => parts.extend(c["content"]["text"].as_str().map(str::to_string)),
+            Some("diff") => parts.push(format!("diff: {}", c["path"].as_str().unwrap_or("?"))),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        match &update["rawOutput"] {
+            Value::Null => {}
+            Value::String(s) => parts.push(s.clone()),
+            v => parts.push(v.to_string()),
+        }
+    }
+    let out = parts.join("\n");
+    let out = if out.trim().is_empty() { status.to_string() } else { out };
+    match out.char_indices().nth(TOOL_OUTPUT_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &out[..cut]),
+        None => out,
+    }
+}
+
+/// Reply to an agent-initiated JSON-RPC request. Permission prompts are auto-approved with the
+/// first allow option (zoe's OS sandbox + network guard are the real safety boundary); any
+/// other method gets `method not found` so the agent never blocks waiting on us.
+pub fn server_request_reply(msg: &Value) -> Value {
+    let id = msg["id"].clone();
+    if msg["method"] == "session/request_permission" {
+        let allow = msg["params"]["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with("allow")))
+            .and_then(|o| o["optionId"].as_str());
+        let outcome = match allow {
+            Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        return json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } })
+}
+
+/// Join harness instructions, a one-shot context handoff, and the user's text.
+fn compose_prompt(instructions: Option<&str>, handoff: Option<&str>, text: &str) -> String {
+    [instructions, handoff]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .chain(std::iter::once(text))
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+struct Conn {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+/// One ACP agent subprocess hosting at most one live session.
+pub struct AcpClient {
+    command: String,
+    args: Vec<String>,
+    model: String,
+    reasoning_effort: Option<String>,
+    /// Harness instructions (AGENTS.md layers) prepended to the first prompt of every session.
+    instructions: Option<String>,
+    /// Context carried into the next brand-new session (`/clear` handoff, resumed context).
+    pending_handoff: Option<String>,
+    session_id: Option<String>,
+    conn: Option<Conn>,
+    /// Stderr tail of the last subprocess that exited, for error reports.
+    last_stderr: Option<Arc<Mutex<String>>>,
+    next_id: u64,
+}
+
+impl AcpClient {
+    pub fn new(command: &str, args: Vec<String>, model: &str, reasoning_effort: Option<String>) -> Self {
+        Self {
+            command: command.to_string(),
+            args,
+            model: model.to_string(),
+            reasoning_effort,
+            instructions: None,
+            pending_handoff: None,
+            session_id: None,
+            conn: None,
+            last_stderr: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn from_resolved(r: &ResolvedModel) -> Self {
+        let command = r.command.as_deref().unwrap_or(crate::config::AGY_COMMAND);
+        Self::new(command, r.args.clone(), &r.model, r.reasoning_effort.clone())
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+
+    /// Whether `other` launches the same agent binary (so a switch can reuse the session).
+    pub fn same_agent(&self, other: &ResolvedModel) -> bool {
+        other.command.as_deref().unwrap_or(crate::config::AGY_COMMAND) == self.command
+            && other.args == self.args
+    }
+
+    pub fn set_instructions(&mut self, instructions: Option<String>) {
+        self.instructions = instructions;
+    }
+
+    pub fn has_pending_handoff(&self) -> bool {
+        self.pending_handoff.is_some()
+    }
+
+    /// `true` while the subprocess is running and a session is open; reaps a dead child.
+    pub fn is_session_live(&mut self) -> bool {
+        if let Some(c) = self.conn.as_mut() {
+            if !matches!(c.child.try_wait(), Ok(None)) {
+                self.conn = None;
+            }
+        }
+        if self.conn.is_none() {
+            self.session_id = None;
+        }
+        self.session_id.is_some()
+    }
+
+    /// Drop the current session; the next prompt opens a fresh `session/new` that starts
+    /// from `handoff` (if any). The subprocess is kept for reuse.
+    pub fn reset_session(&mut self, handoff: Option<String>) {
+        self.session_id = None;
+        self.pending_handoff = handoff.filter(|h| !h.trim().is_empty());
+    }
+
+    /// Change the effort (`thought_level`) live; applied at the next session if none is open.
+    pub async fn set_effort(&mut self, effort: Option<String>) -> Result<()> {
+        let model = self.model.clone();
+        self.reconfigure(&model, effort).await
+    }
+
+    /// Change model and effort, pushing changed values to an open session. Servers without
+    /// `session/set_config_option` are tolerated (the values still apply to new sessions).
+    pub async fn reconfigure(&mut self, model: &str, effort: Option<String>) -> Result<()> {
+        let model_changed = model != self.model;
+        let effort_changed = effort != self.reasoning_effort;
+        self.model = model.to_string();
+        self.reasoning_effort = effort;
+        if !self.is_session_live() {
+            return Ok(());
+        }
+        if model_changed {
+            self.set_config_option("model", &self.model.clone()).await;
+        }
+        if let (true, Some(e)) = (effort_changed, self.reasoning_effort.clone()) {
+            self.set_config_option("thought_level", &e).await;
+        }
+        Ok(())
+    }
+
+    /// Kill the subprocess (if any) and forget the session.
+    pub fn shutdown(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            let _ = c.child.start_kill();
+        }
+        self.session_id = None;
+    }
+
+    /// Run one prompt turn, streaming `session/update`s into `events`.
+    pub async fn prompt(
+        &mut self,
+        physics: &PhysicsRuntime,
+        text: &str,
+        events: &UnboundedSender<AgentEvent>,
+    ) -> Result<AcpTurnResult> {
+        let fresh = !self.is_session_live();
+        if fresh {
+            self.open_session(physics).await?;
+        }
+        let body = if fresh {
+            compose_prompt(self.instructions.as_deref(), self.pending_handoff.as_deref(), text)
+        } else {
+            text.to_string()
+        };
+        let params = json!({
+            "sessionId": self.session_id,
+            "prompt": [{ "type": "text", "text": body }],
+        });
+        let mut turn = AcpTurnResult::default();
+        let res = self
+            .call("session/prompt", params, None, |u| turn.apply(u, events))
+            .await;
+        // The handoff was delivered unless the agent died before reading it.
+        if res.is_ok() || self.session_id.is_some() {
+            self.pending_handoff = None;
+        }
+        let result = res?;
+        turn.stop_reason = result["stopReason"].as_str().map(str::to_string);
+        if let Some(u) = result.get("usage").filter(|u| u.is_object()) {
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            let usage = Usage {
+                input_tokens: n("inputTokens"),
+                output_tokens: n("outputTokens"),
+                cached_tokens: n("cachedReadTokens"),
+            };
+            let _ = events.send(AgentEvent::Usage(usage.clone()));
+            turn.usage = Some(usage);
+        }
+        Ok(turn)
+    }
+
+    /// Spawn (if needed), `initialize`, `session/new`, then apply model / thought level.
+    async fn open_session(&mut self, physics: &PhysicsRuntime) -> Result<()> {
+        if self.conn.is_none() {
+            self.spawn(physics)?;
+            let params = json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "zoe", "version": env!("CARGO_PKG_VERSION") },
+            });
+            self.call("initialize", params, Some(SETUP_TIMEOUT), |_| {}).await?;
+        }
+        let params = json!({
+            "cwd": physics.workdir().to_string_lossy(),
+            "mcpServers": [],
+        });
+        let res = self.call("session/new", params, Some(SETUP_TIMEOUT), |_| {}).await?;
+        let sid = res["sessionId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?;
+        self.session_id = Some(sid.to_string());
+        let current = |id: &str| {
+            res["configOptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|o| o["id"] == id)
+                .and_then(|o| o["currentValue"].as_str())
+                .map(str::to_string)
+        };
+        let wanted = [("model", Some(self.model.clone())), ("thought_level", self.reasoning_effort.clone())];
+        for (id, value) in wanted {
+            if let Some(v) = value.filter(|v| current(id).as_deref() != Some(v.as_str())) {
+                self.set_config_option(id, &v).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Best effort: a server rejecting the option must not fail the turn.
+    async fn set_config_option(&mut self, config_id: &str, value: &str) {
+        let params = json!({ "sessionId": self.session_id, "configId": config_id, "value": value });
+        let _ = self
+            .call("session/set_config_option", params, Some(SETUP_TIMEOUT), |_| {})
+            .await;
+    }
+
+    fn spawn(&mut self, physics: &PhysicsRuntime) -> Result<()> {
+        let mut cmd = physics.build_sandboxed_command(&self.command, &self.args);
+        cmd.kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn ACP agent `{}`", self.command))?;
+        let stdin = child.stdin.take().context("ACP agent stdin")?;
+        let stdout = BufReader::new(child.stdout.take().context("ACP agent stdout")?).lines();
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut err) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            // Drain stderr so a chatty agent never blocks; keep the tail for error reports.
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = err.read(&mut buf).await {
+                    let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if t.len() > STDERR_TAIL_BYTES * 2 {
+                        let mut cut = t.len() - STDERR_TAIL_BYTES;
+                        while !t.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        t.replace_range(..cut, "");
+                    }
+                }
+            });
+        }
+        self.session_id = None;
+        self.conn = Some(Conn { child, stdin, stdout, stderr_tail });
+        Ok(())
+    }
+
+    /// Send one request and pump the stream until its response arrives, routing
+    /// notifications to `on_update` and answering agent-initiated requests.
+    async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        on_update: impl FnMut(&Value),
+    ) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let fut = self.exchange(id, method, params, on_update);
+        let res = match timeout {
+            Some(t) => tokio::time::timeout(t, fut)
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", t.as_secs()))),
+            None => fut.await,
+        };
+        res.map_err(|e| {
+            let tail = self.stderr_tail();
+            if self.conn.is_none() && !tail.is_empty() {
+                e.context(format!("ACP {method} failed (agent stderr: {tail})"))
+            } else {
+                e.context(format!("ACP {method} failed"))
+            }
+        })
+    }
+
+    async fn exchange(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        mut on_update: impl FnMut(&Value),
+    ) -> Result<Value> {
+        let Some(conn) = self.conn.as_mut() else { bail!("ACP agent is not running") };
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(e) = write_line(&mut conn.stdin, &req).await {
+            self.drop_conn();
+            return Err(e);
+        }
+        loop {
+            let line = match conn.stdout.next_line().await {
+                Ok(Some(l)) => l,
+                res => {
+                    let why = res.err().map(|e| e.to_string()).unwrap_or_else(|| "EOF".into());
+                    self.drop_conn();
+                    bail!("ACP agent exited ({why})");
+                }
+            };
+            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            match (msg.get("id"), msg.get("method")) {
+                (Some(_), Some(_)) => write_line(&mut conn.stdin, &server_request_reply(&msg)).await?,
+                (None, Some(m)) => {
+                    if m == "session/update" {
+                        on_update(&msg["params"]["update"]);
+                    }
+                }
+                (Some(rid), None) if rid.as_u64() == Some(id) => {
+                    if let Some(err) = msg.get("error") {
+                        bail!(
+                            "{} (code {})",
+                            err["message"].as_str().unwrap_or("error"),
+                            err["code"]
+                        );
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The agent's stdout closed: forget the process (keeping its stderr tail readable).
+    fn drop_conn(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            let _ = c.child.start_kill();
+            self.last_stderr = Some(Arc::clone(&c.stderr_tail));
+        }
+        self.session_id = None;
+    }
+
+    fn stderr_tail(&self) -> String {
+        let tail = self.conn.as_ref().map(|c| &c.stderr_tail).or(self.last_stderr.as_ref());
+        tail.map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn write_line(stdin: &mut ChildStdin, msg: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(msg)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+/// Tiny scripted ACP v1 stdio agent used by unit tests (here and in `agent`). Every message it
+/// receives is appended to the log file passed as `argv[1]`.
+#[cfg(test)]
+pub(crate) const MOCK_ACP_PY: &str = r#"
+import json, sys
+log = open(sys.argv[1], "a")
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def recv():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    log.write(line); log.flush()
+    return json.loads(line)
+def update(sid, u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+sessions = 0
+turns = 0
+while True:
+    msg = recv()
+    m, i, p = msg.get("method"), msg.get("id"), msg.get("params", {})
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities":
+              {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}}})
+    elif m == "session/new":
+        sessions += 1
+        send({"jsonrpc": "2.0", "id": i, "result": {"sessionId": "s%d" % sessions, "configOptions": [
+            {"id": "model", "currentValue": "gemini-4-carbon", "options": []},
+            {"id": "thought_level", "currentValue": "medium", "options": []},
+            {"id": "mode", "currentValue": "default", "options": []}]}})
+    elif m == "session/set_config_option":
+        if p.get("value") == "max":
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32602, "message": "bad value"}})
+        else:
+            send({"jsonrpc": "2.0", "id": i, "result": {}})
+    elif m == "session/prompt":
+        sid, text = p["sessionId"], p["prompt"][0]["text"]
+        if "CRASH" in text:
+            sys.stderr.write("boom: agent crashed\n"); sys.stderr.flush(); sys.exit(3)
+        turns += 1
+        open("acp_out.txt", "w").write("turn %d\n" % turns)
+        update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}})
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run ls",
+                     "kind": "execute", "status": "pending", "rawInput": {"command": "ls"}})
+        send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
+            "sessionId": sid, "toolCall": {"toolCallId": "t1"}, "options": [
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+                {"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}})
+        recv()
+        send({"jsonrpc": "2.0", "id": 901, "method": "fs/read_text_file", "params": {"path": "x"}})
+        recv()
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "a.txt"}}]})
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Edit b.rs",
+                     "kind": "edit", "status": "failed", "rawOutput": "denied"})
+        update(sid, {"sessionUpdate": "usage_update", "used": 1234, "size": 200000})
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "world"}})
+        send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": "end_turn", "usage": {
+            "inputTokens": 1000, "outputTokens": 20, "cachedReadTokens": 800,
+            "cachedWriteTokens": 0, "thoughtTokens": 5, "totalTokens": 1025}}})
+"#;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    /// `(command, args)` launching the mock agent, logging to `log`.
+    pub(crate) fn mock_agent(dir: &std::path::Path) -> (String, Vec<String>, std::path::PathBuf) {
+        let script = dir.join("mock_acp.py");
+        std::fs::write(&script, MOCK_ACP_PY).unwrap();
+        let log = dir.join("acp.log");
+        let args = vec![
+            "-I".into(),
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+        ];
+        ("python3".into(), args, log)
+    }
+
+    pub(crate) fn logged(log: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn permission_requests_pick_first_allow_option_and_unknown_methods_error() {
+        let req = json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "options": [
+                {"optionId": "r", "kind": "reject_once"},
+                {"optionId": "a1", "kind": "allow_always"},
+                {"optionId": "a2", "kind": "allow_once"}]}});
+        let reply = server_request_reply(&req);
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["result"]["outcome"], json!({"outcome": "selected", "optionId": "a1"}));
+
+        let none = json!({"id": "x", "method": "session/request_permission", "params": {"options": [
+            {"optionId": "r", "kind": "reject_once"}]}});
+        assert_eq!(server_request_reply(&none)["result"]["outcome"]["outcome"], "cancelled");
+
+        let unknown = server_request_reply(&json!({"id": 3, "method": "terminal/create"}));
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(unknown["id"], 3);
+    }
+
+    #[test]
+    fn compose_prompt_prepends_instructions_and_handoff_once() {
+        assert_eq!(compose_prompt(None, None, "hi"), "hi");
+        assert_eq!(
+            compose_prompt(Some("rules"), Some(" handoff \n"), "hi"),
+            "rules\n\n---\n\nhandoff\n\n---\n\nhi"
+        );
+        assert_eq!(compose_prompt(Some(""), Some("h"), "hi"), "h\n\n---\n\nhi");
+    }
+
+    #[test]
+    fn tool_output_is_concise_and_capped() {
+        let u = json!({"content": [{"type": "diff", "path": "a.rs"}], "rawOutput": "ignored"});
+        assert_eq!(tool_output(&u, "completed"), "diff: a.rs");
+        assert_eq!(tool_output(&json!({"rawOutput": {"code": 1}}), "failed"), "{\"code\":1}");
+        assert_eq!(tool_output(&json!({}), "completed"), "completed");
+        let long = json!({"rawOutput": "é".repeat(TOOL_OUTPUT_MAX_CHARS + 5)});
+        assert_eq!(tool_output(&long, "completed").chars().count(), TOOL_OUTPUT_MAX_CHARS + 1);
+    }
+
+    #[tokio::test]
+    async fn mock_agent_full_protocol_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.path().join("store"), false).await.unwrap();
+        let (cmd, args, log) = mock_agent(dir.path());
+        let mut acp = AcpClient::new(&cmd, args, "gemini-4-neon", Some("medium".into()));
+        acp.set_instructions(Some("RULES".into()));
+        acp.reset_session(Some("HANDOFF".into()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let turn = acp.prompt(&physics, "first", &tx).await.unwrap();
+        assert_eq!(turn.text, "Hello world");
+        assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!((turn.context_used, turn.context_size), (Some(1234), Some(200000)));
+        let u = turn.usage.as_ref().unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cached_tokens), (1000, 20, 800));
+        assert_eq!(
+            turn.tool_calls,
+            vec![
+                AcpToolCall { id: "t1".into(), name: "execute".into(), title: "Run ls".into(), status: "completed".into() },
+                AcpToolCall { id: "t2".into(), name: "edit".into(), title: "Edit b.rs".into(), status: "failed".into() },
+            ]
+        );
+        assert_eq!(turn.transcript(), "Hello world\n\n[ACP tool calls]\n- Run ls (completed)\n- Edit b.rs (failed)");
+
+        let events = drain(&mut rx);
+        assert!(matches!(&events[0], AgentEvent::ThinkingDelta(t) if t == "hmm"));
+        assert!(matches!(&events[1], AgentEvent::TextDelta(t) if t == "Hello "));
+        assert!(matches!(&events[2], AgentEvent::ToolStart { id, name, summary, input }
+            if id == "t1" && name == "execute" && summary == "Run ls" && input["command"] == "ls"));
+        assert!(matches!(&events[3], AgentEvent::ToolDone { id, is_error: false, output, .. }
+            if id == "t1" && output == "a.txt"));
+        assert!(matches!(&events[4], AgentEvent::ToolStart { id, .. } if id == "t2"));
+        assert!(matches!(&events[5], AgentEvent::ToolDone { id, is_error: true, output, .. }
+            if id == "t2" && output == "denied"));
+        assert!(matches!(&events[6], AgentEvent::TextDelta(t) if t == "world"));
+        assert!(matches!(&events[7], AgentEvent::Usage(u) if u.cached_tokens == 800));
+        assert_eq!(events.len(), 8);
+
+        let msgs = logged(&log);
+        assert_eq!(msgs[0]["method"], "initialize");
+        assert_eq!(msgs[0]["params"]["protocolVersion"], 1);
+        assert_eq!(msgs[0]["params"]["clientInfo"]["name"], "zoe");
+        assert_eq!(msgs[1]["method"], "session/new");
+        assert_eq!(msgs[1]["params"]["cwd"], physics.workdir().to_string_lossy().as_ref());
+        // Only the model differs from the server's current values.
+        assert_eq!(msgs[2]["method"], "session/set_config_option");
+        assert_eq!((&msgs[2]["params"]["configId"], &msgs[2]["params"]["value"]), (&json!("model"), &json!("gemini-4-neon")));
+        assert_eq!(msgs[3]["method"], "session/prompt");
+        assert_eq!(msgs[3]["params"]["sessionId"], "s1");
+        assert_eq!(msgs[3]["params"]["prompt"][0]["text"], "RULES\n\n---\n\nHANDOFF\n\n---\n\nfirst");
+        assert_eq!(msgs[4]["id"], 900);
+        assert_eq!(msgs[4]["result"]["outcome"], json!({"outcome": "selected", "optionId": "yes"}));
+        assert_eq!((&msgs[5]["id"], &msgs[5]["error"]["code"]), (&json!(901), &json!(-32601)));
+
+        // Same session: no handoff or instructions; effort change is pushed live and an
+        // unsupported value is tolerated.
+        acp.set_effort(Some("high".into())).await.unwrap();
+        acp.set_effort(Some("max".into())).await.unwrap();
+        assert_eq!(acp.reasoning_effort(), Some("max"));
+        acp.prompt(&physics, "second", &tx).await.unwrap();
+        let msgs = logged(&log);
+        let n = msgs.len();
+        assert_eq!(msgs[n - 5]["params"], json!({"sessionId": "s1", "configId": "thought_level", "value": "high"}));
+        assert_eq!(msgs[n - 4]["params"]["value"], "max");
+        assert_eq!(msgs[n - 3]["params"]["prompt"][0]["text"], "second");
+
+        // reset_session: fresh session/new on the same process, handoff prepended once.
+        acp.reset_session(Some("BRIEF".into()));
+        acp.prompt(&physics, "third", &tx).await.unwrap();
+        acp.prompt(&physics, "fourth", &tx).await.unwrap();
+        let prompts: Vec<_> = logged(&log)
+            .into_iter()
+            .filter(|m| m["method"] == "session/prompt")
+            .map(|m| (m["params"]["sessionId"].clone(), m["params"]["prompt"][0]["text"].clone()))
+            .collect();
+        assert_eq!(prompts[2], (json!("s2"), json!("RULES\n\n---\n\nBRIEF\n\n---\n\nthird")));
+        assert_eq!(prompts[3], (json!("s2"), json!("fourth")));
+        assert_eq!(logged(&log).iter().filter(|m| m["method"] == "initialize").count(), 1);
+
+        // A crash surfaces stderr and the next prompt respawns a clean process + session.
+        let err = acp.prompt(&physics, "CRASH", &tx).await.unwrap_err();
+        assert!(format!("{err:#}").contains("ACP agent exited"), "{err:#}");
+        assert!(!acp.is_session_live());
+        acp.reset_session(Some("RESUMED".into()));
+        let turn = acp.prompt(&physics, "after", &tx).await.unwrap();
+        assert_eq!(turn.text, "Hello world");
+        let msgs = logged(&log);
+        assert_eq!(msgs.iter().filter(|m| m["method"] == "initialize").count(), 2);
+        let last_prompt = msgs.iter().rev().find(|m| m["method"] == "session/prompt").unwrap();
+        assert_eq!(last_prompt["params"]["sessionId"], "s1", "new process numbers sessions anew");
+        assert_eq!(last_prompt["params"]["prompt"][0]["text"], "RULES\n\n---\n\nRESUMED\n\n---\n\nafter");
+        acp.shutdown();
+        assert!(!acp.is_session_live());
+    }
+}

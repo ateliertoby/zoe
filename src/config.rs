@@ -16,6 +16,9 @@ pub enum ProviderKind {
     #[serde(rename = "openrouter", alias = "open_router")]
     OpenRouter,
     Codex,
+    /// Agent Client Protocol (v1) stdio agent such as Google Antigravity (`agy acp`).
+    #[serde(rename = "acp")]
+    Acp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -60,6 +63,12 @@ pub struct ModelProfile {
     /// Prompt caching annotation dialect (`off`, `top-level`, `content-part`).
     #[serde(default)]
     pub cache_style: Option<CacheStyle>,
+    /// ACP agent executable (`provider = "acp"`); defaults to `agy`.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// ACP agent arguments; default to the `agy` preset args when `command` is omitted.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,6 +202,26 @@ pub struct ResolvedModel {
     pub session_header: Option<String>,
     pub reasoning_passback: bool,
     pub cache_style: CacheStyle,
+    /// ACP agent executable (only for `ProviderKind::Acp`).
+    pub command: Option<String>,
+    /// ACP agent arguments (only for `ProviderKind::Acp`).
+    pub args: Vec<String>,
+}
+
+/// Built-in ACP agent (Google Antigravity) launched by the `agy` preset.
+pub const AGY_COMMAND: &str = "agy";
+pub const AGY_ARGS: [&str; 3] = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"];
+
+/// `(command, args)` for an ACP profile: explicit values win, otherwise the `agy` preset.
+fn acp_command(command: Option<&str>, args: &[String]) -> (Option<String>, Vec<String>) {
+    match command {
+        Some(c) => (Some(c.to_string()), args.to_vec()),
+        None if args.is_empty() => (
+            Some(AGY_COMMAND.to_string()),
+            AGY_ARGS.iter().map(|a| a.to_string()).collect(),
+        ),
+        None => (Some(AGY_COMMAND.to_string()), args.to_vec()),
+    }
 }
 
 /// CLI override options for model resolution.
@@ -228,6 +257,27 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
     // 1. Check if requested name (or default_model) matches a profile in config.toml
     let requested_name = ov.model.as_deref().or(cfg.default_model.as_deref());
 
+    // A built-in preset name (`-m agy`, `default_model = "codex"`) selects its provider with
+    // the preset's default model unless a configured profile of the same name shadows it.
+    let preset_ov;
+    let preset = requested_name.filter(|n| {
+        !cfg.models.contains_key(*n)
+            && builtin_preset(n).is_some()
+            && ov.provider.is_none()
+            && ov.base_url.is_none()
+    });
+    let ov = match preset.and_then(builtin_preset) {
+        Some(kind) => {
+            preset_ov = ModelOverrides {
+                model: None,
+                provider: Some(kind),
+                ..ov.clone()
+            };
+            &preset_ov
+        }
+        None => ov,
+    };
+
     if let Some(name) = requested_name {
         if let Some(prof) = cfg.models.get(name) {
             let provider = ov.provider.unwrap_or(prof.provider);
@@ -243,7 +293,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 prof.secret.as_deref(),
                 prof.api_key_env.as_deref(),
             );
-            if provider != ProviderKind::Codex && api_key.is_empty() && !is_local_url(&base_url) {
+            if needs_api_key(provider) && api_key.is_empty() && !is_local_url(&base_url) {
                 bail!(
                     "API key is missing for profile `{name}` ({provider:?}). Run `zoe auth set {}` or set {}.",
                     prof.secret.as_deref().unwrap_or(default_secret_name(provider)),
@@ -260,6 +310,11 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
             let cache_style = prof
                 .cache_style
                 .unwrap_or_else(|| default_cache_style(provider, &base_url));
+            let (command, args) = if provider == ProviderKind::Acp {
+                acp_command(prof.command.as_deref(), &prof.args)
+            } else {
+                (None, Vec::new())
+            };
             return Ok(ResolvedModel {
                 name: name.to_string(),
                 provider,
@@ -278,6 +333,8 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 session_header,
                 reasoning_passback,
                 cache_style,
+                command,
+                args,
             });
         }
     }
@@ -349,7 +406,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         );
     };
 
-    if provider != ProviderKind::Codex && api_key.is_empty() && !is_local_url(&base_url) {
+    if needs_api_key(provider) && api_key.is_empty() && !is_local_url(&base_url) {
         bail!(
             "API key is missing for {model} ({base_url}). Run `zoe auth set {}` or set {}.",
             default_secret_name(provider),
@@ -360,9 +417,14 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
     let session_header = default_session_header(provider).map(str::to_string);
     let reasoning_passback = default_reasoning_passback(provider, &base_url);
     let cache_style = default_cache_style(provider, &base_url);
+    let (command, args) = if provider == ProviderKind::Acp {
+        acp_command(None, &[])
+    } else {
+        (None, Vec::new())
+    };
 
     Ok(ResolvedModel {
-        name: model.clone(),
+        name: preset.map(str::to_string).unwrap_or_else(|| model.clone()),
         provider,
         model,
         base_url,
@@ -377,11 +439,18 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         session_header,
         reasoning_passback,
         cache_style,
+        command,
+        args,
     })
 }
 
+/// Codex (OAuth file) and ACP agents (own login) need no API key.
+fn needs_api_key(p: ProviderKind) -> bool {
+    !matches!(p, ProviderKind::Codex | ProviderKind::Acp)
+}
+
 /// Built-in zero-config preset names accepted by `/model <name>` without a `config.toml` profile.
-pub const BUILTIN_PRESETS: [&str; 4] = ["gemini", "codex", "opencode", "openrouter"];
+pub const BUILTIN_PRESETS: [&str; 5] = ["gemini", "codex", "opencode", "openrouter", "agy"];
 
 /// Map a built-in preset name to its provider kind.
 pub fn builtin_preset(name: &str) -> Option<ProviderKind> {
@@ -390,6 +459,7 @@ pub fn builtin_preset(name: &str) -> Option<ProviderKind> {
         "codex" => Some(ProviderKind::Codex),
         "opencode" | "opencode-go" => Some(ProviderKind::OpenCodeGo),
         "openrouter" => Some(ProviderKind::OpenRouter),
+        "agy" => Some(ProviderKind::Acp),
         _ => None,
     }
 }
@@ -456,7 +526,7 @@ fn resolve_api_key(
     profile_secret: Option<&str>,
     profile_env: Option<&str>,
 ) -> String {
-    if provider == ProviderKind::Codex {
+    if !needs_api_key(provider) {
         return String::new();
     }
     if let Some(k) = override_key.filter(|s| !s.is_empty()) {
@@ -487,6 +557,7 @@ pub fn default_base_url(p: ProviderKind) -> &'static str {
         ProviderKind::OpenCodeGo => "https://opencode.ai/zen/go/v1",
         ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
         ProviderKind::Codex => "https://chatgpt.com/backend-api/codex",
+        ProviderKind::Acp => "",
     }
 }
 
@@ -498,12 +569,16 @@ pub fn default_model_id(p: ProviderKind) -> &'static str {
         ProviderKind::OpenCodeGo => "glm-5",
         ProviderKind::OpenRouter => "anthropic/claude-sonnet-4",
         ProviderKind::Codex => "gpt-5.3-codex",
+        ProviderKind::Acp => "gemini-4-neon",
     }
 }
 
 fn default_reasoning_effort(p: ProviderKind) -> Option<&'static str> {
     match p {
-        ProviderKind::Gemini | ProviderKind::OpenCodeGo | ProviderKind::Codex => Some("medium"),
+        ProviderKind::Gemini
+        | ProviderKind::OpenCodeGo
+        | ProviderKind::Codex
+        | ProviderKind::Acp => Some("medium"),
         _ => None,
     }
 }
@@ -524,6 +599,7 @@ pub fn default_secret_name(p: ProviderKind) -> &'static str {
         ProviderKind::OpenCodeGo => "opencode-go",
         ProviderKind::OpenRouter => "openrouter",
         ProviderKind::Codex => "codex",
+        ProviderKind::Acp => "acp",
     }
 }
 
@@ -535,6 +611,7 @@ pub fn default_env_name(p: ProviderKind) -> &'static str {
         ProviderKind::OpenCodeGo => "OPENCODE_GO_API_KEY",
         ProviderKind::OpenRouter => "OPENROUTER_API_KEY",
         ProviderKind::Codex => "CODEX_AUTH",
+        ProviderKind::Acp => "ACP_AUTH",
     }
 }
 
@@ -551,7 +628,7 @@ fn default_env_key(p: ProviderKind) -> Option<String> {
         ProviderKind::Gemini => read("GEMINI_API_KEY").or_else(|| read("GOOGLE_API_KEY")),
         ProviderKind::OpenCodeGo => read("OPENCODE_GO_API_KEY"),
         ProviderKind::OpenRouter => read("OPENROUTER_API_KEY"),
-        ProviderKind::Codex => None,
+        ProviderKind::Codex | ProviderKind::Acp => None,
     }
 }
 
@@ -686,10 +763,10 @@ api_key = "k"
 "#;
         let cfg: FileConfig = toml::from_str(toml_str).unwrap();
         let names = available_profile_names(&cfg);
-        assert_eq!(names, vec!["gemini", "sol", "codex", "opencode", "openrouter"]);
+        assert_eq!(names, vec!["gemini", "sol", "codex", "opencode", "openrouter", "agy"]);
         assert_eq!(
             available_profile_names(&FileConfig::default()),
-            vec!["gemini", "codex", "opencode", "openrouter"]
+            vec!["gemini", "codex", "opencode", "openrouter", "agy"]
         );
     }
 
@@ -765,6 +842,65 @@ api_key = "k"
         assert_eq!(parsed.web.fetch_cap, 4000);
         assert_eq!(parsed.web.timeout_secs, 20);
         assert_eq!(parsed.web.gemini_model, "gemini-x");
+    }
+
+    #[test]
+    fn builtin_agy_preset_resolves_to_acp_without_api_key() {
+        let agy_args = vec!["acp", "--dangerously-skip-permissions", "--disable-telemetry"];
+        let cfg = FileConfig::default();
+        // `/model agy` (TUI) path.
+        let ov = overrides_for_profile(&cfg, Some("agy"), None);
+        assert_eq!(ov.provider, Some(ProviderKind::Acp));
+        let r = resolve_model(&cfg, &ov).unwrap();
+        assert_eq!(r.provider, ProviderKind::Acp);
+        assert_eq!(r.command.as_deref(), Some("agy"));
+        assert_eq!(r.args, agy_args);
+        assert_eq!(r.model, "gemini-4-neon");
+        assert_eq!(r.reasoning_effort.as_deref(), Some("medium"));
+        assert!(r.api_key.is_empty());
+
+        // `-m agy` and `default_model = "agy"` paths, with an effort override.
+        let r = resolve_model(
+            &cfg,
+            &ModelOverrides { model: Some("agy".into()), reasoning_effort: Some("high".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!((r.provider, r.model.as_str()), (ProviderKind::Acp, "gemini-4-neon"));
+        assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
+        let cfg: FileConfig = toml::from_str("default_model = \"agy\"\n").unwrap();
+        let r = resolve_model(&cfg, &ModelOverrides::default()).unwrap();
+        assert_eq!(r.command.as_deref(), Some("agy"));
+        assert_eq!(r.args, agy_args);
+    }
+
+    #[test]
+    fn custom_acp_profiles_parse_with_command_args_and_agy_defaults() {
+        let toml_str = r#"
+[models.myacp]
+provider = "acp"
+command = "/opt/bin/my-agent"
+args = ["--stdio"]
+model = "gemini-4-carbon"
+reasoning_effort = "xhigh"
+
+[models.agyplain]
+provider = "acp"
+model = "claude-opus-5-5"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let ov = |n: &str| ModelOverrides { model: Some(n.into()), ..Default::default() };
+        let r = resolve_model(&cfg, &ov("myacp")).unwrap();
+        assert_eq!(r.provider, ProviderKind::Acp);
+        assert_eq!(r.command.as_deref(), Some("/opt/bin/my-agent"));
+        assert_eq!(r.args, vec!["--stdio"]);
+        assert_eq!(r.model, "gemini-4-carbon");
+        assert_eq!(r.reasoning_effort.as_deref(), Some("xhigh"));
+        assert!(r.api_key.is_empty());
+
+        let r = resolve_model(&cfg, &ov("agyplain")).unwrap();
+        assert_eq!(r.command.as_deref(), Some("agy"));
+        assert_eq!(r.args, vec!["acp", "--dangerously-skip-permissions", "--disable-telemetry"]);
+        assert_eq!(r.model, "claude-opus-5-5");
     }
 
     #[test]

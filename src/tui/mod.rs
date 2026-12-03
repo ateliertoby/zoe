@@ -5,10 +5,10 @@ pub mod state;
 use crate::agent::{Agent, AgentEvent, run_review};
 use crate::brief;
 use crate::config::{
-    BriefConfig, FileConfig, available_profile_names, default_config_path, load_file_config,
-    overrides_for_profile, resolve_model,
+    BriefConfig, FileConfig, ResolvedModel, available_profile_names, default_config_path,
+    load_file_config, overrides_for_profile, resolve_model,
 };
-use crate::provider::{LlmProvider, Usage, build_provider};
+use crate::provider::{Usage, build_provider};
 use crate::session::BoundaryKind;
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use anyhow::Result;
@@ -178,15 +178,11 @@ fn effort_label(model: &str, effort: Option<&str>) -> String {
     }
 }
 
-/// Resolve and build a provider for `profile` (optionally forcing an effort level).
-fn build_for_profile(
-    profile: Option<&str>,
-    effort: Option<String>,
-) -> Result<Box<dyn LlmProvider>> {
+/// Resolve `profile` (optionally forcing an effort level) from the freshly reloaded config.
+fn resolve_profile(profile: Option<&str>, effort: Option<String>) -> Result<ResolvedModel> {
     let cfg = reload_config()?;
     let ov = overrides_for_profile(&cfg, profile, effort);
-    let resolved = resolve_model(&cfg, &ov)?;
-    build_provider(&resolved)
+    resolve_model(&cfg, &ov)
 }
 
 /// Verbatim recent exchanges carried by a seamless `/clear`, and their character budget.
@@ -205,7 +201,7 @@ async fn await_brief_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
 
 /// Current `.zoe/brief.md`, bootstrapping it from the live context with the active provider
 /// (warm prompt cache) when missing. `Ok(None)` if there is no brief and nothing to brief.
-async fn ensure_brief(agent: &Agent, max_chars: usize) -> Result<Option<(String, bool)>> {
+async fn ensure_brief(agent: &mut Agent, max_chars: usize) -> Result<Option<(String, bool)>> {
     if let Some(b) = brief::read_brief(agent.workdir()) {
         return Ok(Some((b, false)));
     }
@@ -221,7 +217,7 @@ async fn ensure_brief(agent: &Agent, max_chars: usize) -> Result<Option<(String,
 /// 3-layer seamless handoff shared by `/clear` and the end-of-turn auto-clear: history pointer,
 /// freshest `.zoe/brief.md`, and verbatim tail, all captured before the boundary is pushed.
 async fn build_clear_handoff(
-    agent: &Agent,
+    agent: &mut Agent,
     brief_max_chars: usize,
     brief_task: &mut Option<tokio::task::JoinHandle<()>>,
     ev_tx: &mpsc::UnboundedSender<WorkerEvent>,
@@ -317,7 +313,7 @@ fn spawn_brief_update(
         let res = async {
             let cfg = reload_config()?;
             let name = cfg.brief.resolve_profile(&cfg).or(active_profile);
-            let provider = build_for_profile(name.as_deref(), None)?;
+            let provider = build_provider(&resolve_profile(name.as_deref(), None)?)?;
             brief::update_brief(provider.as_ref(), &workdir, &git, &turn, max_chars).await
         }
         .await;
@@ -431,7 +427,15 @@ pub async fn run_tui(
                         keepwarm.armed = false;
                         continue;
                     }
-                    let res = agent.keepwarm_ping().await;
+                    let res = match agent.keepwarm_ping().await {
+                        Ok(Some(u)) => Ok(u),
+                        // ACP agents manage their own cache: nothing to keep warm.
+                        Ok(None) => {
+                            keepwarm.armed = false;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    };
                     let ks = keepwarm.on_ping(&res);
                     let note = match (&ks, &res) {
                         (KeepwarmState::Cold, Ok(u)) => Some(format!(
@@ -482,7 +486,8 @@ pub async fn run_tui(
                     match res {
                         // An end-of-turn auto-clear/compact leaves a context that was never sent
                         // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
-                        Ok(()) if agent.last_input_tokens() > 0 => {
+                        // ACP agents manage their own prompt cache: never arm keepwarm.
+                        Ok(()) if agent.last_input_tokens() > 0 && !agent.is_acp() => {
                             keepwarm_change = keepwarm.arm()
                         }
                         Ok(()) => keepwarm_change = keepwarm.pause(),
@@ -534,9 +539,13 @@ pub async fn run_tui(
                     let _ = ev_tx.send(ev);
                 }
                 WorkerCmd::SwitchModel(name) => {
-                    let ev = match build_for_profile(Some(&name), None) {
-                        Ok(p) => {
-                            agent.set_provider(p);
+                    let res = async {
+                        let resolved = resolve_profile(Some(&name), None)?;
+                        agent.switch_model(&resolved).await
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(()) => {
                             profile = Some(name.clone());
                             // Prompt caches are per model: the old cache cannot be kept warm.
                             keepwarm_change = keepwarm.pause();
@@ -559,9 +568,13 @@ pub async fn run_tui(
                     let _ = ev_tx.send(ev);
                 }
                 WorkerCmd::SetEffort(level) => {
-                    let ev = match build_for_profile(profile.as_deref(), Some(level.clone())) {
-                        Ok(p) => {
-                            agent.set_provider(p);
+                    let res = async {
+                        let resolved = resolve_profile(profile.as_deref(), Some(level.clone()))?;
+                        agent.switch_model(&resolved).await
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(()) => {
                             keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
@@ -592,7 +605,7 @@ pub async fn run_tui(
                         let handoff = if blank || !brief_cfg.enabled {
                             None
                         } else {
-                            build_clear_handoff(&agent, brief_cfg.max_chars, &mut brief_task, &ev_tx)
+                            build_clear_handoff(&mut agent, brief_cfg.max_chars, &mut brief_task, &ev_tx)
                                 .await?
                         };
                         agent.clear_context(handoff.clone())?;
@@ -609,7 +622,7 @@ pub async fn run_tui(
                 WorkerCmd::ShowBrief => {
                     await_brief_task(&mut brief_task).await;
                     let res = if brief_cfg.enabled {
-                        ensure_brief(&agent, brief_cfg.max_chars).await
+                        ensure_brief(&mut agent, brief_cfg.max_chars).await
                     } else {
                         Ok(brief::read_brief(agent.workdir()).map(|b| (b, false)))
                     };
