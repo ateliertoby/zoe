@@ -169,22 +169,35 @@ impl Default for WebConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 100;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileConfig {
-    #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default)]
+    /// Max API tool-call rounds per user turn (default 100; 0 disables the cap).
+    pub max_tool_rounds: usize,
     pub guard: GuardConfig,
-    #[serde(default)]
     pub context: ContextConfig,
-    #[serde(default)]
     pub cache: CacheConfig,
-    #[serde(default)]
     pub brief: BriefConfig,
-    #[serde(default)]
     pub web: WebConfig,
-    #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        Self {
+            default_model: None,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            guard: GuardConfig::default(),
+            context: ContextConfig::default(),
+            cache: CacheConfig::default(),
+            brief: BriefConfig::default(),
+            web: WebConfig::default(),
+            models: BTreeMap::new(),
+        }
+    }
 }
 
 /// Fully resolved runtime model settings ready to construct a provider.
@@ -994,6 +1007,12 @@ api_key = "k"
         let parsed: FileConfig = toml::from_str("[cache]\nkeepwarm_secs = 240\n").unwrap();
         assert_eq!(parsed.cache.keepwarm_secs, 240);
         assert_eq!(parsed.context.compact_at_tokens, 300_000);
+        assert_eq!(parsed.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+
+        let parsed: FileConfig = toml::from_str("max_tool_rounds = 0\n").unwrap();
+        assert_eq!(parsed.max_tool_rounds, 0);
+        let parsed: FileConfig = toml::from_str("max_tool_rounds = 250\n").unwrap();
+        assert_eq!(parsed.max_tool_rounds, 250);
     }
 
     #[test]
