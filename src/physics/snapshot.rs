@@ -6,12 +6,14 @@ use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{IsTerminal, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 /// How files are cloned into the snapshot store.
@@ -85,6 +87,38 @@ pub struct Timeline {
     pub snapshots: Vec<Snapshot>,
 }
 
+/// Append-only JSONL timeline record so large workspaces only persist per-step deltas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TimelineRecord {
+    Header {
+        workdir: PathBuf,
+        ignore_dirs: Vec<String>,
+    },
+    Snapshot {
+        step: usize,
+        parent: Option<usize>,
+        label: String,
+        ts_unix_ms: u64,
+        duration_ms: u64,
+        entries: BTreeMap<String, EntryKind>,
+        diff: StepDiff,
+    },
+    Delta {
+        step: usize,
+        parent: usize,
+        label: String,
+        ts_unix_ms: u64,
+        duration_ms: u64,
+        upsert: BTreeMap<String, EntryKind>,
+        remove: Vec<String>,
+        diff: StepDiff,
+    },
+    Head {
+        current_step: usize,
+    },
+}
+
 /// A contiguous byte range where two files differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ByteHunk {
@@ -128,14 +162,37 @@ pub struct SnapshotEngine {
 }
 
 impl SnapshotEngine {
-    /// Default directories skipped during per-command scans (build caches).
+    /// Default directories skipped during per-command scans (build & engine caches).
     /// `.git` is intentionally NOT ignored so destructive git commands are 100% restorable.
     pub fn default_ignores() -> Vec<String> {
-        vec![
-            ".zoe".to_string(),
-            "target".to_string(),
-            "node_modules".to_string(),
+        [
+            ".zoe",
+            "target",
+            "node_modules",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            "dist",
+            "build",
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".parcel-cache",
+            ".gradle",
+            "Pods",
+            "DerivedData",
+            "Library",
+            "Temp",
+            "Intermediate",
+            "DerivedDataCache",
+            "Saved",
+            ".cache",
         ]
+        .into_iter()
+        .map(String::from)
+        .collect()
     }
 
     /// Open an existing timeline store or initialize step 0 (baseline).
@@ -146,7 +203,7 @@ impl SnapshotEngine {
     pub fn open_or_init_with_ignores(
         workdir: impl AsRef<Path>,
         store_dir: impl AsRef<Path>,
-        ignore_dirs: Vec<String>,
+        mut ignore_dirs: Vec<String>,
     ) -> Result<Self> {
         let workdir = fs::canonicalize(workdir.as_ref())
             .with_context(|| format!("canonicalize workdir {}", workdir.as_ref().display()))?;
@@ -155,10 +212,23 @@ impl SnapshotEngine {
             .with_context(|| format!("create snapshot store {}", store_dir.display()))?;
         let store_dir = fs::canonicalize(&store_dir)?;
 
-        let timeline_path = store_dir.join("timeline.json");
-        if timeline_path.exists() {
-            let raw = fs::read_to_string(&timeline_path)?;
-            let timeline: Timeline = serde_json::from_str(&raw)?;
+        merge_ignore_rules(&mut ignore_dirs, load_zoeignore(&workdir));
+
+        let jsonl_path = store_dir.join("timeline.jsonl");
+        let legacy_path = store_dir.join("timeline.json");
+        if jsonl_path.exists() {
+            let mut timeline = load_timeline_jsonl(&jsonl_path)?;
+            merge_ignore_rules(&mut timeline.ignore_dirs, load_zoeignore(&workdir));
+            return Ok(Self {
+                workdir,
+                store_dir,
+                timeline,
+            });
+        }
+        if legacy_path.exists() {
+            let raw = fs::read_to_string(&legacy_path)?;
+            let mut timeline: Timeline = serde_json::from_str(&raw)?;
+            merge_ignore_rules(&mut timeline.ignore_dirs, load_zoeignore(&workdir));
             return Ok(Self {
                 workdir,
                 store_dir,
@@ -176,7 +246,8 @@ impl SnapshotEngine {
                 snapshots: Vec::new(),
             },
         };
-        engine.capture_internal("baseline", None)?;
+        let show_progress = std::io::stderr().is_terminal();
+        engine.capture_internal("baseline", None, show_progress)?;
         Ok(engine)
     }
 
@@ -191,12 +262,18 @@ impl SnapshotEngine {
     /// Capture a new snapshot after a command finishes.
     pub fn capture(&mut self, label: impl Into<String>) -> Result<&Snapshot> {
         let parent = Some(self.timeline.current_step);
-        self.capture_internal(&label.into(), parent)?;
+        self.capture_internal(&label.into(), parent, false)?;
         Ok(self.timeline.snapshots.last().unwrap())
     }
 
-    fn capture_internal(&mut self, label: &str, parent_idx: Option<usize>) -> Result<()> {
+    fn capture_internal(
+        &mut self,
+        label: &str,
+        parent_idx: Option<usize>,
+        show_progress: bool,
+    ) -> Result<()> {
         let started = SystemTime::now();
+        let started_inst = Instant::now();
         let step = self.timeline.snapshots.len();
         let prev_entries = parent_idx.map(|i| &self.timeline.snapshots[i].entries);
 
@@ -212,6 +289,9 @@ impl SnapshotEngine {
 
         let mut entries = BTreeMap::new();
         let mut diff = StepDiff::default();
+        let mut to_clone: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut progress = StartupProgress::new(show_progress, started_inst);
+        let mut scanned: usize = 0;
 
         for entry in self.walk_workdir() {
             let path = entry.path();
@@ -221,6 +301,11 @@ impl SnapshotEngine {
             if rel.as_os_str().is_empty() {
                 continue;
             }
+            scanned += 1;
+            if scanned % 256 == 0 {
+                progress.update_scan(scanned);
+            }
+
             let rel_str = rel.to_string_lossy().into_owned();
             let meta = fs::symlink_metadata(path)
                 .with_context(|| format!("lstat {}", path.display()))?;
@@ -288,10 +373,7 @@ impl SnapshotEngine {
                     }
                     let blob_rel = format!("blobs/{step}/{rel_str}");
                     let blob_abs = self.store_dir.join(&blob_rel);
-                    if let Some(parent_dir) = blob_abs.parent() {
-                        fs::create_dir_all(parent_dir)?;
-                    }
-                    clone_file(path, &blob_abs)?;
+                    to_clone.push((path.to_path_buf(), blob_abs));
                     blob_rel
                 };
 
@@ -308,6 +390,75 @@ impl SnapshotEngine {
                         blob,
                     },
                 );
+            }
+        }
+
+        // Materialize blobs (parallelized for large batches such as initial baselines).
+        if !to_clone.is_empty() {
+            let mut parent_dirs: BTreeSet<&Path> = BTreeSet::new();
+            for (_, dst) in &to_clone {
+                if let Some(p) = dst.parent() {
+                    parent_dirs.insert(p);
+                }
+            }
+            for dir in parent_dirs {
+                fs::create_dir_all(dir)?;
+            }
+
+            if to_clone.len() <= 32 {
+                for (src, dst) in &to_clone {
+                    clone_file(src, dst)?;
+                }
+            } else {
+                let total = to_clone.len();
+                let next_idx = AtomicUsize::new(0);
+                let completed = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 8))
+                    .unwrap_or(4)
+                    .min(total);
+                let first_err: std::sync::Mutex<Option<anyhow::Error>> =
+                    std::sync::Mutex::new(None);
+
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| loop {
+                            if abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let (src, dst) = &to_clone[idx];
+                            if let Err(e) = clone_file(src, dst) {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut guard = first_err.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                    if progress.enabled {
+                        loop {
+                            let done = completed.load(Ordering::Relaxed);
+                            progress.update_clone(done, total);
+                            if done >= total || abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                });
+
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    progress.finish();
+                    return Err(err);
+                }
             }
         }
 
@@ -328,7 +479,7 @@ impl SnapshotEngine {
             .unwrap_or_default()
             .as_millis();
 
-        self.timeline.snapshots.push(Snapshot {
+        let snapshot = Snapshot {
             step,
             parent: parent_idx,
             label: label.to_string(),
@@ -336,9 +487,13 @@ impl SnapshotEngine {
             duration_ms,
             entries,
             diff,
-        });
+        };
+        self.timeline.snapshots.push(snapshot);
         self.timeline.current_step = step;
-        self.save_timeline()?;
+
+        let persist_res = self.persist_after_capture(step, parent_idx);
+        progress.finish();
+        persist_res?;
         Ok(())
     }
 
@@ -583,13 +738,14 @@ impl SnapshotEngine {
         }
 
         self.timeline.current_step = target_step;
-        self.save_timeline()?;
+        self.persist_head(target_step)?;
         report.duration_ms = started.elapsed().unwrap_or_default().as_millis();
         Ok(report)
     }
 
     fn walk_workdir(&self) -> impl Iterator<Item = walkdir::DirEntry> + '_ {
         let store_dir = self.store_dir.clone();
+        let workdir = self.workdir.clone();
         let ignores = self.timeline.ignore_dirs.clone();
         WalkDir::new(&self.workdir)
             .into_iter()
@@ -600,24 +756,354 @@ impl SnapshotEngine {
                 if e.path() == store_dir {
                     return false;
                 }
-                if e.file_type().is_dir() {
-                    let name = e.file_name().to_string_lossy();
-                    if ignores.iter().any(|ig| ig == name.as_ref()) {
-                        return false;
-                    }
-                }
-                true
+                let is_dir = e.file_type().is_dir();
+                let name = e.file_name().to_string_lossy();
+                let rel = e
+                    .path()
+                    .strip_prefix(&workdir)
+                    .ok()
+                    .map(|p| p.to_string_lossy());
+                !matches_ignore_rule(&ignores, name.as_ref(), rel.as_deref(), is_dir)
             })
             .filter_map(|e| e.ok())
     }
 
-    fn save_timeline(&self) -> Result<()> {
-        let path = self.store_dir.join("timeline.json");
-        let tmp = self.store_dir.join("timeline.json.tmp");
-        let data = serde_json::to_vec_pretty(&self.timeline)?;
-        fs::write(&tmp, data)?;
+    fn timeline_jsonl_path(&self) -> PathBuf {
+        self.store_dir.join("timeline.jsonl")
+    }
+
+    fn persist_after_capture(&self, step: usize, parent_idx: Option<usize>) -> Result<()> {
+        let jsonl_path = self.timeline_jsonl_path();
+        if !jsonl_path.exists() {
+            // Fresh timeline (step 0) or one-time migration from legacy timeline.json.
+            self.write_full_timeline_jsonl()?;
+            let legacy = self.store_dir.join("timeline.json");
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
+            }
+            return Ok(());
+        }
+
+        let snap = &self.timeline.snapshots[step];
+        let record = match parent_idx.and_then(|p| self.timeline.snapshots.get(p).map(|ps| (p, ps)))
+        {
+            Some((parent, parent_snap)) => {
+                let mut upsert = BTreeMap::new();
+                for (k, v) in &snap.entries {
+                    if parent_snap.entries.get(k) != Some(v) {
+                        upsert.insert(k.clone(), v.clone());
+                    }
+                }
+                let remove: Vec<String> = parent_snap
+                    .entries
+                    .keys()
+                    .filter(|k| !snap.entries.contains_key(*k))
+                    .cloned()
+                    .collect();
+                TimelineRecord::Delta {
+                    step: snap.step,
+                    parent,
+                    label: snap.label.clone(),
+                    ts_unix_ms: snap.ts_unix_ms as u64,
+                    duration_ms: snap.duration_ms as u64,
+                    upsert,
+                    remove,
+                    diff: snap.diff.clone(),
+                }
+            }
+            None => TimelineRecord::Snapshot {
+                step: snap.step,
+                parent: snap.parent,
+                label: snap.label.clone(),
+                ts_unix_ms: snap.ts_unix_ms as u64,
+                duration_ms: snap.duration_ms as u64,
+                entries: snap.entries.clone(),
+                diff: snap.diff.clone(),
+            },
+        };
+        append_timeline_record(&jsonl_path, &record)
+    }
+
+    fn persist_head(&self, current_step: usize) -> Result<()> {
+        let jsonl_path = self.timeline_jsonl_path();
+        if !jsonl_path.exists() {
+            self.write_full_timeline_jsonl()?;
+            let legacy = self.store_dir.join("timeline.json");
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
+            }
+            return Ok(());
+        }
+        append_timeline_record(&jsonl_path, &TimelineRecord::Head { current_step })
+    }
+
+    fn write_full_timeline_jsonl(&self) -> Result<()> {
+        let path = self.timeline_jsonl_path();
+        let tmp = self.store_dir.join("timeline.jsonl.tmp");
+        let mut buf = Vec::new();
+
+        let header = TimelineRecord::Header {
+            workdir: self.timeline.workdir.clone(),
+            ignore_dirs: self.timeline.ignore_dirs.clone(),
+        };
+        serde_json::to_writer(&mut buf, &header)?;
+        buf.push(b'\n');
+
+        for snap in &self.timeline.snapshots {
+            let record = match snap
+                .parent
+                .and_then(|p| self.timeline.snapshots.get(p).map(|ps| (p, ps)))
+            {
+                Some((parent, parent_snap)) => {
+                    let mut upsert = BTreeMap::new();
+                    for (k, v) in &snap.entries {
+                        if parent_snap.entries.get(k) != Some(v) {
+                            upsert.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let remove: Vec<String> = parent_snap
+                        .entries
+                        .keys()
+                        .filter(|k| !snap.entries.contains_key(*k))
+                        .cloned()
+                        .collect();
+                    TimelineRecord::Delta {
+                        step: snap.step,
+                        parent,
+                        label: snap.label.clone(),
+                        ts_unix_ms: snap.ts_unix_ms as u64,
+                        duration_ms: snap.duration_ms as u64,
+                        upsert,
+                        remove,
+                        diff: snap.diff.clone(),
+                    }
+                }
+                None => TimelineRecord::Snapshot {
+                    step: snap.step,
+                    parent: snap.parent,
+                    label: snap.label.clone(),
+                    ts_unix_ms: snap.ts_unix_ms as u64,
+                    duration_ms: snap.duration_ms as u64,
+                    entries: snap.entries.clone(),
+                    diff: snap.diff.clone(),
+                },
+            };
+            serde_json::to_writer(&mut buf, &record)?;
+            buf.push(b'\n');
+        }
+
+        if self
+            .timeline
+            .snapshots
+            .last()
+            .is_some_and(|s| s.step != self.timeline.current_step)
+        {
+            let head = TimelineRecord::Head {
+                current_step: self.timeline.current_step,
+            };
+            serde_json::to_writer(&mut buf, &head)?;
+            buf.push(b'\n');
+        }
+
+        fs::write(&tmp, buf)?;
         fs::rename(&tmp, &path)?;
         Ok(())
+    }
+}
+
+fn append_timeline_record(path: &Path, record: &TimelineRecord) -> Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(&line)?;
+    Ok(())
+}
+
+fn load_timeline_jsonl(path: &Path) -> Result<Timeline> {
+    let raw = fs::read_to_string(path)?;
+    let mut workdir = PathBuf::new();
+    let mut ignore_dirs = Vec::new();
+    let mut current_step = 0usize;
+    let mut snapshots: Vec<Snapshot> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: TimelineRecord = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse timeline record in {}", path.display()))?;
+        match rec {
+            TimelineRecord::Header {
+                workdir: wd,
+                ignore_dirs: ig,
+            } => {
+                workdir = wd;
+                ignore_dirs = ig;
+            }
+            TimelineRecord::Snapshot {
+                step,
+                parent,
+                label,
+                ts_unix_ms,
+                duration_ms,
+                entries,
+                diff,
+            } => {
+                current_step = step;
+                snapshots.push(Snapshot {
+                    step,
+                    parent,
+                    label,
+                    ts_unix_ms: ts_unix_ms as u128,
+                    duration_ms: duration_ms as u128,
+                    entries,
+                    diff,
+                });
+            }
+            TimelineRecord::Delta {
+                step,
+                parent,
+                label,
+                ts_unix_ms,
+                duration_ms,
+                upsert,
+                remove,
+                diff,
+            } => {
+                let mut entries = snapshots
+                    .get(parent)
+                    .map(|s| s.entries.clone())
+                    .unwrap_or_default();
+                for k in remove {
+                    entries.remove(&k);
+                }
+                for (k, v) in upsert {
+                    entries.insert(k, v);
+                }
+                current_step = step;
+                snapshots.push(Snapshot {
+                    step,
+                    parent: Some(parent),
+                    label,
+                    ts_unix_ms: ts_unix_ms as u128,
+                    duration_ms: duration_ms as u128,
+                    entries,
+                    diff,
+                });
+            }
+            TimelineRecord::Head { current_step: head } => {
+                current_step = head;
+            }
+        }
+    }
+
+    Ok(Timeline {
+        workdir,
+        ignore_dirs,
+        current_step,
+        snapshots,
+    })
+}
+
+/// Read optional `<workdir>/.zoeignore` (one pattern per line; `#` comments ignored).
+fn load_zoeignore(workdir: &Path) -> Vec<String> {
+    let path = workdir.join(".zoeignore");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.trim_end_matches('/').trim_start_matches("./").to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn merge_ignore_rules(target: &mut Vec<String>, extra: Vec<String>) {
+    for rule in extra {
+        if !target.iter().any(|existing| existing == &rule) {
+            target.push(rule);
+        }
+    }
+}
+
+fn matches_ignore_rule(rules: &[String], name: &str, rel: Option<&str>, is_dir: bool) -> bool {
+    for rule in rules {
+        if let Some(ext) = rule.strip_prefix("*.") {
+            if !is_dir && name.ends_with(&format!(".{ext}")) {
+                return true;
+            }
+        } else if rule.contains('/') {
+            if let Some(r) = rel {
+                if r == rule || r.starts_with(&format!("{rule}/")) {
+                    return true;
+                }
+            }
+        } else if is_dir && name == rule {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight stderr progress line shown only during slow startup baselines on a TTY.
+struct StartupProgress {
+    enabled: bool,
+    started: Instant,
+    last_draw: Instant,
+    drawn: bool,
+}
+
+impl StartupProgress {
+    fn new(enabled: bool, started: Instant) -> Self {
+        Self {
+            enabled,
+            started,
+            last_draw: started,
+            drawn: false,
+        }
+    }
+
+    fn should_draw(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.drawn && now.duration_since(self.started) < Duration::from_millis(250) {
+            return false;
+        }
+        if self.drawn && now.duration_since(self.last_draw) < Duration::from_millis(100) {
+            return false;
+        }
+        self.last_draw = now;
+        self.drawn = true;
+        true
+    }
+
+    fn update_scan(&mut self, scanned: usize) {
+        if self.should_draw() {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K[zoe] Snapshotting workspace... {scanned} entries scanned");
+            let _ = err.flush();
+        }
+    }
+
+    fn update_clone(&mut self, done: usize, total: usize) {
+        if self.should_draw() {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K[zoe] Snapshotting workspace... {done}/{total} files");
+            let _ = err.flush();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.drawn {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+            self.drawn = false;
+        }
     }
 }
 
@@ -846,5 +1332,77 @@ mod tests {
             fs::read_to_string(store.join("blobs/1/sub/file.txt")).unwrap(),
             "v2\n"
         );
+    }
+
+    #[test]
+    fn zoeignore_and_default_caches_are_skipped_while_git_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(work.join(".git")).unwrap();
+        fs::create_dir_all(work.join(".venv/lib")).unwrap();
+        fs::create_dir_all(work.join("assets/cache")).unwrap();
+        fs::create_dir_all(work.join("src")).unwrap();
+
+        fs::write(work.join(".zoeignore"), "# comment\nassets/cache/\n*.tmp\n").unwrap();
+        fs::write(work.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(work.join(".venv/lib/x.py"), "cached\n").unwrap();
+        fs::write(work.join("assets/cache/big.bin"), "cached\n").unwrap();
+        fs::write(work.join("src/scratch.tmp"), "tmp\n").unwrap();
+        fs::write(work.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        let entries = &eng.timeline().snapshots[0].entries;
+        assert!(entries.contains_key(".git/HEAD"));
+        assert!(entries.contains_key("src/main.rs"));
+        assert!(!entries.contains_key(".venv/lib/x.py"));
+        assert!(!entries.contains_key("assets/cache/big.bin"));
+        assert!(!entries.contains_key("src/scratch.tmp"));
+    }
+
+    #[test]
+    fn delta_jsonl_roundtrip_parallel_clone_and_legacy_migration() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(work.join("batch")).unwrap();
+
+        // Create 45 files to exercise the parallel clonefile path (> 32 files).
+        for i in 0..45 {
+            fs::write(work.join(format!("batch/f{i:02}.txt")), format!("v0-{i}\n")).unwrap();
+        }
+
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert!(store.join("timeline.jsonl").exists());
+        assert_eq!(eng.timeline().snapshots[0].entries.len(), 46); // 45 files + 1 dir
+
+        // Step 1: edit 1 file, delete 1 file, add 1 file -> persisted as Delta record.
+        fs::write(work.join("batch/f00.txt"), "v1-0\n").unwrap();
+        fs::remove_file(work.join("batch/f01.txt")).unwrap();
+        fs::write(work.join("batch/new.txt"), "added\n").unwrap();
+        eng.capture("step 1").unwrap();
+
+        // Rewind to step 0 -> appends Head record.
+        eng.rewind(0).unwrap();
+        assert_eq!(eng.timeline().current_step, 0);
+
+        // Reopen from timeline.jsonl and verify full fidelity.
+        let reopened = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(reopened.timeline().snapshots.len(), 2);
+        assert_eq!(reopened.timeline().current_step, 0);
+        assert!(reopened.timeline().snapshots[1].entries.contains_key("batch/new.txt"));
+        assert!(!reopened.timeline().snapshots[1].entries.contains_key("batch/f01.txt"));
+
+        // Verify legacy timeline.json migration on next capture.
+        let legacy_json = serde_json::to_vec_pretty(reopened.timeline()).unwrap();
+        fs::remove_file(store.join("timeline.jsonl")).unwrap();
+        fs::write(store.join("timeline.json"), legacy_json).unwrap();
+
+        let mut migrated = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        fs::write(work.join("batch/f00.txt"), "v2-0\n").unwrap();
+        migrated.capture("step 2").unwrap();
+        assert!(store.join("timeline.jsonl").exists());
+        assert!(!store.join("timeline.json").exists());
+        assert_eq!(migrated.timeline().snapshots.len(), 3);
     }
 }
