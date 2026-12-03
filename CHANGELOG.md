@@ -2,6 +2,22 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Read-only `Web` tool**: Fifth minimal tool (`Bash`, `Read`, `Edit`, `View`, `Web`) running in the main process so API keys stay in the Red Line 5 secrets vault (and are scrubbed from sandboxed Bash env vars). Supports `query` search via Brave, Tavily, and Gemini Google Search grounding (with `auto` fallback) and SSRF-guarded public `url` reads as clean Markdown via Jina Reader.
+- **Native ACP v1 client backend (`agy` preset)**: Run Google Antigravity (`agy acp`) — or any ACP v1 stdio agent — directly inside `zoe` under all three OS physics laws (Law 2 sandbox + Law 3 proxy + Law 1 per-turn CoW snapshots for `/rewind`), with live `/effort` (`thought_level`), structured ACP tool call persistence for `--resume`, and 3-layer `/clear` handoffs.
+- **Grouped `/model` picker & `<profile>/<model>` syntax**: Bare `/model` opens a grouped modal picker (Antigravity ACP, Gemini API, Codex, OpenCode Go, OpenRouter) with inline `←/→` effort selection. Also supports one-line `/model <profile>/<model> [effort]` overrides without editing `config.toml`, `<profile> · <model>` header track badges, and seamless 3-layer `API → ACP` handoff.
+- **TUI Markdown & CJK-aware tables**: Zero-dependency Markdown renderer (`src/tui/markdown.rs`) for assistant replies with headings, code blocks, lists, inline styles, and `unicode-width`-aligned wrapped tables compatible with streaming and drag-to-copy.
+- **In-chat `/allow` & read-only `config.toml`**: Protect `~/.config/zoe/config.toml` from agent writes in Seatbelt, `bwrap`, and `Edit`; approve hosts anytime without modals via `/allow <host>` (persists while preserving comments) or `/allow --session <host>` (in-memory only).
+- **Persistent active model on `--resume`**: Record `/model` and `/effort` switches in the session JSONL log and restore the last active track, model, and effort automatically on `--resume` (unless overridden by CLI flags).
+- **Configurable `max_tool_rounds`**: Top-level `max_tool_rounds` in `config.toml` (default `100`, `0` = unlimited) with a wrap-up hint before the final round and a visible `[harness]` notice if reached instead of stopping silently.
+
+### Fixed
+- **Per-PID ephemeral CA cert (`ca-<pid>.pem`)**: Prevent concurrent `zoe` instances in the same repo from overwriting each other's MITM CA cert on disk (fixes `CERT_SIGNATURE_FAILURE` in child processes).
+- **`--resume latest` selection**: Pick the most-recently-updated (`mtime`) non-empty session instead of sorting by creation time, and keep one-shot `zoe ask` ephemeral so CLI tests never hijack `--resume latest`.
+- **Built-in preset switching**: Prevent `default_model` from bleeding its profile name/settings into built-in preset switches (e.g. switching to `agy`).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
