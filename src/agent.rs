@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
-const MAX_TOOL_ROUNDS: usize = 50;
+const DEFAULT_MAX_TOOL_ROUNDS: usize = crate::config::DEFAULT_MAX_TOOL_ROUNDS;
 
 /// Events streamed by `Agent::send_turn` for any frontend (CLI, headless, or M3 TUI).
 #[derive(Debug, Clone)]
@@ -69,6 +69,7 @@ pub struct Agent {
     user_agents: Option<PathBuf>,
     compact_at_tokens: u64,
     compact_buffer_tokens: u64,
+    max_tool_rounds: usize,
     /// Prompt size of the most recent request in the current context (0 after a boundary).
     last_input_tokens: u64,
     /// Skip the end-of-turn soft-threshold auto-compact; the caller hands off instead
@@ -109,6 +110,7 @@ impl Agent {
             user_agents,
             compact_at_tokens: DEFAULT_COMPACT_AT_TOKENS,
             compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             last_input_tokens: 0,
             defer_soft_compact: false,
         };
@@ -146,6 +148,11 @@ impl Agent {
     pub fn set_context_limits(&mut self, at: u64, buffer: u64) {
         self.compact_at_tokens = at;
         self.compact_buffer_tokens = buffer;
+    }
+
+    /// Configure the per-turn API tool-call round cap (`0` disables the cap).
+    pub fn set_max_tool_rounds(&mut self, max: usize) {
+        self.max_tool_rounds = max;
     }
 
     /// Prompt size of the most recent request; `0` if the context has not been sent since
@@ -506,8 +513,16 @@ impl Agent {
         let tools = tool_definitions();
         // Whether the soft-threshold wrap-up note was already sent since the last compaction.
         let mut warned = false;
+        let limit = self.max_tool_rounds;
+        let mut round = 0usize;
+        let mut hit_round_limit = false;
 
-        for _round in 0..MAX_TOOL_ROUNDS {
+        loop {
+            if limit > 0 && round >= limit {
+                hit_round_limit = true;
+                break;
+            }
+            round += 1;
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
             let context = self.session.context_messages();
             let req = CompletionRequest {
@@ -658,6 +673,15 @@ impl Agent {
                 });
             }
 
+            if limit > 1 && round + 1 == limit {
+                result_blocks.push(ContentBlock::Text {
+                    text: format!(
+                        "[harness] Approaching max_tool_rounds ({limit}) for this turn. \
+                         Wrap up and summarize your current progress in your next reply."
+                    ),
+                });
+            }
+
             self.session.push(Message {
                 role: Role::User,
                 content: result_blocks,
@@ -669,6 +693,18 @@ impl Agent {
                 self.auto_compact(&events).await?;
                 warned = false;
             }
+        }
+
+        if hit_round_limit {
+            let notice = format!(
+                "[harness] Reached max_tool_rounds ({limit}) for this turn. \
+                 Reply \"continue\" to keep going, or adjust `max_tool_rounds` in ~/.config/zoe/config.toml."
+            );
+            let _ = events.send(AgentEvent::TextDelta(notice.clone()));
+            self.session.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: notice }],
+            })?;
         }
 
         if !self.defer_soft_compact && self.over_soft_limit() {
@@ -1484,6 +1520,35 @@ mod tests {
         assert!(!out.starts_with("ééé"));
         assert!(out.contains("[truncated"));
         assert_eq!(truncate_utf8("short".into(), 64), "short");
+    }
+
+    #[tokio::test]
+    async fn max_tool_rounds_nudges_and_surfaces_limit_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, seen) = scripted_agent(
+            dir.path(),
+            vec![
+                vec![read_call("c1")],
+                vec![read_call("c2")],
+                vec![StreamEvent::TextDelta("never reached".into())],
+            ],
+        )
+        .await;
+        agent.set_max_tool_rounds(2);
+
+        let events = run_turn(&mut agent, "go").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "must stop after 2 tool rounds");
+        // Round 2's request should carry the approaching-limit wrap-up hint.
+        let round2_last = seen[1].messages.last().unwrap().text_summary();
+        assert!(round2_last.contains("Approaching max_tool_rounds (2)"), "{round2_last}");
+        // Exhausting the cap emits a visible TextDelta + persists an assistant notice.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::TextDelta(t) if t.contains("Reached max_tool_rounds (2)")
+        )));
+        let last_msg = agent.session().context_messages().last().unwrap().text_summary();
+        assert!(last_msg.contains("Reached max_tool_rounds (2)"), "{last_msg}");
     }
 
     #[test]

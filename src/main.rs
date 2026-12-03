@@ -241,6 +241,7 @@ async fn init_agent(
         file_cfg.context.compact_at_tokens,
         file_cfg.context.compact_buffer_tokens,
     );
+    agent.set_max_tool_rounds(file_cfg.max_tool_rounds);
     Ok((agent, file_cfg))
 }
 
