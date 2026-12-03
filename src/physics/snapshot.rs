@@ -1,13 +1,12 @@
-use anyhow::{Context, Result};
-#[cfg(target_os = "macos")]
-use anyhow::bail;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -67,7 +66,8 @@ impl StepDiff {
     }
 }
 
-/// One point in the workspace timeline.
+/// One point in the workspace timeline (lightweight metadata only; file maps
+/// are persisted as incremental deltas in `timeline.jsonl` and materialized on demand).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub step: usize,
@@ -75,7 +75,6 @@ pub struct Snapshot {
     pub label: String,
     pub ts_unix_ms: u128,
     pub duration_ms: u128,
-    pub entries: BTreeMap<String, EntryKind>,
     pub diff: StepDiff,
 }
 
@@ -85,6 +84,26 @@ pub struct Timeline {
     pub ignore_dirs: Vec<String>,
     pub current_step: usize,
     pub snapshots: Vec<Snapshot>,
+}
+
+/// Legacy single-file `timeline.json` format kept only for one-time migration.
+#[derive(Debug, Serialize, Deserialize)]
+struct LegacySnapshot {
+    step: usize,
+    parent: Option<usize>,
+    label: String,
+    ts_unix_ms: u128,
+    duration_ms: u128,
+    entries: BTreeMap<String, EntryKind>,
+    diff: StepDiff,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LegacyTimeline {
+    workdir: PathBuf,
+    ignore_dirs: Vec<String>,
+    current_step: usize,
+    snapshots: Vec<LegacySnapshot>,
 }
 
 /// Append-only JSONL timeline record so large workspaces only persist per-step deltas.
@@ -155,10 +174,15 @@ pub struct RewindReport {
 }
 
 /// Per-command snapshot engine backed by APFS `clonefile(2)` CoW clones.
+///
+/// Only the active `current_step` file map is kept in memory (`O(files)`),
+/// regardless of how many steps exist in the timeline. Historical steps are
+/// materialized on demand by streaming `timeline.jsonl`.
 pub struct SnapshotEngine {
     workdir: PathBuf,
     store_dir: PathBuf,
     timeline: Timeline,
+    current_entries: BTreeMap<String, EntryKind>,
 }
 
 impl SnapshotEngine {
@@ -217,22 +241,27 @@ impl SnapshotEngine {
         let jsonl_path = store_dir.join("timeline.jsonl");
         let legacy_path = store_dir.join("timeline.json");
         if jsonl_path.exists() {
-            let mut timeline = load_timeline_jsonl(&jsonl_path)?;
+            let (mut timeline, current_entries) = load_timeline_jsonl(&jsonl_path)?;
             merge_ignore_rules(&mut timeline.ignore_dirs, load_zoeignore(&workdir));
             return Ok(Self {
                 workdir,
                 store_dir,
                 timeline,
+                current_entries,
             });
         }
         if legacy_path.exists() {
             let raw = fs::read_to_string(&legacy_path)?;
-            let mut timeline: Timeline = serde_json::from_str(&raw)?;
-            merge_ignore_rules(&mut timeline.ignore_dirs, load_zoeignore(&workdir));
+            let mut legacy: LegacyTimeline = serde_json::from_str(&raw)?;
+            merge_ignore_rules(&mut legacy.ignore_dirs, load_zoeignore(&workdir));
+            write_legacy_timeline_jsonl(&jsonl_path, &store_dir, &legacy)?;
+            let _ = fs::remove_file(&legacy_path);
+            let (timeline, current_entries) = legacy_to_runtime(legacy);
             return Ok(Self {
                 workdir,
                 store_dir,
                 timeline,
+                current_entries,
             });
         }
 
@@ -245,6 +274,7 @@ impl SnapshotEngine {
                 current_step: 0,
                 snapshots: Vec::new(),
             },
+            current_entries: BTreeMap::new(),
         };
         let show_progress = std::io::stderr().is_terminal();
         engine.capture_internal("baseline", None, show_progress)?;
@@ -257,6 +287,28 @@ impl SnapshotEngine {
 
     pub fn store_dir(&self) -> &Path {
         &self.store_dir
+    }
+
+    /// Borrow the active `current_step` file map without allocating.
+    pub fn current_entries(&self) -> &BTreeMap<String, EntryKind> {
+        &self.current_entries
+    }
+
+    /// Return the file map for `step`, borrowing `current_entries` if `step` is
+    /// the active head or streaming `timeline.jsonl` on demand for historical steps.
+    pub fn entries_at(&self, step: usize) -> Result<Cow<'_, BTreeMap<String, EntryKind>>> {
+        if step >= self.timeline.snapshots.len() {
+            bail!("unknown snapshot step {step}");
+        }
+        if step == self.timeline.current_step {
+            return Ok(Cow::Borrowed(&self.current_entries));
+        }
+        let entries = materialize_step_from_jsonl(
+            &self.timeline_jsonl_path(),
+            &self.timeline.snapshots,
+            step,
+        )?;
+        Ok(Cow::Owned(entries))
     }
 
     /// Capture a new snapshot after a command finishes.
@@ -275,7 +327,7 @@ impl SnapshotEngine {
         let started = SystemTime::now();
         let started_inst = Instant::now();
         let step = self.timeline.snapshots.len();
-        let prev_entries = parent_idx.map(|i| &self.timeline.snapshots[i].entries);
+        let prev_entries = parent_idx.map(|_| &self.current_entries);
 
         // If a previous run was interrupted (e.g. Ctrl+C) while capturing this
         // uncommitted step, remove its partial blob tree so `clonefile(2)` never
@@ -485,36 +537,29 @@ impl SnapshotEngine {
             label: label.to_string(),
             ts_unix_ms,
             duration_ms,
-            entries,
             diff,
         };
-        self.timeline.snapshots.push(snapshot);
-        self.timeline.current_step = step;
 
-        let persist_res = self.persist_after_capture(step, parent_idx);
+        let persist_res = self.persist_captured_step(&snapshot, parent_idx, &entries);
         progress.finish();
         persist_res?;
+
+        self.current_entries = entries;
+        self.timeline.snapshots.push(snapshot);
+        self.timeline.current_step = step;
         Ok(())
     }
 
     /// Compute exact text or byte-level diff between any two snapshots.
     pub fn diff(&self, from_step: usize, to_step: usize, force_bytes: bool) -> Result<Vec<FileDiff>> {
-        let from = self
-            .timeline
-            .snapshots
-            .get(from_step)
-            .with_context(|| format!("unknown snapshot step {from_step}"))?;
-        let to = self
-            .timeline
-            .snapshots
-            .get(to_step)
-            .with_context(|| format!("unknown snapshot step {to_step}"))?;
+        let from_entries = self.entries_at(from_step)?;
+        let to_entries = self.entries_at(to_step)?;
 
-        let all_paths: BTreeSet<&String> = from.entries.keys().chain(to.entries.keys()).collect();
+        let all_paths: BTreeSet<&String> = from_entries.keys().chain(to_entries.keys()).collect();
         let mut results = Vec::new();
 
         for path in all_paths {
-            match (from.entries.get(path), to.entries.get(path)) {
+            match (from_entries.get(path), to_entries.get(path)) {
                 (None, Some(EntryKind::Dir { .. })) | (Some(EntryKind::Dir { .. }), None) => {}
                 (Some(EntryKind::Dir { .. }), Some(EntryKind::Dir { .. })) => {}
                 (None, Some(new_e)) => {
@@ -622,12 +667,7 @@ impl SnapshotEngine {
     /// All snapshots remain in the store so you can jump to any step non-destructively.
     pub fn rewind(&mut self, target_step: usize) -> Result<RewindReport> {
         let started = SystemTime::now();
-        let target = self
-            .timeline
-            .snapshots
-            .get(target_step)
-            .with_context(|| format!("unknown snapshot step {target_step}"))?
-            .clone();
+        let target_entries = self.entries_at(target_step)?.into_owned();
 
         let mut report = RewindReport {
             target_step,
@@ -653,7 +693,7 @@ impl SnapshotEngine {
         // Remove anything not in target snapshot (or whose kind changed, e.g. file <-> dir).
         live_paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         for (rel, abs, is_dir) in &live_paths {
-            let keep = match target.entries.get(rel) {
+            let keep = match target_entries.get(rel) {
                 Some(EntryKind::Dir { .. }) => *is_dir,
                 Some(EntryKind::File { .. }) | Some(EntryKind::Symlink { .. }) => !*is_dir,
                 None => false,
@@ -669,7 +709,7 @@ impl SnapshotEngine {
         }
 
         // 2. Restore directories first.
-        for (rel, kind) in &target.entries {
+        for (rel, kind) in &target_entries {
             if let EntryKind::Dir { mode } = kind {
                 let dst = self.workdir.join(rel);
                 fs::create_dir_all(&dst)?;
@@ -678,7 +718,7 @@ impl SnapshotEngine {
         }
 
         // 3. Restore files & symlinks via atomic CoW clonefile + rename.
-        for (rel, kind) in &target.entries {
+        for (rel, kind) in &target_entries {
             let dst = self.workdir.join(rel);
             match kind {
                 EntryKind::Dir { .. } => {}
@@ -737,6 +777,7 @@ impl SnapshotEngine {
             }
         }
 
+        self.current_entries = target_entries;
         self.timeline.current_step = target_step;
         self.persist_head(target_step)?;
         report.duration_ms = started.elapsed().unwrap_or_default().as_millis();
@@ -772,20 +813,136 @@ impl SnapshotEngine {
         self.store_dir.join("timeline.jsonl")
     }
 
-    fn persist_after_capture(&self, step: usize, parent_idx: Option<usize>) -> Result<()> {
+    fn persist_captured_step(
+        &self,
+        snap: &Snapshot,
+        parent_idx: Option<usize>,
+        new_entries: &BTreeMap<String, EntryKind>,
+    ) -> Result<()> {
         let jsonl_path = self.timeline_jsonl_path();
         if !jsonl_path.exists() {
-            // Fresh timeline (step 0) or one-time migration from legacy timeline.json.
-            self.write_full_timeline_jsonl()?;
-            let legacy = self.store_dir.join("timeline.json");
-            if legacy.exists() {
-                let _ = fs::remove_file(&legacy);
+            // Fresh timeline (step 0): write Header + Snapshot atomically via temp file
+            // without cloning `new_entries`.
+            #[derive(Serialize)]
+            #[serde(tag = "type", rename_all = "snake_case")]
+            enum InitialRecord<'a> {
+                Header {
+                    workdir: &'a Path,
+                    ignore_dirs: &'a [String],
+                },
+                Snapshot {
+                    step: usize,
+                    parent: Option<usize>,
+                    label: &'a str,
+                    ts_unix_ms: u64,
+                    duration_ms: u64,
+                    entries: &'a BTreeMap<String, EntryKind>,
+                    diff: &'a StepDiff,
+                },
             }
+
+            let tmp = self.store_dir.join("timeline.jsonl.tmp");
+            let mut f = std::io::BufWriter::new(File::create(&tmp)?);
+            serde_json::to_writer(
+                &mut f,
+                &InitialRecord::Header {
+                    workdir: &self.timeline.workdir,
+                    ignore_dirs: &self.timeline.ignore_dirs,
+                },
+            )?;
+            f.write_all(b"\n")?;
+            serde_json::to_writer(
+                &mut f,
+                &InitialRecord::Snapshot {
+                    step: snap.step,
+                    parent: snap.parent,
+                    label: &snap.label,
+                    ts_unix_ms: snap.ts_unix_ms as u64,
+                    duration_ms: snap.duration_ms as u64,
+                    entries: new_entries,
+                    diff: &snap.diff,
+                },
+            )?;
+            f.write_all(b"\n")?;
+            f.flush()?;
+            drop(f);
+            fs::rename(&tmp, &jsonl_path)?;
             return Ok(());
         }
 
-        let snap = &self.timeline.snapshots[step];
-        let record = match parent_idx.and_then(|p| self.timeline.snapshots.get(p).map(|ps| (p, ps)))
+        let record = match parent_idx {
+            Some(parent) => {
+                let mut upsert = BTreeMap::new();
+                for (k, v) in new_entries {
+                    if self.current_entries.get(k) != Some(v) {
+                        upsert.insert(k.clone(), v.clone());
+                    }
+                }
+                let remove: Vec<String> = self
+                    .current_entries
+                    .keys()
+                    .filter(|k| !new_entries.contains_key(*k))
+                    .cloned()
+                    .collect();
+                TimelineRecord::Delta {
+                    step: snap.step,
+                    parent,
+                    label: snap.label.clone(),
+                    ts_unix_ms: snap.ts_unix_ms as u64,
+                    duration_ms: snap.duration_ms as u64,
+                    upsert,
+                    remove,
+                    diff: snap.diff.clone(),
+                }
+            }
+            None => TimelineRecord::Snapshot {
+                step: snap.step,
+                parent: snap.parent,
+                label: snap.label.clone(),
+                ts_unix_ms: snap.ts_unix_ms as u64,
+                duration_ms: snap.duration_ms as u64,
+                entries: new_entries.clone(),
+                diff: snap.diff.clone(),
+            },
+        };
+        append_timeline_record(&jsonl_path, &record)
+    }
+
+    fn persist_head(&self, current_step: usize) -> Result<()> {
+        append_timeline_record(
+            &self.timeline_jsonl_path(),
+            &TimelineRecord::Head { current_step },
+        )
+    }
+}
+
+fn append_timeline_record(path: &Path, record: &TimelineRecord) -> Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(&line)?;
+    Ok(())
+}
+
+fn write_legacy_timeline_jsonl(
+    jsonl_path: &Path,
+    store_dir: &Path,
+    legacy: &LegacyTimeline,
+) -> Result<()> {
+    let tmp = store_dir.join("timeline.jsonl.tmp");
+    let mut f = std::io::BufWriter::new(File::create(&tmp)?);
+
+    let header = TimelineRecord::Header {
+        workdir: legacy.workdir.clone(),
+        ignore_dirs: legacy.ignore_dirs.clone(),
+    };
+    serde_json::to_writer(&mut f, &header)?;
+    f.write_all(b"\n")?;
+
+    for snap in &legacy.snapshots {
+        let record = match snap
+            .parent
+            .and_then(|p| legacy.snapshots.get(p).map(|ps| (p, ps)))
         {
             Some((parent, parent_snap)) => {
                 let mut upsert = BTreeMap::new();
@@ -821,112 +978,77 @@ impl SnapshotEngine {
                 diff: snap.diff.clone(),
             },
         };
-        append_timeline_record(&jsonl_path, &record)
+        serde_json::to_writer(&mut f, &record)?;
+        f.write_all(b"\n")?;
     }
 
-    fn persist_head(&self, current_step: usize) -> Result<()> {
-        let jsonl_path = self.timeline_jsonl_path();
-        if !jsonl_path.exists() {
-            self.write_full_timeline_jsonl()?;
-            let legacy = self.store_dir.join("timeline.json");
-            if legacy.exists() {
-                let _ = fs::remove_file(&legacy);
-            }
-            return Ok(());
-        }
-        append_timeline_record(&jsonl_path, &TimelineRecord::Head { current_step })
-    }
-
-    fn write_full_timeline_jsonl(&self) -> Result<()> {
-        let path = self.timeline_jsonl_path();
-        let tmp = self.store_dir.join("timeline.jsonl.tmp");
-        let mut buf = Vec::new();
-
-        let header = TimelineRecord::Header {
-            workdir: self.timeline.workdir.clone(),
-            ignore_dirs: self.timeline.ignore_dirs.clone(),
+    if legacy
+        .snapshots
+        .last()
+        .is_some_and(|s| s.step != legacy.current_step)
+    {
+        let head = TimelineRecord::Head {
+            current_step: legacy.current_step,
         };
-        serde_json::to_writer(&mut buf, &header)?;
-        buf.push(b'\n');
-
-        for snap in &self.timeline.snapshots {
-            let record = match snap
-                .parent
-                .and_then(|p| self.timeline.snapshots.get(p).map(|ps| (p, ps)))
-            {
-                Some((parent, parent_snap)) => {
-                    let mut upsert = BTreeMap::new();
-                    for (k, v) in &snap.entries {
-                        if parent_snap.entries.get(k) != Some(v) {
-                            upsert.insert(k.clone(), v.clone());
-                        }
-                    }
-                    let remove: Vec<String> = parent_snap
-                        .entries
-                        .keys()
-                        .filter(|k| !snap.entries.contains_key(*k))
-                        .cloned()
-                        .collect();
-                    TimelineRecord::Delta {
-                        step: snap.step,
-                        parent,
-                        label: snap.label.clone(),
-                        ts_unix_ms: snap.ts_unix_ms as u64,
-                        duration_ms: snap.duration_ms as u64,
-                        upsert,
-                        remove,
-                        diff: snap.diff.clone(),
-                    }
-                }
-                None => TimelineRecord::Snapshot {
-                    step: snap.step,
-                    parent: snap.parent,
-                    label: snap.label.clone(),
-                    ts_unix_ms: snap.ts_unix_ms as u64,
-                    duration_ms: snap.duration_ms as u64,
-                    entries: snap.entries.clone(),
-                    diff: snap.diff.clone(),
-                },
-            };
-            serde_json::to_writer(&mut buf, &record)?;
-            buf.push(b'\n');
-        }
-
-        if self
-            .timeline
-            .snapshots
-            .last()
-            .is_some_and(|s| s.step != self.timeline.current_step)
-        {
-            let head = TimelineRecord::Head {
-                current_step: self.timeline.current_step,
-            };
-            serde_json::to_writer(&mut buf, &head)?;
-            buf.push(b'\n');
-        }
-
-        fs::write(&tmp, buf)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        serde_json::to_writer(&mut f, &head)?;
+        f.write_all(b"\n")?;
     }
-}
 
-fn append_timeline_record(path: &Path, record: &TimelineRecord) -> Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(&line)?;
+    f.flush()?;
+    drop(f);
+    fs::rename(&tmp, jsonl_path)?;
     Ok(())
 }
 
-fn load_timeline_jsonl(path: &Path) -> Result<Timeline> {
-    let raw = fs::read_to_string(path)?;
+fn legacy_to_runtime(legacy: LegacyTimeline) -> (Timeline, BTreeMap<String, EntryKind>) {
+    let mut current_entries = BTreeMap::new();
+    let mut snapshots = Vec::with_capacity(legacy.snapshots.len());
+    for snap in legacy.snapshots {
+        if snap.step == legacy.current_step {
+            current_entries = snap.entries;
+        }
+        snapshots.push(Snapshot {
+            step: snap.step,
+            parent: snap.parent,
+            label: snap.label,
+            ts_unix_ms: snap.ts_unix_ms,
+            duration_ms: snap.duration_ms,
+            diff: snap.diff,
+        });
+    }
+    (
+        Timeline {
+            workdir: legacy.workdir,
+            ignore_dirs: legacy.ignore_dirs,
+            current_step: legacy.current_step,
+            snapshots,
+        },
+        current_entries,
+    )
+}
+
+/// Stream `timeline.jsonl` line-by-line, keeping only lightweight metadata for
+/// every step and a single `BTreeMap` for `current_step` in memory.
+fn load_timeline_jsonl(path: &Path) -> Result<(Timeline, BTreeMap<String, EntryKind>)> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+
     let mut workdir = PathBuf::new();
     let mut ignore_dirs = Vec::new();
     let mut current_step = 0usize;
     let mut snapshots: Vec<Snapshot> = Vec::new();
 
-    for line in raw.lines() {
+    // Fast path for linear timelines: apply deltas in-place without ever cloning the map.
+    let mut active_entries: BTreeMap<String, EntryKind> = BTreeMap::new();
+    let mut active_step: Option<usize> = None;
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -951,13 +1073,14 @@ fn load_timeline_jsonl(path: &Path) -> Result<Timeline> {
                 diff,
             } => {
                 current_step = step;
+                active_entries = entries;
+                active_step = Some(step);
                 snapshots.push(Snapshot {
                     step,
                     parent,
                     label,
                     ts_unix_ms: ts_unix_ms as u128,
                     duration_ms: duration_ms as u128,
-                    entries,
                     diff,
                 });
             }
@@ -971,24 +1094,26 @@ fn load_timeline_jsonl(path: &Path) -> Result<Timeline> {
                 remove,
                 diff,
             } => {
-                let mut entries = snapshots
-                    .get(parent)
-                    .map(|s| s.entries.clone())
-                    .unwrap_or_default();
-                for k in remove {
-                    entries.remove(&k);
-                }
-                for (k, v) in upsert {
-                    entries.insert(k, v);
-                }
                 current_step = step;
+                if active_step == Some(parent) {
+                    for k in remove {
+                        active_entries.remove(&k);
+                    }
+                    for (k, v) in upsert {
+                        active_entries.insert(k, v);
+                    }
+                    active_step = Some(step);
+                } else {
+                    // Timeline branched (after an earlier rewind); we will materialize
+                    // `current_step` along its ancestor chain once EOF is reached.
+                    active_step = None;
+                }
                 snapshots.push(Snapshot {
                     step,
                     parent: Some(parent),
                     label,
                     ts_unix_ms: ts_unix_ms as u128,
                     duration_ms: duration_ms as u128,
-                    entries,
                     diff,
                 });
             }
@@ -998,12 +1123,94 @@ fn load_timeline_jsonl(path: &Path) -> Result<Timeline> {
         }
     }
 
-    Ok(Timeline {
-        workdir,
-        ignore_dirs,
-        current_step,
-        snapshots,
-    })
+    let current_entries = if snapshots.is_empty() {
+        BTreeMap::new()
+    } else if active_step == Some(current_step) {
+        active_entries
+    } else {
+        drop(active_entries);
+        materialize_step_from_jsonl(path, &snapshots, current_step)?
+    };
+
+    Ok((
+        Timeline {
+            workdir,
+            ignore_dirs,
+            current_step,
+            snapshots,
+        },
+        current_entries,
+    ))
+}
+
+/// Reconstruct the file map for `target_step` by streaming `timeline.jsonl`
+/// and applying only records on `target_step`'s ancestor chain.
+fn materialize_step_from_jsonl(
+    path: &Path,
+    snapshots: &[Snapshot],
+    target_step: usize,
+) -> Result<BTreeMap<String, EntryKind>> {
+    let mut needed = BTreeSet::new();
+    let mut cur = Some(target_step);
+    while let Some(step) = cur {
+        if !needed.insert(step) {
+            bail!("cycle detected in snapshot timeline at step {step}");
+        }
+        let snap = snapshots
+            .get(step)
+            .with_context(|| format!("unknown snapshot step {step}"))?;
+        cur = snap.parent;
+    }
+
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut entries: BTreeMap<String, EntryKind> = BTreeMap::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: TimelineRecord = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse timeline record in {}", path.display()))?;
+        match rec {
+            TimelineRecord::Snapshot {
+                step,
+                entries: snap_entries,
+                ..
+            } if needed.contains(&step) => {
+                entries = snap_entries;
+                if step == target_step {
+                    break;
+                }
+            }
+            TimelineRecord::Delta {
+                step,
+                upsert,
+                remove,
+                ..
+            } if needed.contains(&step) => {
+                for k in remove {
+                    entries.remove(&k);
+                }
+                for (k, v) in upsert {
+                    entries.insert(k, v);
+                }
+                if step == target_step {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(entries)
 }
 
 /// Read optional `<workdir>/.zoeignore` (one pattern per line; `#` comments ignored).
@@ -1352,7 +1559,7 @@ mod tests {
         fs::write(work.join("src/main.rs"), "fn main() {}\n").unwrap();
 
         let eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
-        let entries = &eng.timeline().snapshots[0].entries;
+        let entries = eng.entries_at(0).unwrap();
         assert!(entries.contains_key(".git/HEAD"));
         assert!(entries.contains_key("src/main.rs"));
         assert!(!entries.contains_key(".venv/lib/x.py"));
@@ -1374,7 +1581,7 @@ mod tests {
 
         let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
         assert!(store.join("timeline.jsonl").exists());
-        assert_eq!(eng.timeline().snapshots[0].entries.len(), 46); // 45 files + 1 dir
+        assert_eq!(eng.entries_at(0).unwrap().len(), 46); // 45 files + 1 dir
 
         // Step 1: edit 1 file, delete 1 file, add 1 file -> persisted as Delta record.
         fs::write(work.join("batch/f00.txt"), "v1-0\n").unwrap();
@@ -1386,23 +1593,77 @@ mod tests {
         eng.rewind(0).unwrap();
         assert_eq!(eng.timeline().current_step, 0);
 
-        // Reopen from timeline.jsonl and verify full fidelity.
+        // Reopen from timeline.jsonl and verify full fidelity (including non-current step 1).
         let reopened = SnapshotEngine::open_or_init(&work, &store).unwrap();
         assert_eq!(reopened.timeline().snapshots.len(), 2);
         assert_eq!(reopened.timeline().current_step, 0);
-        assert!(reopened.timeline().snapshots[1].entries.contains_key("batch/new.txt"));
-        assert!(!reopened.timeline().snapshots[1].entries.contains_key("batch/f01.txt"));
+        assert_eq!(reopened.current_entries().len(), 46);
+        let step1_entries = reopened.entries_at(1).unwrap();
+        assert!(step1_entries.contains_key("batch/new.txt"));
+        assert!(!step1_entries.contains_key("batch/f01.txt"));
 
-        // Verify legacy timeline.json migration on next capture.
-        let legacy_json = serde_json::to_vec_pretty(reopened.timeline()).unwrap();
+        // Verify legacy timeline.json migration on open.
+        let legacy = LegacyTimeline {
+            workdir: reopened.timeline().workdir.clone(),
+            ignore_dirs: reopened.timeline().ignore_dirs.clone(),
+            current_step: reopened.timeline().current_step,
+            snapshots: reopened
+                .timeline()
+                .snapshots
+                .iter()
+                .map(|s| LegacySnapshot {
+                    step: s.step,
+                    parent: s.parent,
+                    label: s.label.clone(),
+                    ts_unix_ms: s.ts_unix_ms,
+                    duration_ms: s.duration_ms,
+                    entries: reopened.entries_at(s.step).unwrap().into_owned(),
+                    diff: s.diff.clone(),
+                })
+                .collect(),
+        };
+        let legacy_json = serde_json::to_vec_pretty(&legacy).unwrap();
         fs::remove_file(store.join("timeline.jsonl")).unwrap();
         fs::write(store.join("timeline.json"), legacy_json).unwrap();
 
         let mut migrated = SnapshotEngine::open_or_init(&work, &store).unwrap();
-        fs::write(work.join("batch/f00.txt"), "v2-0\n").unwrap();
-        migrated.capture("step 2").unwrap();
         assert!(store.join("timeline.jsonl").exists());
         assert!(!store.join("timeline.json").exists());
+        fs::write(work.join("batch/f00.txt"), "v2-0\n").unwrap();
+        migrated.capture("step 2").unwrap();
         assert_eq!(migrated.timeline().snapshots.len(), 3);
+    }
+
+    #[test]
+    fn branched_timeline_after_rewind_reopens_and_diffs_accurately() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+
+        fs::write(work.join("a.txt"), "v0\n").unwrap();
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+
+        // Branch A: step 1 adds b.txt
+        fs::write(work.join("b.txt"), "from-branch-a\n").unwrap();
+        eng.capture("branch A").unwrap();
+
+        // Rewind to step 0, then create Branch B (step 2, parent = 0) adding c.txt
+        eng.rewind(0).unwrap();
+        fs::write(work.join("c.txt"), "from-branch-b\n").unwrap();
+        eng.capture("branch B").unwrap();
+
+        // Reopen from disk — must reconstruct step 2 along 0 -> 2 (NOT 0 -> 1 -> 2).
+        let reopened = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(reopened.timeline().current_step, 2);
+        assert!(reopened.current_entries().contains_key("a.txt"));
+        assert!(!reopened.current_entries().contains_key("b.txt"));
+        assert!(reopened.current_entries().contains_key("c.txt"));
+
+        // Diff between sibling branches 1 and 2 must show b.txt deleted and c.txt added.
+        let diffs = reopened.diff(1, 2, false).unwrap();
+        assert_eq!(diffs.len(), 2);
+        assert!(diffs.iter().any(|d| d.path == "b.txt" && d.status == "deleted"));
+        assert!(diffs.iter().any(|d| d.path == "c.txt" && d.status == "added"));
     }
 }
