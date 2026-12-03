@@ -327,11 +327,13 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
             }
             Block::Notice { text, is_error } => {
                 let color = if *is_error { Color::Red } else { Color::Yellow };
-                for wrapped in wrap_text(text, width) {
-                    vlines.push(VisualLine {
-                        line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
-                        clickable_block: None,
-                    });
+                for raw_line in text.split('\n') {
+                    for wrapped in wrap_text(raw_line, width) {
+                        vlines.push(VisualLine {
+                            line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
+                            clickable_block: None,
+                        });
+                    }
                 }
             }
         }
@@ -658,24 +660,30 @@ fn blank_line<'a>() -> VisualLine<'a> {
 }
 
 fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 || s.is_empty() {
-        return vec![s.to_string()];
+    if max_width == 0 {
+        return s.split('\n').map(str::to_string).collect();
     }
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
-    for ch in s.chars() {
-        // Rough CJK/wide character width estimate (2 cols for non-ASCII wide ranges, 1 otherwise).
-        let w = char_display_width(ch);
-        if cur_w + w > max_width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            cur_w = 0;
+    for raw in s.split('\n') {
+        if raw.is_empty() {
+            out.push(String::new());
+            continue;
         }
-        cur.push(ch);
-        cur_w += w;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for ch in raw.chars() {
+            // Rough CJK/wide character width estimate (2 cols for non-ASCII wide ranges, 1 otherwise).
+            let w = char_display_width(ch);
+            if cur_w + w > max_width && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += w;
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
     }
     out
 }
@@ -693,5 +701,24 @@ fn char_display_width(ch: char) -> usize {
         2
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_preserves_embedded_newlines() {
+        let input = "[quota] agy plan:\n  Gemini Models (active)\n    5h  27% used";
+        let lines = wrap_text(input, 80);
+        assert_eq!(
+            lines,
+            vec![
+                "[quota] agy plan:",
+                "  Gemini Models (active)",
+                "    5h  27% used",
+            ]
+        );
     }
 }
