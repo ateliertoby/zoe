@@ -102,13 +102,13 @@ pub fn write_brief_atomic(workdir: &Path, text: &str, max_chars: usize) -> Resul
 }
 
 /// Render the full session timeline (from Turn 1, across every `/clear` and `/compact`) as
-/// deterministic Markdown: verbatim user/assistant text, one-line tool call bullets, and
+/// deterministic Markdown: verbatim user/assistant text, full tool commands/targets, and
 /// boundary dividers. Thinking, reasoning items, images, and raw tool outputs are omitted.
 pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
     let mut out = String::from(
         "# zoe session history\n\n\
-         Deterministic log of this session (verbatim user/assistant text, tool calls as one-line \
-         summaries; thinking and raw tool output omitted). Regenerated automatically.\n",
+         Deterministic log of this session (verbatim user/assistant text, full tool commands; \
+         thinking and raw tool output omitted). Regenerated automatically.\n",
     );
     let mut turn = 0usize;
     // (turn, role) of the last emitted header, so a multi-step tool loop stays one section.
@@ -145,16 +145,10 @@ pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
                             body.push_str("\n\n");
                         }
                         ContentBlock::ToolUse { name, input, .. } => {
-                            body.push_str(&format!(
-                                "- [tool] {name}: {}\n",
-                                one_line(&summarize_call(name, input), 200)
-                            ));
+                            body.push_str(&format_history_tool_use(name, input));
                         }
-                        ContentBlock::AcpTool { name, summary, .. } => {
-                            body.push_str(&format!(
-                                "- [tool] {name}: {}\n",
-                                one_line(summary, 200)
-                            ));
+                        ContentBlock::AcpTool { name, summary, input, .. } => {
+                            body.push_str(&format_history_acp_tool(name, summary, input));
                         }
                         _ => {}
                     }
@@ -183,6 +177,88 @@ pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
         out.pop();
     }
     out
+}
+
+/// Format a shell command for `.zoe/history.md` without truncating it.
+/// Single-line commands stay on one bullet; multi-line commands use an indented fenced block.
+fn format_history_command(name: &str, cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if !trimmed.contains('\n') {
+        return format!("- [tool] {name}: {trimmed}\n");
+    }
+    let fence = markdown_fence(trimmed);
+    let mut out = format!("- [tool] {name}:\n  {fence}sh\n");
+    for line in trimmed.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("  {fence}\n"));
+    out
+}
+
+/// Return a backtick fence strictly longer than any backtick run inside `body` (at least 3).
+fn markdown_fence(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn format_history_tool_use(name: &str, input: &serde_json::Value) -> String {
+    match name {
+        "Bash" => {
+            let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            format_history_command(name, cmd)
+        }
+        "Read" | "Edit" | "View" => {
+            let p = input.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            format!("- [tool] {name}: {p}\n")
+        }
+        "Web" => {
+            let field = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !field("url").is_empty() {
+                return format!("- [tool] Web: fetch: {}\n", field("url"));
+            }
+            let detail = match field("provider") {
+                "" | "auto" => format!("search: {}", field("query")),
+                p => format!("search: {} [{p}]", field("query")),
+            };
+            format!("- [tool] Web: {detail}\n")
+        }
+        _ => format!("- [tool] {name}: {}\n", one_line(&input.to_string(), 500)),
+    }
+}
+
+fn format_history_acp_tool(name: &str, summary: &str, input: &str) -> String {
+    if name.eq_ignore_ascii_case("execute") || name.eq_ignore_ascii_case("bash") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(input) {
+            for key in ["CommandLine", "command", "cmd"] {
+                if let Some(cmd) = val.get(key).and_then(|v| v.as_str()) {
+                    if !cmd.trim().is_empty() {
+                        return format_history_command(name, cmd);
+                    }
+                }
+            }
+        }
+    }
+    let clean = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !clean.is_empty() {
+        format!("- [tool] {name}: {clean}\n")
+    } else {
+        format!("- [tool] {name}: {}\n", one_line(input, 200))
+    }
 }
 
 /// Verbatim user-typed text of a message (tool results dropped; images noted).
@@ -645,6 +721,42 @@ mod tests {
             assert!(!md.contains(gone), "{gone} must not be in history");
         }
         assert_eq!(md, render_history_markdown(&tl), "deterministic");
+    }
+
+    #[test]
+    fn history_markdown_preserves_full_bash_and_acp_execute_commands() {
+        let long_cmd = "rg -n 'EnableBracketedPaste|Event::Paste|KeyboardEnhancement|KeyCode::Enter' /Users/example/very/long/project/path/src/tui/mod.rs /Users/example/very/long/project/path/src/tui/render.rs --glob '*.rs'";
+        let multi_cmd = "git commit -m 'fix(brief): keep full commands'\n\necho '```nested```'";
+        let acp_cmd = "curl -fsSL https://api.github.com/repos/example/zoe/releases/tags/v0.3.0 | python3 -c \"import sys,json; print(json.load(sys.stdin)['tag_name'])\"";
+        let tl = vec![
+            TimelineEntry::Message(Message::user_text("run diagnostics")),
+            TimelineEntry::Message(assistant(vec![
+                tool_use("t1", long_cmd),
+                tool_use("t2", multi_cmd),
+                ContentBlock::ToolUse {
+                    id: "t3".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({
+                        "path": "/Users/example/a/very/deeply/nested/workspace/directory/structure/src/physics/snapshot.rs"
+                    }),
+                    extra_content: None,
+                },
+                ContentBlock::AcpTool {
+                    id: "a1".into(),
+                    name: "execute".into(),
+                    summary: "curl -fsSL https://api.github.com/repos/example/zoe/releases/tags/v0.3.0 | p".into(),
+                    input: serde_json::json!({ "CommandLine": acp_cmd }).to_string(),
+                    output: "v0.3.0".into(),
+                    is_error: false,
+                },
+            ])),
+        ];
+        let md = render_history_markdown(&tl);
+        assert!(md.contains(&format!("- [tool] Bash: {long_cmd}\n")));
+        assert!(md.contains("- [tool] Bash:\n  ````sh\n  git commit -m 'fix(brief): keep full commands'\n\n  echo '```nested```'\n  ````\n"));
+        assert!(md.contains("- [tool] Read: /Users/example/a/very/deeply/nested/workspace/directory/structure/src/physics/snapshot.rs\n"));
+        assert!(md.contains(&format!("- [tool] execute: {acp_cmd}\n")));
+        assert!(!md.contains("v0.3.0\n\n")); // raw ACP output still omitted
     }
 
     #[test]
