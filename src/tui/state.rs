@@ -113,7 +113,7 @@ impl Block {
 /// Reading-first viewport scroll policy:
 /// - `AnchorTurn`: keeps the start of the active turn in view and NEVER yanks past it while streaming.
 /// - `Manual`: user scrolled manually; viewport stays locked until user moves again.
-/// - `Bottom`: user explicitly jumped to bottom (`End` / `G`).
+/// - `Bottom`: pinned to the bottom (`End` / `G`, or scrolling down to the bottom edge).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollMode {
     AnchorTurn {
@@ -605,6 +605,18 @@ impl AppState {
         viewport_height: usize,
         block_start_lines: &[usize],
     ) -> usize {
+        let prev_total = self.last_total_lines;
+        let prev_viewport = self.last_viewport_height;
+        let was_at_bottom = prev_total > 0 && self.scroll_top + prev_viewport >= prev_total;
+        if !self.streaming
+            && matches!(self.scroll_mode, ScrollMode::AnchorTurn { .. })
+            && was_at_bottom
+            && total_lines == prev_total
+            && viewport_height < prev_viewport
+        {
+            self.scroll_mode = ScrollMode::Bottom;
+        }
+
         self.last_total_lines = total_lines;
         self.last_viewport_height = viewport_height.max(1);
         let max_scroll = total_lines.saturating_sub(viewport_height);
@@ -644,7 +656,11 @@ impl AppState {
             (self.scroll_top + delta as usize).min(max_scroll)
         };
         self.scroll_top = next;
-        self.scroll_mode = ScrollMode::Manual;
+        self.scroll_mode = if delta > 0 && next >= max_scroll {
+            ScrollMode::Bottom
+        } else {
+            ScrollMode::Manual
+        };
     }
 
     pub fn jump_bottom(&mut self) {
@@ -1311,6 +1327,59 @@ mod tests {
         // Must stay anchored at line 50 (start of new turn), NOT yanked to 210!
         assert_eq!(top, 50);
         assert_eq!(st.lines_below_viewport(), 160);
+    }
+
+    #[test]
+    fn sticky_bottom_keeps_last_line_visible_when_input_grows() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.blocks.push(Block::User { text: "q".into() });
+        st.blocks.push(Block::Assistant { text: "a".into() });
+        let starts = vec![0, 2];
+
+        // Start in Manual scrolled near the bottom (total 100, viewport 20 -> max_scroll 80).
+        st.scroll_mode = ScrollMode::Manual;
+        st.scroll_top = 75;
+        st.resolve_scroll(100, 20, &starts);
+
+        // Scrolling down to the bottom edge attaches to ScrollMode::Bottom.
+        st.scroll_by(10);
+        assert_eq!(st.scroll_mode, ScrollMode::Bottom);
+        assert_eq!(st.scroll_top, 80);
+
+        // Input box grows by 2 lines -> conversation viewport shrinks from 20 to 18.
+        // Bottom line must stay visible instead of getting clipped under the input box.
+        let top = st.resolve_scroll(100, 18, &starts);
+        assert_eq!(top, 82);
+        assert_eq!(st.lines_below_viewport(), 0);
+
+        // Deleting lines shrinks input back -> viewport returns to 20, still pinned cleanly.
+        let top = st.resolve_scroll(100, 20, &starts);
+        assert_eq!(top, 80);
+        assert_eq!(st.lines_below_viewport(), 0);
+
+        // Scrolling up detaches back to Manual so reading old lines stays locked.
+        st.scroll_by(-3);
+        assert_eq!(st.scroll_mode, ScrollMode::Manual);
+        assert_eq!(st.scroll_top, 77);
+    }
+
+    #[test]
+    fn finished_anchor_turn_at_bottom_stays_pinned_when_viewport_shrinks() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.blocks.push(Block::User { text: "old".into() });
+        st.push_user_turn("q".into());
+        st.apply_agent_event(AgentEvent::TextDelta("ans".into()));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+
+        // Turn starts at line 60 and fills the 20-line viewport exactly (total 80).
+        let starts = vec![0, 60, 62];
+        assert_eq!(st.resolve_scroll(80, 20, &starts), 60);
+        assert_eq!(st.lines_below_viewport(), 0);
+
+        // Input grows by 1 line -> viewport shrinks to 19; bottom stays visible.
+        assert_eq!(st.resolve_scroll(80, 19, &starts), 61);
+        assert_eq!(st.lines_below_viewport(), 0);
+        assert_eq!(st.scroll_mode, ScrollMode::Bottom);
     }
 
     #[test]
