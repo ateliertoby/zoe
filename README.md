@@ -50,7 +50,7 @@ The read-only `Web` tool (search via Brave/Tavily/Gemini grounding, or read a UR
 
 | Role | Profile | Subscription / Provider | Model & Effort | Used For |
 | :--- | :--- | :--- | :--- | :--- |
-| **Lead / Daily Driver** | `agy` | Google Antigravity (`acp`) | `gemini-4-neon` (`medium`) | Planning, spec & scope, 1–3 file edits, adversarial diff review, orchestration |
+| **Lead / Daily Driver** | `agy` | Google Antigravity (`acp`) | `gemini-4-neon` (`medium`) | Planning, spec & scope, 1–2 file edits, adversarial diff review, orchestration |
 | **Heavy Builder** | `opus` | Claude Code (`claude-code`) | `opus` (`medium`) | Multi-file features & refactors via `zoe delegate` (or interactive `/model opus`) |
 | **High-Risk Auditor** | `sol` | OpenAI Codex (`codex`) | `gpt-6.2-sol` (`high`) | Read-only security, sandbox & architecture reviews via `zoe review` / `/review` |
 | **Fast Utility / Brief** | `deepseek` | OpenCode Go (`opencode-go`) | `deepseek-v4.1-flash` (`high`) | Background `.zoe/brief.md` updates after each turn and lightweight API runs |
@@ -144,10 +144,12 @@ Both `provider = "acp"` (defaulting to `agy acp --dangerously-skip-permissions -
 
 ## TUI Controls
 
-- **Reading-first scroll**: Streaming anchors at the start of the active turn and never yanks your viewport to the bottom. Use mouse wheel, `PgUp`/`PgDn`, or `End` in Browse mode to jump down.
-- **Drag-to-copy & click-to-fold**: Drag across conversation text to highlight and copy automatically (`pbcopy` / `wl-copy` / `xclip`, with OSC 52 fallback over SSH). Click any `▸ Thinking` / `▸ Bash` header (or press `Ctrl+O` / `Ctrl+T` / `Esc` Browse mode) to toggle folded blocks.
-- **Multi-line & CJK input**: Bracketed paste keeps multi-line pastes in the prompt box; `Shift+Enter`, `Option+Enter`, or `Ctrl+J` inserts a newline. Wide characters (CJK/emoji) wrap and track the cursor accurately.
-- **Markdown & CJK-aware tables**: Assistant replies render headings, fenced code blocks, lists, inline styles, and `unicode-width`-aligned tables with per-cell wrapping that stays compatible with drag-to-copy.
+- **Reading-first scroll & sticky bottom**: Streaming anchors at the start of the active turn and never yanks your viewport to the bottom. Scrolling to the end snaps to sticky bottom so growing the prompt box across multiple lines never hides the last line of output; use mouse wheel, `PgUp`/`PgDn`, or `End` in Browse mode to navigate.
+- **Full-screen drag-to-copy, one-click `[copy]`, & syntax tool views**: Drag across any region — header, output, status bar, or prompt box — to highlight and copy automatically (`pbcopy` / `wl-copy` / `xclip`, with OSC 52 fallback over SSH), with automatic gutter stripping and soft-wrap rejoining so wrapped commands paste intact. Click any fenced code block header or the prompt top border (`[copy]`) to copy the raw text in one click, and click any `▸ Thinking` / `▸ Bash` header (or press `Ctrl+O` / `Ctrl+T` / `Esc` Browse mode) to toggle folded blocks — expanded tool calls render syntax-highlighted commands, red/green `Edit` diffs, and structured YAML-style JSON.
+- **Mid-turn cancellation (`Esc` / `Ctrl+C`)**: Press `Esc` or `Ctrl+C` once while streaming to cancel the current turn cleanly across ACP, Claude Code, and native API backends without exiting `zoe`; press `Ctrl+C` again (or while idle) to exit.
+- **Terminal tab titles & `/title`**: Automatically sets the terminal tab title to `<dir> · zoe` (with `● ` while active) so multi-tab workspaces are easy to tell apart; customize per tab with `/title <label>` or reset with `/title`.
+- **Multi-line & CJK input**: Bracketed paste keeps multi-line pastes in the prompt box; `Shift+Enter`, `Option+Enter`, or `Ctrl+J` inserts a newline; click inside the prompt box to position the cursor. Wide characters (CJK/emoji) wrap and track the cursor accurately.
+- **Markdown & CJK-aware tables**: Assistant replies render headings, fenced code blocks, lists, inline styles (including nested emphasis), and `unicode-width`-aligned tables with `<br>` line breaks and per-cell wrapping compatible with drag-to-copy.
 - **Interactive Rewind**: Press `Ctrl+R` or type `/rewind` to browse snapshots, toggle text/byte diff (`b`), and restore (`Enter`).
 - **Live multi-model controls**: Press `/model` for a grouped modal picker (`↑/↓` select, `←/→` effort) or run `/model <profile>[/<model>] [effort]` directly (e.g. `/model agy/claude-opus-5-5 high`). The header shows `<profile> · <model> (<effort>)` alongside live `ctx` and `cached%`; switching `API → ACP` carries the 3-layer handoff automatically, and `--resume` restores your last active model and effort. Run `/review` for an independent cross-model diff review.
 - **Fail-fast Network Guard & `/allow`**: Unapproved `POST`/`DELETE`/`git push` requests and raw TCP/SSH tunnels are refused with `403` and never interrupt you with a modal; the agent sees the `[zoe-guard]` message and reports it. Approve HTTP hosts via `/allow [--session] <host>` or SSH/TCP endpoints via `/allow --ssh [--session] <host[:port]>` right from chat.
