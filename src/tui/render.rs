@@ -3,6 +3,7 @@ use super::state::{
     AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay,
     compute_input_layout,
 };
+use super::tool_view;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -252,28 +253,18 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 });
 
                 if *expanded {
-                    for raw_line in input.lines().take(20) {
-                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
-                            vlines.push(VisualLine {
-                                line: Line::from(vec![
-                                    Span::styled("  in│ ", Style::default().fg(Color::Cyan)),
-                                    Span::styled(wrapped, Style::default().fg(Color::Gray)),
-                                ]),
-                                clickable_block: Some(idx),
-                            });
-                        }
+                    for line in tool_view::render_tool_input(name, input, width) {
+                        vlines.push(VisualLine {
+                            line,
+                            clickable_block: Some(idx),
+                        });
                     }
                     if !output.is_empty() {
-                        for raw_line in output.lines().take(60) {
-                            for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
-                                vlines.push(VisualLine {
-                                    line: Line::from(vec![
-                                        Span::styled("  out│ ", Style::default().fg(Color::DarkGray)),
-                                        Span::raw(wrapped),
-                                    ]),
-                                    clickable_block: Some(idx),
-                                });
-                            }
+                        for line in tool_view::render_tool_output(output, *is_error, width) {
+                            vlines.push(VisualLine {
+                                line,
+                                clickable_block: Some(idx),
+                            });
                         }
                     }
                 }
