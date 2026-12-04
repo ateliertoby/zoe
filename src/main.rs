@@ -964,6 +964,70 @@ fn compact_tokens(n: u64) -> String {
     }
 }
 
+/// Exclusive per-user file lock preventing concurrent `zoe delegate` runs.
+/// The OS releases the `flock` automatically when this guard drops or the process exits.
+struct DelegateLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+fn default_delegate_lock_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/zoe-delegate-{uid}.lock"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("zoe-delegate.lock")
+    }
+}
+
+fn acquire_delegate_lock_at(path: &Path, workdir: &Path) -> Result<DelegateLock> {
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("open delegate lock {}", path.display()))?;
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                let mut holder = String::new();
+                let _ = file.read_to_string(&mut holder);
+                let holder = holder.trim();
+                if holder.is_empty() {
+                    bail!("another `zoe delegate` is already running; wait for it to finish");
+                }
+                bail!(
+                    "another `zoe delegate` is already running ({holder}); wait for it to finish"
+                );
+            }
+            return Err(err).with_context(|| format!("lock {}", path.display()));
+        }
+
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "pid={} workdir={}", std::process::id(), workdir.display());
+        let _ = file.flush();
+        Ok(DelegateLock { _file: file })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, workdir);
+        Ok(DelegateLock {})
+    }
+}
+
 async fn run_delegate_cli(
     workdir: &Path,
     profile: Option<&str>,
@@ -983,6 +1047,7 @@ async fn run_delegate_cli(
 
     let cfg = load_file_config(None)?;
     let resolved = resolve_delegate_model(&cfg, profile, model, effort)?;
+    let _lock = acquire_delegate_lock_at(&default_delegate_lock_path(), workdir)?;
     let tag = format!("[delegate:{}]", resolved.model);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -1335,6 +1400,27 @@ model = "gpt-6.2-sol"
         assert_eq!(compact_tokens(12_345), "12.3k");
         assert_eq!(compact_tokens(1_400), "1.4k");
         assert_eq!(compact_tokens(2_500_000), "2.5M");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_lock_blocks_concurrent_acquire_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("delegate.lock");
+        let workdir = Path::new("/tmp/sample-proj");
+
+        let guard = super::acquire_delegate_lock_at(&lock_path, workdir).unwrap();
+        let err = super::acquire_delegate_lock_at(&lock_path, Path::new("/tmp/other"))
+            .err()
+            .expect("second acquire while lock is held should fail")
+            .to_string();
+        assert!(err.contains("already running"), "{err}");
+        assert!(err.contains("/tmp/sample-proj"), "{err}");
+
+        drop(guard);
+
+        let guard2 = super::acquire_delegate_lock_at(&lock_path, Path::new("/tmp/other")).unwrap();
+        drop(guard2);
     }
 
     #[test]
