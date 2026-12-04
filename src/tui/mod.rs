@@ -1377,6 +1377,19 @@ fn handle_term_event(
                             clip::Copied::Osc52 => format!("sent {chars} chars to clipboard"),
                         };
                         state.set_status_notice(label);
+                    } else if let Some(payload) = state
+                        .visible_row_meta
+                        .get(anchor_row)
+                        .and_then(|m| m.copy_payload.clone())
+                    {
+                        // Single click on a code block header (`┌─ bash  [copy]`) copies raw code.
+                        let chars = payload.chars().count();
+                        let res = clip::copy(&payload, &mut io::stdout());
+                        let label = match res {
+                            clip::Copied::Local => format!("copied code block ({chars} chars)"),
+                            clip::Copied::Osc52 => format!("sent code block ({chars} chars) to clipboard"),
+                        };
+                        state.set_status_notice(label);
                     } else if let Some(Some(block_idx)) =
                         state.visible_row_blocks.get(anchor_row).copied()
                     {

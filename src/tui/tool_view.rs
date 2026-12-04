@@ -9,10 +9,17 @@
 //!   expanded into real indented lines (never literal `\n`).
 //! - Diff / compiler / command outputs: automatic diff (`+`/`-`/`@@`) and status coloring.
 
+use super::state::{RowCopyMeta, WrapJoin};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
+
+/// A rendered tool input/output line paired with copy metadata.
+pub struct ToolLine {
+    pub line: Line<'static>,
+    pub meta: RowCopyMeta,
+}
 
 const MAX_INPUT_LINES: usize = 80;
 const MAX_OUTPUT_LINES: usize = 100;
@@ -22,8 +29,8 @@ const IN_GUTTER_WIDTH: usize = 6;
 const OUT_GUTTER: &str = "  out│ ";
 const OUT_GUTTER_WIDTH: usize = 7;
 
-/// Render an expanded tool's `input` payload as human-friendly, wrapped `Line`s.
-pub fn render_tool_input(tool_name: &str, raw_input: &str, width: usize) -> Vec<Line<'static>> {
+/// Render an expanded tool's `input` payload as human-friendly, wrapped `ToolLine`s.
+pub fn render_tool_input(tool_name: &str, raw_input: &str, width: usize) -> Vec<ToolLine> {
     let inner_w = width.saturating_sub(IN_GUTTER_WIDTH).max(1);
     let gutter = Span::styled(IN_GUTTER, Style::default().fg(Color::Cyan));
 
@@ -47,11 +54,11 @@ pub fn render_tool_input(tool_name: &str, raw_input: &str, width: usize) -> Vec<
         }
     };
 
-    wrap_and_cap(logical, gutter, inner_w, MAX_INPUT_LINES)
+    wrap_and_cap(logical, gutter, IN_GUTTER_WIDTH, inner_w, MAX_INPUT_LINES)
 }
 
 /// Render an expanded tool's `output` payload with JSON/diff/status highlighting.
-pub fn render_tool_output(raw_output: &str, is_error: bool, width: usize) -> Vec<Line<'static>> {
+pub fn render_tool_output(raw_output: &str, is_error: bool, width: usize) -> Vec<ToolLine> {
     if raw_output.is_empty() {
         return Vec::new();
     }
@@ -79,7 +86,7 @@ pub fn render_tool_output(raw_output: &str, is_error: bool, width: usize) -> Vec
         format_plain_output(raw_output, is_error)
     };
 
-    wrap_and_cap(logical, gutter, inner_w, MAX_OUTPUT_LINES)
+    wrap_and_cap(logical, gutter, OUT_GUTTER_WIDTH, inner_w, MAX_OUTPUT_LINES)
 }
 
 fn is_shell_tool(lower_name: &str) -> bool {
@@ -594,34 +601,56 @@ fn format_plain_output(raw_output: &str, is_error: bool) -> Vec<Vec<Span<'static
 fn wrap_and_cap(
     logical: Vec<Vec<Span<'static>>>,
     gutter: Span<'static>,
+    gutter_cols: usize,
     max_width: usize,
     max_lines: usize,
-) -> Vec<Line<'static>> {
-    let mut wrapped_rows: Vec<Vec<Span<'static>>> = Vec::new();
+) -> Vec<ToolLine> {
+    let mut wrapped_rows: Vec<(Vec<Span<'static>>, WrapJoin)> = Vec::new();
     for spans in logical {
         let rows = wrap_styled_spans(&spans, max_width);
-        wrapped_rows.extend(rows);
+        for (idx, row) in rows.into_iter().enumerate() {
+            let join = if idx == 0 {
+                WrapJoin::Newline
+            } else {
+                WrapJoin::Direct
+            };
+            wrapped_rows.push((row, join));
+        }
     }
 
     let total = wrapped_rows.len();
     let truncated = total.saturating_sub(max_lines);
     let mut out = Vec::with_capacity(total.min(max_lines) + usize::from(truncated > 0));
-    for row in wrapped_rows.into_iter().take(max_lines) {
+    for (row, wrap_join) in wrapped_rows.into_iter().take(max_lines) {
         let mut full = Vec::with_capacity(row.len() + 1);
         full.push(gutter.clone());
         full.extend(row);
-        out.push(Line::from(full));
+        out.push(ToolLine {
+            line: Line::from(full),
+            meta: RowCopyMeta {
+                gutter_cols,
+                wrap_join,
+                copy_payload: None,
+            },
+        });
     }
     if truncated > 0 {
-        out.push(Line::from(vec![
-            gutter,
-            Span::styled(
-                format!("… (+{truncated} more lines)"),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]));
+        out.push(ToolLine {
+            line: Line::from(vec![
+                gutter,
+                Span::styled(
+                    format!("… (+{truncated} more lines)"),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]),
+            meta: RowCopyMeta {
+                gutter_cols,
+                wrap_join: WrapJoin::Newline,
+                copy_payload: None,
+            },
+        });
     }
     out
 }
@@ -664,11 +693,12 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
 mod tests {
     use super::*;
 
-    fn plain_lines(lines: &[Line<'_>]) -> Vec<String> {
+    fn plain_lines(lines: &[ToolLine]) -> Vec<String> {
         lines
             .iter()
             .map(|l| {
-                l.spans
+                l.line
+                    .spans
                     .iter()
                     .map(|s| s.content.as_ref())
                     .collect::<String>()
@@ -705,8 +735,8 @@ mod tests {
                 "  in│ + let b = 20;",
             ]
         );
-        assert_eq!(rendered[1].spans[1].style.fg, Some(Color::Red));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(Color::Green));
+        assert_eq!(rendered[1].line.spans[1].style.fg, Some(Color::Red));
+        assert_eq!(rendered[3].line.spans[1].style.fg, Some(Color::Green));
     }
 
     #[test]
@@ -730,10 +760,10 @@ mod tests {
     fn diff_output_colors_plus_minus_and_hunk_headers() {
         let diff = "diff --git a/a.rs b/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx";
         let rendered = render_tool_output(diff, false, 80);
-        assert_eq!(rendered[0].spans[1].style.fg, Some(Color::Cyan));
-        assert_eq!(rendered[1].spans[1].style.fg, Some(Color::Magenta));
-        assert_eq!(rendered[2].spans[1].style.fg, Some(Color::Red));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(Color::Green));
+        assert_eq!(rendered[0].line.spans[1].style.fg, Some(Color::Cyan));
+        assert_eq!(rendered[1].line.spans[1].style.fg, Some(Color::Magenta));
+        assert_eq!(rendered[2].line.spans[1].style.fg, Some(Color::Red));
+        assert_eq!(rendered[3].line.spans[1].style.fg, Some(Color::Green));
     }
 
     #[test]

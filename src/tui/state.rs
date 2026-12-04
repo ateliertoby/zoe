@@ -311,6 +311,28 @@ impl ModelPickerModal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WrapJoin {
+    /// Start of a new logical line: join with `"\n"` when drag-copying across rows.
+    #[default]
+    Newline,
+    /// Lossless soft-wrap continuation: join directly with `""`.
+    Direct,
+    /// Soft-wrap where a single ASCII space was elided at the wrap boundary: join with `" "`.
+    Space,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RowCopyMeta {
+    /// Display columns of decorative left gutter to strip when drag-copying
+    /// (e.g. `2` for `"│ "`, `4` for `"  │ "`, `6` for `"  in│ "`, `7` for `"  out│ "`).
+    pub gutter_cols: usize,
+    /// How this visual row joins with the preceding visual row when drag-selected together.
+    pub wrap_join: WrapJoin,
+    /// Optional raw text copied verbatim on a single click (e.g. fenced code block `[copy]`).
+    pub copy_payload: Option<String>,
+}
+
 pub enum Overlay {
     None,
     Rewind(RewindModal),
@@ -350,6 +372,8 @@ pub struct AppState {
     pub visible_row_blocks: Vec<Option<usize>>,
     /// Plain text of each visible conversation row (0..viewport_height) for drag-to-copy.
     pub visible_row_texts: Vec<String>,
+    /// Per-row copy metadata (gutter width, soft-wrap join mode, one-click copy payload).
+    pub visible_row_meta: Vec<RowCopyMeta>,
     /// Mouse drag selection in conversation viewport: `(vis_row, col)`.
     pub selection_anchor: Option<(usize, u16)>,
     pub selection_head: Option<(usize, u16)>,
@@ -405,6 +429,7 @@ impl AppState {
             last_input_width: 78,
             visible_row_blocks: Vec::new(),
             visible_row_texts: Vec::new(),
+            visible_row_meta: Vec::new(),
             selection_anchor: None,
             selection_head: None,
             status_notice: None,
@@ -878,7 +903,9 @@ impl AppState {
         }
     }
 
-    /// Extract plain text covered by the current drag selection from `visible_row_texts`.
+    /// Extract plain text covered by the current drag selection from `visible_row_texts`,
+    /// automatically stripping decorative left gutters (`│ `, `in│ `, `out│ `) and rejoining
+    /// soft-wrapped visual rows back into unbroken logical lines.
     pub fn extract_selected_text(&self) -> Option<String> {
         let ((r0, c0), (r1, c1)) = self.selection_bounds()?;
         if self.visible_row_texts.is_empty() {
@@ -888,19 +915,48 @@ impl AppState {
         let start_row = r0.min(max_row);
         let end_row = r1.min(max_row);
 
-        let mut out_lines = Vec::with_capacity(end_row - start_row + 1);
+        let mut out = String::new();
         for row in start_row..=end_row {
             let line = self.visible_row_texts.get(row).map(String::as_str).unwrap_or("");
-            let col_start = if row == start_row { c0 as usize } else { 0 };
+            let meta = self.visible_row_meta.get(row);
+            let gutter = meta.map_or(0, |m| m.gutter_cols);
+            let wrap_join = meta.map_or(WrapJoin::Newline, |m| m.wrap_join);
+
+            let col_start = if row == start_row {
+                let c = c0 as usize;
+                if gutter > 0 && c < gutter { gutter } else { c }
+            } else {
+                gutter
+            };
             let col_end = if row == end_row { c1 as usize } else { usize::MAX };
+
+            let next_is_soft = row < end_row
+                && self
+                    .visible_row_meta
+                    .get(row + 1)
+                    .is_some_and(|m| m.wrap_join != WrapJoin::Newline);
+
             let slice = slice_by_display_cols(line, col_start, col_end);
-            out_lines.push(slice.trim_end().to_string());
+            let piece = if next_is_soft {
+                slice.as_str()
+            } else {
+                slice.trim_end()
+            };
+
+            if row > start_row {
+                match wrap_join {
+                    WrapJoin::Newline => out.push('\n'),
+                    WrapJoin::Direct => {}
+                    WrapJoin::Space => out.push(' '),
+                }
+            }
+            out.push_str(piece);
         }
-        let joined = out_lines.join("\n");
-        if joined.is_empty() {
+
+        if out.is_empty() {
             None
         } else {
-            Some(joined)
+            Some(out)
         }
     }
 }
@@ -1618,6 +1674,50 @@ mod tests {
 
         s.custom_title = None;
         assert_eq!(s.terminal_title(), "demo · zoe");
+    }
+
+    #[test]
+    fn drag_copy_strips_gutter_and_rejoins_soft_wrapped_lines() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.visible_row_texts = vec![
+            "│ curl https://example.com/xxxxxxxxxxx.j".into(),
+            "│ son".into(),
+            "│ echo done".into(),
+        ];
+        st.visible_row_meta = vec![
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None },
+        ];
+
+        // Full drag starting at col 0 across all 3 visual rows.
+        st.selection_anchor = Some((0, 0));
+        st.selection_head = Some((2, 20));
+        assert_eq!(
+            st.extract_selected_text().as_deref(),
+            Some("curl https://example.com/xxxxxxxxxxx.json\necho done")
+        );
+
+        // Partial drag starting mid-line (past the gutter) across the soft wrap.
+        st.selection_anchor = Some((0, 7));
+        st.selection_head = Some((1, 4));
+        assert_eq!(
+            st.extract_selected_text().as_deref(),
+            Some("https://example.com/xxxxxxxxxxx.json")
+        );
+    }
+
+    #[test]
+    fn drag_copy_restores_space_on_space_elided_soft_wrap() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.visible_row_texts = vec!["hello".into(), "world".into()];
+        st.visible_row_meta = vec![
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None },
+        ];
+        st.selection_anchor = Some((0, 0));
+        st.selection_head = Some((1, 4));
+        assert_eq!(st.extract_selected_text().as_deref(), Some("hello world"));
     }
 }
 
