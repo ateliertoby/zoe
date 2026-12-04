@@ -5,15 +5,41 @@
 //! `` `code` ``, `[label](url)`) into `ratatui::text::Line<'static>`. Safe for partial streaming
 //! chunks (unclosed fences or inline delimiters fall back cleanly to literal text).
 
+use super::state::{RowCopyMeta, WrapJoin};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// A rendered Markdown visual line paired with copy metadata (gutter width, soft-wrap join,
+/// and optional one-click copy payload for fenced code blocks).
+pub struct MarkdownLine {
+    pub line: Line<'static>,
+    pub meta: RowCopyMeta,
+}
+
+impl MarkdownLine {
+    fn plain(line: Line<'static>) -> Self {
+        Self {
+            line,
+            meta: RowCopyMeta::default(),
+        }
+    }
+}
+
 /// Render Markdown text into terminal-wrapped `ratatui` lines fitting within `width` columns.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_markdown_with_meta(text, width)
+        .into_iter()
+        .map(|m| m.line)
+        .collect()
+}
+
+/// Render Markdown text into wrapped lines with per-row copy metadata.
+pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> {
     let width = width.max(1);
     let raw_lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut out: Vec<MarkdownLine> = Vec::new();
     let mut i = 0usize;
 
     while i < raw_lines.len() {
@@ -21,7 +47,7 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
         let trimmed = line.trim();
 
         if trimmed.is_empty() {
-            out.push(Line::from(""));
+            out.push(MarkdownLine::plain(Line::from("")));
             i += 1;
             continue;
         }
@@ -59,17 +85,19 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                 body.push(split_table_cells(row_trimmed));
                 i += 1;
             }
-            render_table(&header, &aligns, &body, width, &mut out);
+            let mut table_lines = Vec::new();
+            render_table(&header, &aligns, &body, width, &mut table_lines);
+            out.extend(table_lines.into_iter().map(MarkdownLine::plain));
             continue;
         }
 
         // 3. Horizontal rule (---, ***, ___)
         if is_horizontal_rule(trimmed) {
             let rule_w = width.min(60);
-            out.push(Line::from(Span::styled(
+            out.push(MarkdownLine::plain(Line::from(Span::styled(
                 "─".repeat(rule_w),
                 Style::default().fg(Color::DarkGray),
-            )));
+            ))));
             i += 1;
             continue;
         }
@@ -88,8 +116,15 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                     .add_modifier(Modifier::BOLD),
             };
             let spans = parse_inline(content, base);
-            for wrapped in wrap_spans(&spans, width, width) {
-                out.push(Line::from(wrapped));
+            for (wrapped, wrap_join) in wrap_spans_with_join(&spans, width, width) {
+                out.push(MarkdownLine {
+                    line: Line::from(wrapped),
+                    meta: RowCopyMeta {
+                        gutter_cols: 0,
+                        wrap_join,
+                        copy_payload: None,
+                    },
+                });
             }
             i += 1;
             continue;
@@ -101,11 +136,18 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
             let base = Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC);
             let spans = parse_inline(rest, base);
             let inner_w = width.saturating_sub(2).max(1);
-            for wrapped in wrap_spans(&spans, inner_w, inner_w) {
+            for (wrapped, wrap_join) in wrap_spans_with_join(&spans, inner_w, inner_w) {
                 let mut row = Vec::with_capacity(wrapped.len() + 1);
                 row.push(prefix.clone());
                 row.extend(wrapped);
-                out.push(Line::from(row));
+                out.push(MarkdownLine {
+                    line: Line::from(row),
+                    meta: RowCopyMeta {
+                        gutter_cols: 2,
+                        wrap_join,
+                        copy_payload: None,
+                    },
+                });
             }
             i += 1;
             continue;
@@ -117,11 +159,12 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
             let prefix_w = indent_spaces.width() + marker.width();
             let first_w = width.saturating_sub(prefix_w).max(1);
             let cont_pad = " ".repeat(prefix_w.min(width.saturating_sub(1)));
+            let cont_gutter = cont_pad.width();
             let spans = parse_inline(content, Style::default());
-            let wrapped_lines = wrap_spans(&spans, first_w, first_w);
-            for (idx, wrapped) in wrapped_lines.into_iter().enumerate() {
+            let wrapped_lines = wrap_spans_with_join(&spans, first_w, first_w);
+            for (idx, (wrapped, wrap_join)) in wrapped_lines.into_iter().enumerate() {
                 let mut row = Vec::with_capacity(wrapped.len() + 2);
-                if idx == 0 {
+                let gutter_cols = if idx == 0 {
                     if !indent_spaces.is_empty() {
                         row.push(Span::raw(indent_spaces.clone()));
                     }
@@ -129,11 +172,22 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
                         marker.clone(),
                         Style::default().fg(Color::Cyan),
                     ));
-                } else if !cont_pad.is_empty() {
-                    row.push(Span::raw(cont_pad.clone()));
-                }
+                    0
+                } else {
+                    if !cont_pad.is_empty() {
+                        row.push(Span::raw(cont_pad.clone()));
+                    }
+                    cont_gutter
+                };
                 row.extend(wrapped);
-                out.push(Line::from(row));
+                out.push(MarkdownLine {
+                    line: Line::from(row),
+                    meta: RowCopyMeta {
+                        gutter_cols,
+                        wrap_join,
+                        copy_payload: None,
+                    },
+                });
             }
             i += 1;
             continue;
@@ -141,8 +195,15 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
 
         // 7. Regular paragraph line with inline markdown
         let spans = parse_inline(line, Style::default());
-        for wrapped in wrap_spans(&spans, width, width) {
-            out.push(Line::from(wrapped));
+        for (wrapped, wrap_join) in wrap_spans_with_join(&spans, width, width) {
+            out.push(MarkdownLine {
+                line: Line::from(wrapped),
+                meta: RowCopyMeta {
+                    gutter_cols: 0,
+                    wrap_join,
+                    copy_payload: None,
+                },
+            });
         }
         i += 1;
     }
@@ -172,26 +233,75 @@ fn is_fence_close(trimmed: &str, fence_ch: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-fn render_code_block(code_lines: &[&str], lang: &str, width: usize, out: &mut Vec<Line<'static>>) {
+fn render_code_block(
+    code_lines: &[&str],
+    lang: &str,
+    width: usize,
+    out: &mut Vec<MarkdownLine>,
+) {
     let border = Style::default().fg(Color::DarkGray);
-    if !lang.is_empty() {
-        out.push(Line::from(vec![
-            Span::styled("┌─ ", border),
-            Span::styled(lang.to_string(), Style::default().fg(Color::Cyan)),
-        ]));
+    let raw_payload = if code_lines.is_empty() {
+        None
+    } else {
+        Some(code_lines.join("\n"))
+    };
+
+    if !lang.is_empty() || raw_payload.is_some() {
+        let mut hdr = vec![Span::styled("┌─ ", border)];
+        if !lang.is_empty() {
+            hdr.push(Span::styled(lang.to_string(), Style::default().fg(Color::Cyan)));
+            if raw_payload.is_some() {
+                hdr.push(Span::raw("  "));
+            }
+        }
+        if raw_payload.is_some() {
+            hdr.push(Span::styled(
+                "[copy]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::DIM),
+            ));
+        }
+        out.push(MarkdownLine {
+            line: Line::from(hdr),
+            meta: RowCopyMeta {
+                gutter_cols: 0,
+                wrap_join: WrapJoin::Newline,
+                copy_payload: raw_payload,
+            },
+        });
     }
+
     let inner_w = width.saturating_sub(2).max(1);
     let code_style = Style::default().fg(Color::Gray);
     for raw in code_lines {
         if raw.is_empty() {
-            out.push(Line::from(Span::styled("│ ", border)));
+            out.push(MarkdownLine {
+                line: Line::from(Span::styled("│ ", border)),
+                meta: RowCopyMeta {
+                    gutter_cols: 2,
+                    wrap_join: WrapJoin::Newline,
+                    copy_payload: None,
+                },
+            });
             continue;
         }
-        for chunk in wrap_plain(raw, inner_w) {
-            out.push(Line::from(vec![
-                Span::styled("│ ", border),
-                Span::styled(chunk, code_style),
-            ]));
+        for (chunk_idx, chunk) in wrap_plain(raw, inner_w).into_iter().enumerate() {
+            out.push(MarkdownLine {
+                line: Line::from(vec![
+                    Span::styled("│ ", border),
+                    Span::styled(chunk, code_style),
+                ]),
+                meta: RowCopyMeta {
+                    gutter_cols: 2,
+                    wrap_join: if chunk_idx == 0 {
+                        WrapJoin::Newline
+                    } else {
+                        WrapJoin::Direct
+                    },
+                    copy_payload: None,
+                },
+            });
         }
     }
 }
@@ -650,11 +760,23 @@ fn wrap_spans(
     first_width: usize,
     cont_width: usize,
 ) -> Vec<Vec<Span<'static>>> {
+    wrap_spans_with_join(spans, first_width, cont_width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+fn wrap_spans_with_join(
+    spans: &[Span<'static>],
+    first_width: usize,
+    cont_width: usize,
+) -> Vec<(Vec<Span<'static>>, WrapJoin)> {
     let first_width = first_width.max(1);
     let cont_width = cont_width.max(1);
 
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut lines: Vec<(Vec<Span<'static>>, WrapJoin)> = Vec::new();
     let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut cur_join = WrapJoin::Newline;
     let mut cur_w = 0usize;
     let mut cur_text = String::new();
     let mut cur_style: Option<Style> = None;
@@ -676,12 +798,15 @@ fn wrap_spans(
             let limit = if lines.is_empty() { first_width } else { cont_width };
             if cur_w + w > limit && (cur_w > 0 || !cur_text.is_empty()) {
                 flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
-                lines.push(std::mem::take(&mut cur_line));
+                lines.push((std::mem::take(&mut cur_line), cur_join));
                 cur_w = 0;
-                // Skip leading ASCII spaces at the start of a wrapped continuation line.
+                // Skip leading ASCII spaces at the start of a wrapped continuation line,
+                // recording `WrapJoin::Space` so drag-copy restores the elided space.
                 if ch == ' ' {
+                    cur_join = WrapJoin::Space;
                     continue;
                 }
+                cur_join = WrapJoin::Direct;
             }
             if cur_style != Some(span.style) {
                 flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
@@ -694,7 +819,7 @@ fn wrap_spans(
 
     flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
     if !cur_line.is_empty() || lines.is_empty() {
-        lines.push(cur_line);
+        lines.push((cur_line, cur_join));
     }
     lines
 }
@@ -774,7 +899,7 @@ let x = 1;
         assert_eq!(rendered[0], "1. config.toml");
         assert!(rendered.iter().any(|l| l.starts_with("• 重點：用 allow_hosts")));
         assert!(rendered.iter().any(|l| l.contains("Docs (https://example.com)")));
-        assert!(rendered.iter().any(|l| l == "┌─ rust"));
+        assert!(rendered.iter().any(|l| l == "┌─ rust  [copy]"));
         assert!(rendered.iter().any(|l| l == "│ let x = 1;"));
         assert!(rendered.iter().any(|l| l.starts_with("───")));
         // `file://` URI must not leak into rendered output.
@@ -788,5 +913,27 @@ let x = 1;
         let rendered = plain_lines(&lines);
         assert!(rendered.iter().any(|l| l.contains("**未閉合")));
         assert!(rendered.iter().any(|l| l == "│ fn partial("));
+    }
+
+    #[test]
+    fn code_block_emits_copy_payload_gutter_and_soft_wrap_meta() {
+        let md = "```\nxxxxxxxxxxx.json\necho ok\n```";
+        let lines = render_markdown_with_meta(md, 15);
+        // Header row has `[copy]` and exact raw payload without borders or wrap breaks.
+        let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(hdr, "┌─ [copy]");
+        assert_eq!(
+            lines[0].meta.copy_payload.as_deref(),
+            Some("xxxxxxxxxxx.json\necho ok")
+        );
+
+        // First logical code line wraps at width 15 - 2 = 13: "xxxxxxxxxxx.j" + "son".
+        assert_eq!(lines[1].meta.gutter_cols, 2);
+        assert_eq!(lines[1].meta.wrap_join, WrapJoin::Newline);
+        assert_eq!(lines[2].meta.gutter_cols, 2);
+        assert_eq!(lines[2].meta.wrap_join, WrapJoin::Direct);
+        // Second logical code line starts a new line.
+        assert_eq!(lines[3].meta.gutter_cols, 2);
+        assert_eq!(lines[3].meta.wrap_join, WrapJoin::Newline);
     }
 }

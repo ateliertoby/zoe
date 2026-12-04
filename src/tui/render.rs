@@ -1,7 +1,7 @@
 use super::markdown;
 use super::state::{
-    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay,
-    compute_input_layout,
+    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, RowCopyMeta,
+    WrapJoin, compute_input_layout,
 };
 use super::tool_view;
 use ratatui::Frame;
@@ -10,10 +10,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as RBlock, Borders, Clear, Paragraph, Wrap};
 
-/// Visual line paired with the conversation block index (if clickable/toggleable).
+/// Visual line paired with click/copy metadata.
 struct VisualLine<'a> {
     line: Line<'a>,
     clickable_block: Option<usize>,
+    meta: RowCopyMeta,
 }
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
@@ -125,6 +126,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 Style::default().fg(Color::DarkGray),
             )),
             clickable_block: None,
+            meta: RowCopyMeta::default(),
         });
         vlines.push(VisualLine {
             line: Line::from(Span::styled(
@@ -132,6 +134,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 Style::default().fg(Color::DarkGray),
             )),
             clickable_block: None,
+            meta: RowCopyMeta::default(),
         });
     }
 
@@ -146,11 +149,15 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 }
                 for (i, raw_line) in text.lines().enumerate() {
                     let prefix = if i == 0 { "❯ " } else { "  " };
-                    for wrapped in wrap_text(raw_line, width.saturating_sub(2)) {
+                    for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(2))
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let row_prefix = if w_idx == 0 { prefix } else { "  " };
                         vlines.push(VisualLine {
                             line: Line::from(vec![
                                 Span::styled(
-                                    prefix,
+                                    row_prefix,
                                     Style::default()
                                         .fg(Color::Green)
                                         .add_modifier(Modifier::BOLD),
@@ -163,6 +170,15 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                                 ),
                             ]),
                             clickable_block: None,
+                            meta: RowCopyMeta {
+                                gutter_cols: 2,
+                                wrap_join: if w_idx == 0 {
+                                    WrapJoin::Newline
+                                } else {
+                                    WrapJoin::Direct
+                                },
+                                copy_payload: None,
+                            },
                         });
                     }
                 }
@@ -186,16 +202,29 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         hdr_style,
                     )),
                     clickable_block: Some(idx),
+                    meta: RowCopyMeta::default(),
                 });
                 if *expanded {
                     for raw_line in text.lines() {
-                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                        for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(4))
+                            .into_iter()
+                            .enumerate()
+                        {
                             vlines.push(VisualLine {
                                 line: Line::from(vec![
                                     Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
                                     Span::styled(wrapped, Style::default().fg(Color::Gray)),
                                 ]),
                                 clickable_block: Some(idx),
+                                meta: RowCopyMeta {
+                                    gutter_cols: 4,
+                                    wrap_join: if w_idx == 0 {
+                                        WrapJoin::Newline
+                                    } else {
+                                        WrapJoin::Direct
+                                    },
+                                    copy_payload: None,
+                                },
                             });
                         }
                     }
@@ -250,30 +279,34 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         snap_span,
                     ]),
                     clickable_block: Some(idx),
+                    meta: RowCopyMeta::default(),
                 });
 
                 if *expanded {
-                    for line in tool_view::render_tool_input(name, input, width) {
+                    for tl in tool_view::render_tool_input(name, input, width) {
                         vlines.push(VisualLine {
-                            line,
+                            line: tl.line,
                             clickable_block: Some(idx),
+                            meta: tl.meta,
                         });
                     }
                     if !output.is_empty() {
-                        for line in tool_view::render_tool_output(output, *is_error, width) {
+                        for tl in tool_view::render_tool_output(output, *is_error, width) {
                             vlines.push(VisualLine {
-                                line,
+                                line: tl.line,
                                 clickable_block: Some(idx),
+                                meta: tl.meta,
                             });
                         }
                     }
                 }
             }
             Block::Assistant { text } => {
-                for line in markdown::render_markdown(text, width) {
+                for ml in markdown::render_markdown_with_meta(text, width) {
                     vlines.push(VisualLine {
-                        line,
+                        line: ml.line,
                         clickable_block: None,
+                        meta: ml.meta,
                     });
                 }
             }
@@ -301,16 +334,29 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 vlines.push(VisualLine {
                     line: Line::from(Span::styled(text, style)),
                     clickable_block: summary.as_ref().map(|_| idx),
+                    meta: RowCopyMeta::default(),
                 });
                 if let (Some(sum), true) = (summary, *expanded) {
                     for raw_line in sum.lines() {
-                        for wrapped in wrap_text(raw_line, width.saturating_sub(4)) {
+                        for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(4))
+                            .into_iter()
+                            .enumerate()
+                        {
                             vlines.push(VisualLine {
                                 line: Line::from(vec![
                                     Span::styled("  │ ", Style::default().fg(Color::Magenta)),
                                     Span::styled(wrapped, Style::default().fg(Color::Gray)),
                                 ]),
                                 clickable_block: Some(idx),
+                                meta: RowCopyMeta {
+                                    gutter_cols: 4,
+                                    wrap_join: if w_idx == 0 {
+                                        WrapJoin::Newline
+                                    } else {
+                                        WrapJoin::Direct
+                                    },
+                                    copy_payload: None,
+                                },
                             });
                         }
                     }
@@ -319,10 +365,19 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Block::Notice { text, is_error } => {
                 let color = if *is_error { Color::Red } else { Color::Yellow };
                 for raw_line in text.split('\n') {
-                    for wrapped in wrap_text(raw_line, width) {
+                    for (w_idx, wrapped) in wrap_text(raw_line, width).into_iter().enumerate() {
                         vlines.push(VisualLine {
                             line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
                             clickable_block: None,
+                            meta: RowCopyMeta {
+                                gutter_cols: 0,
+                                wrap_join: if w_idx == 0 {
+                                    WrapJoin::Newline
+                                } else {
+                                    WrapJoin::Direct
+                                },
+                                copy_payload: None,
+                            },
                         });
                     }
                 }
@@ -338,12 +393,14 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let mut visible_lines: Vec<Line> = Vec::with_capacity(viewport_height);
     state.visible_row_blocks.clear();
     state.visible_row_texts.clear();
+    state.visible_row_meta.clear();
 
     for vl in vlines.into_iter().skip(scroll_top).take(end - scroll_top) {
         let plain: String = vl.line.spans.iter().map(|s| s.content.as_ref()).collect();
         state.visible_row_texts.push(plain);
         visible_lines.push(vl.line);
         state.visible_row_blocks.push(vl.clickable_block);
+        state.visible_row_meta.push(vl.meta);
     }
 
     let para = Paragraph::new(visible_lines).block(RBlock::default().borders(Borders::NONE));
@@ -647,6 +704,7 @@ fn blank_line<'a>() -> VisualLine<'a> {
     VisualLine {
         line: Line::from(""),
         clickable_block: None,
+        meta: RowCopyMeta::default(),
     }
 }
 
