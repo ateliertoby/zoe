@@ -116,6 +116,9 @@ pub fn proxy_env_vars(proxy_port: u16, ca_cert_path: Option<&Path>) -> Vec<(&'st
         ("ZOE_PROXY_PORT", proxy_port.to_string()),
         ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
         ("no_proxy", "localhost,127.0.0.1,::1".to_string()),
+        // Node.js 22.21+/24+ built-in `fetch()` / `node:http(s)` ignore `HTTP(S)_PROXY` unless
+        // opted in; without it they dial out directly and hit the Seatbelt `EPERM`.
+        ("NODE_USE_ENV_PROXY", "1".to_string()),
     ];
     if let Some(ca) = ca_cert_path {
         let ca_str = ca.to_string_lossy().into_owned();
@@ -250,6 +253,10 @@ pub fn build_program_command(
     };
 
     cmd.current_dir(workdir);
+    // Children run headless (pipes / agent PTYs): stop Node CLIs (`update-notifier`, npm,
+    // Vercel CLI) from blocking on interactive `(Y/n)` upgrade prompts. Not `CI=1`, which
+    // changes build/test behavior.
+    cmd.env("NO_UPDATE_NOTIFIER", "1");
     for var in crate::secrets::SCRUBBED_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -339,6 +346,8 @@ mod tests {
         let get = |k: &str| envs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get("HTTPS_PROXY"), Some(Some("http://127.0.0.1:4321".into())));
         assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(Some("/tmp/zoe-ca.pem".into())));
+        assert_eq!(get("NODE_USE_ENV_PROXY"), Some(Some("1".into())));
+        assert_eq!(get("NO_UPDATE_NOTIFIER"), Some(Some("1".into())));
         for secret in crate::secrets::SCRUBBED_ENV_VARS {
             assert_eq!(get(secret), Some(None), "{secret} must be removed");
         }
@@ -351,6 +360,10 @@ mod tests {
         );
         assert_eq!(backend, SandboxBackend::Disabled);
         assert_eq!(cmd.as_std().get_program(), "agy");
+        let no_update = cmd.as_std().get_envs().any(|(k, v)| {
+            k == "NO_UPDATE_NOTIFIER" && v.is_some_and(|v| v == "1")
+        });
+        assert!(no_update, "NO_UPDATE_NOTIFIER must be set even with the sandbox disabled");
     }
 
     #[test]
@@ -359,5 +372,6 @@ mod tests {
         assert!(vars.iter().any(|(k, v)| *k == "HTTPS_PROXY" && v == "http://127.0.0.1:9999"));
         assert!(vars.iter().any(|(k, v)| *k == "SSL_CERT_FILE" && v == "/tmp/ca.pem"));
         assert!(vars.iter().any(|(k, v)| *k == "GIT_SSL_CAINFO" && v == "/tmp/ca.pem"));
+        assert!(vars.iter().any(|(k, v)| *k == "NODE_USE_ENV_PROXY" && v == "1"));
     }
 }

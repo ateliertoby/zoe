@@ -349,6 +349,8 @@ pub struct AppState {
 
     pub blocks: Vec<Block>,
     pub streaming: bool,
+    /// A cancel was requested for the in-flight turn (Esc / first Ctrl+C) and is winding down.
+    pub cancelling: bool,
     pub total_usage: Usage,
     /// Prompt size of the most recent request (current context window usage).
     pub last_input_tokens: u64,
@@ -412,6 +414,7 @@ impl AppState {
             sandbox_active,
             blocks,
             streaming: false,
+            cancelling: false,
             total_usage: Usage::default(),
             last_input_tokens: 0,
             last_cached_tokens: 0,
@@ -439,6 +442,29 @@ impl AppState {
             reload_session_id: None,
             should_quit: false,
         }
+    }
+
+    /// The in-flight turn/command ended (finished, failed, or cancelled).
+    pub fn stop_streaming(&mut self) {
+        self.streaming = false;
+        self.cancelling = false;
+    }
+
+    /// Request cancellation of the in-flight turn. Returns `false` (no-op) when nothing is
+    /// streaming or a cancel is already pending.
+    pub fn begin_cancel(&mut self) -> bool {
+        if !self.streaming || self.cancelling {
+            return false;
+        }
+        self.cancelling = true;
+        self.push_notice("[cancelling] interrupting current turn… (press Ctrl+C again to quit)", false);
+        true
+    }
+
+    /// The worker confirmed the turn was cancelled.
+    pub fn turn_cancelled(&mut self) {
+        self.stop_streaming();
+        self.push_notice("[cancelled] turn interrupted", false);
     }
 
     pub fn push_user_turn(&mut self, prompt: String) {
@@ -616,9 +642,7 @@ impl AppState {
                 self.push_notice(msg.clone(), false);
                 self.set_status_notice(msg);
             }
-            AgentEvent::TurnFinished => {
-                self.streaming = false;
-            }
+            AgentEvent::TurnFinished => self.stop_streaming(),
         }
     }
 
@@ -1336,6 +1360,28 @@ pub fn format_ctx_usage(input: u64, cached: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_flow_sets_and_resets_cancelling() {
+        let mut s = AppState::new("m".into(), "sid".into(), "/w".into(), 0, false, &[]);
+        assert!(!s.begin_cancel(), "nothing to cancel while idle");
+        assert!(!s.cancelling);
+
+        s.push_user_turn("hi".into());
+        assert!(s.begin_cancel());
+        assert!(s.cancelling && s.streaming);
+        assert!(!s.begin_cancel(), "second request is not a new cancel (Ctrl+C then quits)");
+        s.turn_cancelled();
+        assert!(!s.streaming && !s.cancelling);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice { text, is_error: false })
+            if text == "[cancelled] turn interrupted"));
+
+        // A turn that finishes on its own while cancelling also clears the flag.
+        s.push_user_turn("again".into());
+        assert!(s.begin_cancel());
+        s.apply_agent_event(AgentEvent::TurnFinished);
+        assert!(!s.streaming && !s.cancelling);
+    }
 
     #[test]
     fn format_ctx_usage_compact_forms() {

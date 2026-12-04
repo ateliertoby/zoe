@@ -4,7 +4,7 @@
 //! The agent runs its own tools; zoe confines it with the same three physics laws as `Bash`
 //! (Law 2 sandbox + Law 3 proxy at spawn, Law 1 snapshot after every turn in `Agent`).
 
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled};
 use crate::config::ResolvedModel;
 use crate::physics::PhysicsRuntime;
 use crate::provider::Usage;
@@ -15,10 +15,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 /// Upper bound for non-prompt requests (`initialize`, `session/new`, config changes).
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a cancelled `session/prompt` may take to wind down after `session/cancel` before
+/// the (presumably stuck) agent subprocess is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const STDERR_TAIL_BYTES: usize = 2000;
 const TOOL_OUTPUT_MAX_CHARS: usize = 2000;
 
@@ -366,9 +370,29 @@ impl AcpClient {
         text: &str,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<AcpTurnResult> {
+        self.prompt_cancellable(physics, text, events, watch::channel(false).1)
+            .await
+    }
+
+    /// [`AcpClient::prompt`] that sends `session/cancel` once `cancel` turns `true` and returns
+    /// `Err(TurnCancelled)`. An agent that does not wind down within [`CANCEL_GRACE`] is killed;
+    /// the next prompt then respawns a fresh session.
+    pub async fn prompt_cancellable(
+        &mut self,
+        physics: &PhysicsRuntime,
+        text: &str,
+        events: &UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<AcpTurnResult> {
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
+        }
         let fresh = !self.is_session_live();
         if fresh {
             self.open_session(physics).await?;
+        }
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
         }
         let body = if fresh {
             compose_prompt(self.instructions.as_deref(), self.pending_handoff.as_deref(), text)
@@ -380,14 +404,17 @@ impl AcpClient {
             "prompt": [{ "type": "text", "text": body }],
         });
         let mut turn = AcpTurnResult::default();
+        let id = self.next_id;
+        self.next_id += 1;
         let res = self
-            .call("session/prompt", params, None, |u| turn.apply(u, events))
+            .exchange(id, "session/prompt", params, |u| turn.apply(u, events), &mut cancel)
             .await;
-        // The handoff was delivered unless the agent died before reading it.
-        if res.is_ok() || self.session_id.is_some() {
+        // The handoff was delivered unless the agent died before reading it. After a cancel
+        // the caller reseeds from its own (more complete) context instead.
+        if res.is_ok() || self.session_id.is_some() || res.as_ref().is_err_and(is_turn_cancelled) {
             self.pending_handoff = None;
         }
-        let result = res?;
+        let result = res.map_err(|e| self.annotate("session/prompt", e))?;
         turn.stop_reason = result["stopReason"].as_str().map(str::to_string);
         if let Some(u) = result.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
@@ -499,54 +526,125 @@ impl AcpClient {
     ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let fut = self.exchange(id, method, params, on_update);
+        let mut never = watch::channel(false).1;
+        let fut = self.exchange(id, method, params, on_update, &mut never);
         let res = match timeout {
             Some(t) => tokio::time::timeout(t, fut)
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", t.as_secs()))),
             None => fut.await,
         };
-        res.map_err(|e| {
-            let tail = self.stderr_tail();
-            if self.conn.is_none() && !tail.is_empty() {
-                e.context(format!("ACP {method} failed (agent stderr: {tail})"))
-            } else {
-                e.context(format!("ACP {method} failed"))
-            }
-        })
+        res.map_err(|e| self.annotate(method, e))
     }
 
+    /// Add the method (and the dead agent's stderr tail) to an error; cancellations pass as-is.
+    fn annotate(&self, method: &str, e: anyhow::Error) -> anyhow::Error {
+        if is_turn_cancelled(&e) {
+            return e;
+        }
+        let tail = self.stderr_tail();
+        if self.conn.is_none() && !tail.is_empty() {
+            e.context(format!("ACP {method} failed (agent stderr: {tail})"))
+        } else {
+            e.context(format!("ACP {method} failed"))
+        }
+    }
+
+    /// Send request `id` and pump the stream until its response. Once `cancel` turns `true`,
+    /// send `session/cancel` and keep draining for up to [`CANCEL_GRACE`]; a clean wind-down
+    /// keeps the session, a stuck or dead agent is dropped. Either way: `Err(TurnCancelled)`.
     async fn exchange(
         &mut self,
         id: u64,
         method: &str,
         params: Value,
         mut on_update: impl FnMut(&Value),
+        cancel: &mut watch::Receiver<bool>,
     ) -> Result<Value> {
+        let session_id = self.session_id.clone();
         let Some(conn) = self.conn.as_mut() else { bail!("ACP agent is not running") };
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Err(e) = write_line(&mut conn.stdin, &req).await {
             self.drop_conn();
             return Err(e);
         }
+        // Set once cancelled: the instant by which the agent must have answered.
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let line = match conn.stdout.next_line().await {
+            let next = match grace_deadline {
+                None => tokio::select! {
+                    line = conn.stdout.next_line() => Some(line),
+                    _ = wait_cancelled(cancel) => None,
+                },
+                Some(deadline) => match tokio::time::timeout_at(deadline, conn.stdout.next_line()).await {
+                    Ok(line) => Some(line),
+                    Err(_) => {
+                        // Stuck (e.g. on a hung child / PTY): kill it so the next turn respawns.
+                        self.drop_conn();
+                        return Err(TurnCancelled.into());
+                    }
+                },
+            };
+            let Some(next) = next else {
+                grace_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                let sent = match &session_id {
+                    Some(sid) => {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": { "sessionId": sid },
+                        });
+                        write_line(&mut conn.stdin, &note).await.is_ok()
+                    }
+                    None => false,
+                };
+                if !sent {
+                    self.drop_conn();
+                    return Err(TurnCancelled.into());
+                }
+                continue;
+            };
+            let line = match next {
                 Ok(Some(l)) => l,
                 res => {
-                    let why = res.err().map(|e| e.to_string()).unwrap_or_else(|| "EOF".into());
                     self.drop_conn();
+                    if grace_deadline.is_some() {
+                        return Err(TurnCancelled.into());
+                    }
+                    let why = res.err().map(|e| e.to_string()).unwrap_or_else(|| "EOF".into());
                     bail!("ACP agent exited ({why})");
                 }
             };
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
             match (msg.get("id"), msg.get("method")) {
-                (Some(_), Some(_)) => write_line(&mut conn.stdin, &server_request_reply(&msg)).await?,
+                (Some(_), Some(_)) => {
+                    let reply = match grace_deadline {
+                        // ACP: pending permission requests are answered `cancelled` after a cancel.
+                        Some(_) if msg["method"] == "session/request_permission" => json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "outcome": { "outcome": "cancelled" } },
+                        }),
+                        _ => server_request_reply(&msg),
+                    };
+                    if let Err(e) = write_line(&mut conn.stdin, &reply).await {
+                        self.drop_conn();
+                        if grace_deadline.is_some() {
+                            return Err(TurnCancelled.into());
+                        }
+                        return Err(e);
+                    }
+                }
                 (None, Some(m)) => {
                     if m == "session/update" {
                         on_update(&msg["params"]["update"]);
                     }
                 }
                 (Some(rid), None) if rid.as_u64() == Some(id) => {
+                    if grace_deadline.is_some() {
+                        // Wound down cleanly: the session stays usable for the next turn.
+                        return Err(TurnCancelled.into());
+                    }
                     if let Some(err) = msg.get("error") {
                         bail!(
                             "{} (code {})",
@@ -630,6 +728,16 @@ while True:
         sid, text = p["sessionId"], p["prompt"][0]["text"]
         if "CRASH" in text:
             sys.stderr.write("boom: agent crashed\n"); sys.stderr.flush(); sys.exit(3)
+        if "HANG" in text:
+            # Simulates a turn stuck on a long tool. POLITE honours session/cancel; otherwise
+            # cancel is ignored (a hung child/PTY) and only a kill ends the turn.
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}})
+            while True:
+                c = recv()
+                if c.get("method") == "session/cancel" and "POLITE" in text:
+                    send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
         turns += 1
         open("acp_out.txt", "w").write("turn %d\n" % turns)
         update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})
@@ -726,6 +834,88 @@ pub(crate) mod tests {
         assert_eq!(tool_output(&json!({}), "completed"), "completed");
         let long = json!({"rawOutput": "é".repeat(TOOL_OUTPUT_MAX_CHARS + 5)});
         assert_eq!(tool_output(&long, "completed").chars().count(), TOOL_OUTPUT_MAX_CHARS + 1);
+    }
+
+    /// Flip `cancel` to `true` after `ms` milliseconds.
+    fn cancel_after(ms: u64) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let _ = tx.send(true);
+            // Keep the sender alive so the receiver never observes a closed channel.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        rx
+    }
+
+    #[tokio::test]
+    async fn cancel_sends_session_cancel_and_keeps_a_cooperative_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.path().join("store"), false).await.unwrap();
+        let (cmd, args, log) = mock_agent(dir.path());
+        let mut acp = AcpClient::new(&cmd, args, "gemini-4-carbon", None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let start = std::time::Instant::now();
+        let err = acp
+            .prompt_cancellable(&physics, "HANG POLITE", &tx, cancel_after(300))
+            .await
+            .unwrap_err();
+        assert!(crate::agent::is_turn_cancelled(&err), "{err:#}");
+        assert!(start.elapsed() < CANCEL_GRACE, "cooperative cancel must not wait for the grace period");
+        let msgs = logged(&log);
+        let cancel = msgs.iter().find(|m| m["method"] == "session/cancel").expect("session/cancel sent");
+        assert_eq!(cancel["params"], json!({"sessionId": "s1"}));
+        assert!(cancel.get("id").is_none(), "session/cancel is a notification");
+
+        // The session survived and is reused.
+        assert!(acp.is_session_live());
+        let turn = acp.prompt(&physics, "next", &tx).await.unwrap();
+        assert_eq!(turn.text, "Hello world");
+        let msgs = logged(&log);
+        assert_eq!(msgs.iter().filter(|m| m["method"] == "initialize").count(), 1);
+        let last = msgs.iter().rev().find(|m| m["method"] == "session/prompt").unwrap();
+        assert_eq!(last["params"]["sessionId"], "s1");
+
+        // Already cancelled before starting: nothing is sent.
+        let n = logged(&log).len();
+        let (ctx, crx) = watch::channel(true);
+        let err = acp.prompt_cancellable(&physics, "x", &tx, crx).await.unwrap_err();
+        drop(ctx);
+        assert!(crate::agent::is_turn_cancelled(&err));
+        assert_eq!(logged(&log).len(), n);
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_an_agent_that_ignores_session_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.path().join("store"), false).await.unwrap();
+        let (cmd, args, log) = mock_agent(dir.path());
+        let mut acp = AcpClient::new(&cmd, args, "gemini-4-carbon", None);
+        acp.reset_session(Some("HANDOFF".into()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let start = std::time::Instant::now();
+        let err = acp
+            .prompt_cancellable(&physics, "HANG", &tx, cancel_after(200))
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(crate::agent::is_turn_cancelled(&err), "{err:#}");
+        assert!(elapsed >= CANCEL_GRACE, "{elapsed:?}");
+        assert!(elapsed < CANCEL_GRACE + Duration::from_secs(3), "{elapsed:?}");
+        assert!(logged(&log).iter().any(|m| m["method"] == "session/cancel"));
+        assert!(!acp.is_session_live(), "stuck agent must be dropped");
+        assert!(!acp.has_pending_handoff(), "caller reseeds after a cancel");
+
+        // The next turn transparently respawns a fresh process + session.
+        let turn = acp.prompt(&physics, "after", &tx).await.unwrap();
+        assert_eq!(turn.text, "Hello world");
+        assert_eq!(logged(&log).iter().filter(|m| m["method"] == "initialize").count(), 2);
     }
 
     #[tokio::test]

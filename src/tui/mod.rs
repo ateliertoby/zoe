@@ -163,6 +163,8 @@ enum WorkerCmd {
 enum WorkerEvent {
     Agent(AgentEvent),
     TurnError(String),
+    /// The operator cancelled the turn (Esc / Ctrl+C); not an error.
+    TurnCancelled,
     Timeline {
         snaps: Vec<Snapshot>,
         current_step: usize,
@@ -667,6 +669,8 @@ pub async fn run_tui(
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
+    // `true` asks the in-flight turn to stop; reset to `false` before every new turn.
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     // Dedicated background worker owns `Agent` so the TUI stays 100% responsive during turns.
     let worker_binary_watch = binary_watch.clone();
@@ -737,9 +741,14 @@ pub async fn run_tui(
                         }
                     });
                     let turn_start = agent.session().messages().len();
-                    let res = agent.send_turn(&prompt, atx).await;
+                    let res = agent.send_turn_cancellable(&prompt, atx, cancel_rx.clone()).await;
                     let _ = fwd.await;
                     refresh_history(&agent, &ev_tx);
+                    if res.as_ref().is_err_and(crate::agent::is_turn_cancelled) {
+                        // No brief update, auto-clear, or keepwarm for an interrupted turn.
+                        let _ = ev_tx.send(WorkerEvent::TurnCancelled);
+                        continue;
+                    }
                     if res.is_ok() && brief_cfg.enabled {
                         let msgs = agent.session().messages();
                         let turn = brief::turn_snapshot(&msgs[turn_start.min(msgs.len())..]);
@@ -1138,7 +1147,7 @@ pub async fn run_tui(
             }
             maybe_tev = term_events.next() => {
                 if let Some(Ok(ev)) = maybe_tev {
-                    handle_term_event(&mut state, ev, &cmd_tx, &mut all_expanded);
+                    handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                 }
             }
             _ = build_poll.tick(), if binary_watch.is_some() && !state.new_build_available => {
@@ -1166,8 +1175,9 @@ fn handle_worker_event(
 ) {
     match ev {
         WorkerEvent::Agent(aev) => state.apply_agent_event(aev),
+        WorkerEvent::TurnCancelled => state.turn_cancelled(),
         WorkerEvent::TurnError(err) => {
-            state.streaming = false;
+            state.stop_streaming();
             state.push_notice(format!("[error] {err}"), true);
         }
         WorkerEvent::Timeline {
@@ -1227,7 +1237,7 @@ fn handle_worker_event(
             state.push_notice(notice, false);
         }
         WorkerEvent::ReviewDone(res) => {
-            state.streaming = false;
+            state.stop_streaming();
             match res {
                 Ok((label, review)) => {
                     state.push_notice(
@@ -1240,7 +1250,7 @@ fn handle_worker_event(
             }
         }
         WorkerEvent::ContextCleared { res, blank } => {
-            state.streaming = false;
+            state.stop_streaming();
             match res {
                 Ok(brief) => {
                     let note = if brief.is_some() {
@@ -1256,7 +1266,7 @@ fn handle_worker_event(
         }
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::Brief(res) => {
-            state.streaming = false;
+            state.stop_streaming();
             match res {
                 Ok(Some((text, generated))) => state.push_notice(
                     format!(
@@ -1275,7 +1285,7 @@ fn handle_worker_event(
         }
         WorkerEvent::BriefStatus(msg) => state.set_status_notice(msg),
         WorkerEvent::Compacted(res) => {
-            state.streaming = false;
+            state.stop_streaming();
             match res {
                 Ok(summary) => {
                     state.push_boundary(BoundaryKind::Compact, Some(summary));
@@ -1307,12 +1317,12 @@ fn handle_worker_event(
             }
         }
         WorkerEvent::ReloadReady(session_id) => {
-            state.streaming = false;
+            state.stop_streaming();
             state.reload_session_id = Some(session_id);
             state.should_quit = true;
         }
         WorkerEvent::ReloadFailed(err) => {
-            state.streaming = false;
+            state.stop_streaming();
             state.push_notice(format!("[reload error] {err}"), true);
         }
     }
@@ -1322,6 +1332,7 @@ fn handle_term_event(
     state: &mut AppState,
     ev: Event,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
     all_expanded: &mut bool,
 ) {
     match ev {
@@ -1412,7 +1423,7 @@ fn handle_term_event(
         }
         Event::Key(key) => {
             state.clear_selection();
-            handle_key(state, key, cmd_tx, all_expanded);
+            handle_key(state, key, cmd_tx, cancel_tx, all_expanded);
         }
         _ => {}
     }
@@ -1422,18 +1433,31 @@ fn handle_key(
     state: &mut AppState,
     key: KeyEvent,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
     all_expanded: &mut bool,
 ) {
     if key.kind == KeyEventKind::Release {
         return;
     }
 
-    // Global quit on Ctrl+C / Ctrl+D
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
-    {
-        state.should_quit = true;
-        return;
+    // Ctrl+C: first press interrupts an in-flight turn, otherwise (or again) quits.
+    // Ctrl+D always quits.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('c') => {
+                if state.begin_cancel() {
+                    let _ = cancel_tx.send(true);
+                } else {
+                    state.should_quit = true;
+                }
+                return;
+            }
+            KeyCode::Char('d') => {
+                state.should_quit = true;
+                return;
+            }
+            _ => {}
+        }
     }
 
     // 1. Active Rewind Modal
@@ -1555,6 +1579,12 @@ fn handle_key(
             _ => {}
         },
         FocusMode::Input => match key.code {
+            KeyCode::Esc if state.streaming => {
+                // Esc interrupts the running turn (and is a no-op while already cancelling).
+                if state.begin_cancel() {
+                    let _ = cancel_tx.send(true);
+                }
+            }
             KeyCode::Esc => {
                 state.focus = FocusMode::Browse;
                 if state.selected_block.is_none() {
@@ -1739,6 +1769,8 @@ fn handle_key(
                     }
                     _ => {
                         state.push_user_turn(trimmed.to_string());
+                        let _ = cancel_tx.send(false);
+                        state.cancelling = false;
                         let _ = cmd_tx.send(WorkerCmd::SendTurn(trimmed.to_string()));
                     }
                 }

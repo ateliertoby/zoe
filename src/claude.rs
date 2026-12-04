@@ -7,7 +7,7 @@
 //! inside a zoe sandbox and therefore spawns `claude` directly.
 
 use crate::acp::{AcpToolCall, compose_prompt, format_tool_input, sanitize_summary};
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled};
 use crate::config::{CLAUDE_COMMAND, ResolvedModel};
 use crate::physics::PhysicsRuntime;
 use crate::provider::Usage;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 /// Fixed flags for a non-interactive, streaming, permission-free Claude Code session. zoe's OS
 /// sandbox + network guard are the real safety boundary; sessions are not persisted to disk.
@@ -414,19 +415,25 @@ impl Conn {
     }
 }
 
-/// Send one user message and pump stdout until its `result` event.
+/// Send one user message and pump stdout until its `result` event, or `Err(TurnCancelled)`
+/// as soon as `cancel` turns `true` (the stream is then out of sync; the caller must respawn).
 async fn run_turn(
     stdin: &mut ChildStdin,
     stdout: &mut Lines<BufReader<ChildStdout>>,
     prompt: &str,
     context_size: Option<u64>,
     events: &UnboundedSender<AgentEvent>,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<ClaudeTurnResult> {
     stdin.write_all(user_message_line(prompt).as_bytes()).await?;
     stdin.flush().await?;
     let mut turn = ClaudeTurnResult::with_context_size(context_size);
     loop {
-        let line = match stdout.next_line().await {
+        let next = tokio::select! {
+            line = stdout.next_line() => line,
+            _ = wait_cancelled(cancel) => return Err(TurnCancelled.into()),
+        };
+        let line = match next {
             Ok(Some(l)) => l,
             res => {
                 let why = res.err().map(|e| e.to_string()).unwrap_or_else(|| "EOF".into());
@@ -462,7 +469,8 @@ pub async fn run_oneshot(
     cmd.args(claude_args(&resolved.model, resolved.reasoning_effort.as_deref(), &resolved.args))
         .current_dir(workdir);
     let Conn { mut child, mut stdin, mut stdout, stderr_tail } = Conn::spawn(cmd, program)?;
-    let res = run_turn(&mut stdin, &mut stdout, prompt, None, events).await;
+    let mut never = watch::channel(false).1;
+    let res = run_turn(&mut stdin, &mut stdout, prompt, None, events, &mut never).await;
     drop(stdin);
     if tokio::time::timeout(EXIT_GRACE, child.wait()).await.is_err() {
         let _ = child.kill().await;
@@ -579,6 +587,22 @@ impl ClaudeClient {
         text: &str,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<ClaudeTurnResult> {
+        self.prompt_cancellable(physics, text, events, watch::channel(false).1)
+            .await
+    }
+
+    /// [`ClaudeClient::prompt`] that kills the `claude` process and returns
+    /// `Err(TurnCancelled)` once `cancel` turns `true`; the next prompt respawns a fresh one.
+    pub async fn prompt_cancellable(
+        &mut self,
+        physics: &PhysicsRuntime,
+        text: &str,
+        events: &UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<ClaudeTurnResult> {
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
+        }
         if self.in_flight {
             self.shutdown();
         }
@@ -596,8 +620,17 @@ impl ClaudeClient {
         let context_size = self.context_size;
         let Some(conn) = self.conn.as_mut() else { bail!("Claude Code is not running") };
         self.in_flight = true;
-        let res = run_turn(&mut conn.stdin, &mut conn.stdout, &body, context_size, events).await;
+        let res =
+            run_turn(&mut conn.stdin, &mut conn.stdout, &body, context_size, events, &mut cancel)
+                .await;
         self.in_flight = false;
+        if res.as_ref().is_err_and(is_turn_cancelled) {
+            // The conversation is mid-turn with no way to interrupt it over stream-json: kill
+            // it. The caller reseeds the fresh process from its own context.
+            self.drop_conn();
+            self.pending_context = None;
+            return res;
+        }
         let alive = conn.alive();
         // The context was delivered unless the process died before reading it.
         if res.is_ok() || alive {
@@ -827,6 +860,8 @@ for line in sys.stdin:
     log.write(line); log.flush()
     text = json.loads(line)["message"]["content"]
     send({"type": "system", "subtype": "init"})
+    if "HANG" in text:
+        import time; time.sleep(60)
     send({"type": "stream_event", "event": {"type": "message_start", "message": {"usage": {"input_tokens": 7}}}})
     send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 9, "delta": {"type": "thinking_delta", "thinking": "hmm"}}})
     open("claude_out.txt", "w").write(text)
@@ -903,6 +938,21 @@ for line in sys.stdin:
             .filter_map(|v| v["message"]["content"].as_str().map(str::to_string))
             .collect();
         assert_eq!(contents, ["RULES\n\n---\n\nCTX\n\n---\n\nfirst", "second", "RULES\n\n---\n\nBRIEF\n\n---\n\nthird"]);
+        // Cancelling a stuck turn kills the process; the next prompt respawns a fresh one.
+        let (ctx, crx) = tokio::sync::watch::channel(false);
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = ctx.send(true);
+            ctx
+        });
+        let start = std::time::Instant::now();
+        let err = c.prompt_cancellable(&physics, "HANG", &tx, crx).await.unwrap_err();
+        assert!(crate::agent::is_turn_cancelled(&err), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!c.is_session_live());
+        drop(canceller.await);
+        let t = c.prompt(&physics, "fourth", &tx).await.unwrap();
+        assert_eq!(t.text, "echo:ourth");
         c.reconfigure("sonnet", None);
         assert!(!c.is_session_live());
         assert!(c.same_agent(&oneshot));
