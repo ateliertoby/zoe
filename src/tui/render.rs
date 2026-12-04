@@ -35,10 +35,39 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         ])
         .split(area);
 
+    let screen_h = area.height as usize;
+    state.visible_row_texts.clear();
+    state.visible_row_texts.resize(screen_h, String::new());
+    state.visible_row_meta.clear();
+    state.visible_row_meta.resize(screen_h, RowCopyMeta::default());
+    state.visible_row_blocks.clear();
+    state.visible_row_blocks.resize(screen_h, None);
+    state.last_input_top_row = chunks[3].y as usize;
+
     draw_header(frame, chunks[0], state);
     draw_conversation(frame, chunks[1], state);
     draw_status_bar(frame, chunks[2], state);
     draw_input(frame, chunks[3], state, &input_layout);
+
+    // Highlight active mouse drag selection across the full screen (header, output, status, prompt).
+    if matches!(state.overlay, Overlay::None)
+        && let Some(((r0, c0), (r1, c1))) = state.selection_bounds()
+    {
+        let buf = frame.buffer_mut();
+        let max_row = (area.height as usize).saturating_sub(1);
+        let max_col = area.width.saturating_sub(1);
+        for screen_row in r0.min(max_row)..=r1.min(max_row) {
+            let start_c = if screen_row == r0 { c0 } else { 0 }.min(max_col);
+            let end_c = if screen_row == r1 { c1 } else { max_col }.min(max_col);
+            let y = area.y + screen_row as u16;
+            for col in start_c..=end_c {
+                let x = area.x + col;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
 
     match &state.overlay {
         Overlay::None => {}
@@ -47,7 +76,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let shield = if state.sandbox_active {
         Span::styled("shield:on", Style::default().fg(Color::Green))
     } else {
@@ -98,7 +127,11 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(Color::DarkGray),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let line = Line::from(spans);
+    if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize) {
+        *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    }
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 /// Compact prompt-cache keepwarm indicator: green `warm`, yellow `cold`, nothing when off.
@@ -391,41 +424,32 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
     let end = (scroll_top + viewport_height).min(total_lines);
     let mut visible_lines: Vec<Line> = Vec::with_capacity(viewport_height);
-    state.visible_row_blocks.clear();
-    state.visible_row_texts.clear();
-    state.visible_row_meta.clear();
 
-    for vl in vlines.into_iter().skip(scroll_top).take(end - scroll_top) {
+    for (idx, vl) in vlines
+        .into_iter()
+        .skip(scroll_top)
+        .take(end - scroll_top)
+        .enumerate()
+    {
+        let screen_y = area.y as usize + idx;
         let plain: String = vl.line.spans.iter().map(|s| s.content.as_ref()).collect();
-        state.visible_row_texts.push(plain);
+        if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
+            *slot = plain;
+        }
+        if let Some(slot) = state.visible_row_blocks.get_mut(screen_y) {
+            *slot = vl.clickable_block;
+        }
+        if let Some(slot) = state.visible_row_meta.get_mut(screen_y) {
+            *slot = vl.meta;
+        }
         visible_lines.push(vl.line);
-        state.visible_row_blocks.push(vl.clickable_block);
-        state.visible_row_meta.push(vl.meta);
     }
 
     let para = Paragraph::new(visible_lines).block(RBlock::default().borders(Borders::NONE));
     frame.render_widget(para, area);
-
-    // Highlight active mouse drag selection directly on the rendered buffer cells.
-    if let Some(((r0, c0), (r1, c1))) = state.selection_bounds() {
-        let buf = frame.buffer_mut();
-        let max_row = (area.height as usize).saturating_sub(1);
-        let max_col = area.width.saturating_sub(1);
-        for vis_row in r0.min(max_row)..=r1.min(max_row) {
-            let start_c = if vis_row == r0 { c0 } else { 0 }.min(max_col);
-            let end_c = if vis_row == r1 { c1 } else { max_col }.min(max_col);
-            let y = area.y + vis_row as u16;
-            for col in start_c..=end_c {
-                let x = area.x + col;
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
-                }
-            }
-        }
-    }
 }
 
-fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_status_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let below = state.lines_below_viewport();
     let mut spans: Vec<Span> = Vec::new();
 
@@ -495,10 +519,14 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         }
     };
     spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let line = Line::from(spans);
+    if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize) {
+        *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    }
+    frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLayout) {
+fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &InputLayout) {
     let border_style = match state.focus {
         FocusMode::Input => Style::default().fg(Color::Cyan),
         FocusMode::Browse => Style::default().fg(Color::DarkGray),
@@ -508,10 +536,40 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &AppState, layout: &InputLay
     } else {
         " Prompt (/model · /review · /compact · /clear · /brief · /rewind) "
     };
-    let block = RBlock::default()
+    let mut block = RBlock::default()
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(title);
+    if !state.input.is_empty() {
+        block = block.title(
+            Line::from(Span::styled(" [copy] ", Style::default().fg(Color::DarkGray)))
+                .right_aligned(),
+        );
+        if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
+            meta.copy_payload = Some(state.input.clone());
+        }
+    }
+
+    for (idx, row) in layout.visible_rows.iter().enumerate() {
+        let screen_y = area.y as usize + 1 + idx;
+        if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
+            // Leading space aligns text with col 1 (after left border `│`) and omits right border.
+            *slot = format!(" {}", row.text);
+        }
+        if let Some(meta) = state.visible_row_meta.get_mut(screen_y) {
+            let is_logical_start = row.start == 0
+                || state.input.as_bytes().get(row.start - 1) == Some(&b'\n');
+            *meta = RowCopyMeta {
+                gutter_cols: 1,
+                wrap_join: if is_logical_start {
+                    WrapJoin::Newline
+                } else {
+                    WrapJoin::Direct
+                },
+                copy_payload: None,
+            };
+        }
+    }
 
     let lines: Vec<Line> = layout
         .visible_rows
@@ -775,5 +833,55 @@ mod tests {
                 "    5h  27% used",
             ]
         );
+    }
+
+    #[test]
+    fn full_screen_copy_covers_header_status_and_wrapped_prompt() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.input = "abcdefghij1234567890\nsecond".into();
+        st.cursor_byte = st.input.len();
+        st.focus = FocusMode::Browse;
+
+        // Narrow width (14 cols -> inner prompt width 12) forces soft-wrap on line 1.
+        let backend = TestBackend::new(14, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+
+        assert_eq!(st.visible_row_texts.len(), 14);
+
+        // 1. Header (row 0) is drag-copyable.
+        st.selection_anchor = Some((0, 1));
+        st.selection_head = Some((0, 3));
+        assert_eq!(st.extract_selected_text().as_deref(), Some("zoe"));
+
+        // 2. Status bar (row right above prompt box) is drag-copyable.
+        let status_row = st.last_input_top_row - 1;
+        st.selection_anchor = Some((status_row, 1));
+        st.selection_head = Some((status_row, 6));
+        assert_eq!(st.extract_selected_text().as_deref(), Some("BROWSE"));
+
+        // 3. Prompt top border has one-click copy_payload for the full prompt.
+        assert_eq!(
+            st.visible_row_meta[st.last_input_top_row].copy_payload.as_deref(),
+            Some("abcdefghij1234567890\nsecond")
+        );
+
+        // 4. Dragging across soft-wrapped prompt rows strips left border and rejoins cleanly.
+        let p0 = st.last_input_top_row + 1;
+        let p2 = st.last_input_top_row + 3;
+        st.selection_anchor = Some((p0, 0));
+        st.selection_head = Some((p2, 13));
+        assert_eq!(
+            st.extract_selected_text().as_deref(),
+            Some("abcdefghij1234567890\nsecond")
+        );
+
+        // 5. Clicking inside prompt box focuses Input and moves cursor.
+        assert!(st.click_input_at(p0, 4));
+        assert_eq!(st.focus, FocusMode::Input);
+        assert_eq!(st.cursor_byte, 3);
     }
 }
