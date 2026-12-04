@@ -8,11 +8,47 @@ use crate::tools::{execute_tool, summarize_call, tool_definitions};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = crate::config::DEFAULT_MAX_TOOL_ROUNDS;
 const MAX_HARNESS_RETRIES: usize = 3;
 const DEFAULT_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+/// Assistant note recorded when the operator interrupts a turn, keeping role alternation valid.
+const CANCELLED_NOTE: &str = "[harness] Turn cancelled by the operator before completion.";
+const CANCELLED_TOOL_RESULT: &str = "[harness] Cancelled by the operator before completion.";
+
+/// Marker error: the operator cancelled the in-flight turn. Never auto-retried; frontends
+/// recognize it with [`is_turn_cancelled`] and show it as an interruption, not a failure.
+#[derive(Debug)]
+pub struct TurnCancelled;
+
+impl std::fmt::Display for TurnCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn cancelled")
+    }
+}
+
+impl std::error::Error for TurnCancelled {}
+
+pub fn is_turn_cancelled(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<TurnCancelled>().is_some()
+}
+
+/// Resolve once `cancel` holds `true`. A receiver whose sender is gone without ever
+/// cancelling (e.g. `watch::channel(false).1`) never resolves.
+pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if cancel.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Sleep for `delay` unless cancelled first; `Err(TurnCancelled)` on cancel.
+async fn sleep_or_cancel(delay: std::time::Duration, cancel: &mut watch::Receiver<bool>) -> Result<()> {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => Ok(()),
+        _ = wait_cancelled(cancel) => Err(TurnCancelled.into()),
+    }
+}
 
 /// Events streamed by `Agent::send_turn` for any frontend (CLI, headless, or M3 TUI).
 #[derive(Debug, Clone)]
@@ -569,10 +605,26 @@ impl Agent {
         user_prompt: &str,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        self.send_turn_cancellable(user_prompt, events, watch::channel(false).1)
+            .await
+    }
+
+    /// [`Agent::send_turn`] that stops early with `Err(TurnCancelled)` once `cancel` turns
+    /// `true`: in-flight streams / tool runs are dropped (killing `Bash` children) and the
+    /// session is left in a valid, resumable state.
+    pub async fn send_turn_cancellable(
+        &mut self,
+        user_prompt: &str,
+        events: mpsc::UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
         match self.backend {
-            Backend::Acp(_) => return self.send_turn_acp(user_prompt, events).await,
-            Backend::Claude(_) => return self.send_turn_claude(user_prompt, events).await,
+            Backend::Acp(_) => return self.send_turn_acp(user_prompt, events, cancel).await,
+            Backend::Claude(_) => return self.send_turn_claude(user_prompt, events, cancel).await,
             Backend::Llm(_) => {}
+        }
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
         }
         self.session.push(Message::user_text(user_prompt))?;
         let tools = tool_definitions();
@@ -660,7 +712,15 @@ impl Agent {
                         )
                     });
 
-                    match self.llm()?.stream(req, tx).await {
+                    let streamed = tokio::select! {
+                        res = self.llm()?.stream(req, tx) => res,
+                        _ = wait_cancelled(&mut cancel) => {
+                            collector.abort();
+                            self.record_cancelled_turn()?;
+                            return Err(TurnCancelled.into());
+                        }
+                    };
+                    match streamed {
                         Ok(()) => break collector.await?,
                         Err(err) => {
                             let _ = collector.await;
@@ -674,7 +734,10 @@ impl Agent {
                             attempt += 1;
                             let notice = format_retry_notice(label, attempt, delay, &err);
                             let _ = events.send(AgentEvent::Notice(notice));
-                            tokio::time::sleep(delay).await;
+                            if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
+                                self.record_cancelled_turn()?;
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -722,7 +785,8 @@ impl Agent {
 
             // Execute tool calls sequentially so each mutation maps to a distinct APFS snapshot step.
             let mut result_blocks = Vec::new();
-            for (id, name, input, _extra) in tool_calls {
+            let mut pending = tool_calls.into_iter();
+            while let Some((id, name, input, _extra)) = pending.next() {
                 let summary = summarize_call(&name, &input);
                 let _ = events.send(AgentEvent::ToolStart {
                     id: id.clone(),
@@ -731,7 +795,36 @@ impl Agent {
                     input: input.clone(),
                 });
 
-                let exec = execute_tool(&name, &input, &self.workdir, &mut self.physics).await;
+                let exec = tokio::select! {
+                    exec = execute_tool(&name, &input, &self.workdir, &mut self.physics) => exec,
+                    _ = wait_cancelled(&mut cancel) => {
+                        let _ = events.send(AgentEvent::ToolDone {
+                            id: id.clone(),
+                            name: name.clone(),
+                            is_error: true,
+                            output: CANCELLED_TOOL_RESULT.to_string(),
+                            snapshot_step: None,
+                            diff_summary: None,
+                        });
+                        // Law 1: record whatever the interrupted tool already changed on disk.
+                        let label = format!("cancelled: {name}");
+                        let snap = self.physics.snapshots_mut().capture(label).ok().map(|s| s.step);
+                        // Every `tool_use` must be answered or the next request is rejected.
+                        let unanswered = std::iter::once((id, name)).chain(pending.map(|(i, n, ..)| (i, n)));
+                        for (tool_use_id, name) in unanswered {
+                            result_blocks.push(ContentBlock::ToolResult {
+                                tool_use_id,
+                                name,
+                                content: CANCELLED_TOOL_RESULT.to_string(),
+                                is_error: true,
+                                snapshot_step: snap,
+                            });
+                        }
+                        self.session.push(Message { role: Role::User, content: result_blocks })?;
+                        self.record_cancelled_turn()?;
+                        return Err(TurnCancelled.into());
+                    }
+                };
                 let _ = events.send(AgentEvent::ToolDone {
                     id: id.clone(),
                     name: name.clone(),
@@ -814,7 +907,11 @@ impl Agent {
         &mut self,
         user_prompt: &str,
         events: mpsc::UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
+        }
         self.seed_acp_session();
         self.session.push(Message::user_text(user_prompt))?;
 
@@ -823,7 +920,8 @@ impl Agent {
         let turn = loop {
             let res = {
                 let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
-                acp.prompt(&self.physics, &prompt_text, &events).await
+                acp.prompt_cancellable(&self.physics, &prompt_text, &events, cancel.clone())
+                    .await
             };
             let label = format!(
                 "acp: {}",
@@ -835,6 +933,11 @@ impl Agent {
                 Ok(turn) => {
                     snap?;
                     break turn;
+                }
+                Err(err) if is_turn_cancelled(&err) => {
+                    // The Law 1 snapshot above already recorded any partial disk mutations.
+                    self.record_cancelled_turn()?;
+                    return Err(err);
                 }
                 Err(err) => {
                     let Some(kind_label) = classify_transient_error(&err, true) else {
@@ -871,7 +974,10 @@ impl Agent {
                         );
                     }
 
-                    tokio::time::sleep(delay).await;
+                    if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
+                        self.record_cancelled_turn()?;
+                        return Err(e);
+                    }
                 }
             }
         };
@@ -887,7 +993,11 @@ impl Agent {
         &mut self,
         user_prompt: &str,
         events: mpsc::UnboundedSender<AgentEvent>,
+        mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
+        if *cancel.borrow() {
+            return Err(TurnCancelled.into());
+        }
         self.seed_acp_session();
         self.session.push(Message::user_text(user_prompt))?;
 
@@ -896,7 +1006,8 @@ impl Agent {
         let turn = loop {
             let res = {
                 let Backend::Claude(c) = &mut self.backend else { unreachable!() };
-                c.prompt(&self.physics, &prompt_text, &events).await
+                c.prompt_cancellable(&self.physics, &prompt_text, &events, cancel.clone())
+                    .await
             };
             let label = format!(
                 "claude: {}",
@@ -908,6 +1019,11 @@ impl Agent {
                 Ok(turn) => {
                     snap?;
                     break turn;
+                }
+                Err(err) if is_turn_cancelled(&err) => {
+                    // The Law 1 snapshot above already recorded any partial disk mutations.
+                    self.record_cancelled_turn()?;
+                    return Err(err);
                 }
                 Err(err) => {
                     let Some(kind_label) = classify_transient_error(&err, false) else {
@@ -940,7 +1056,10 @@ impl Agent {
                              latest user request above."
                             .to_string();
                     }
-                    tokio::time::sleep(delay).await;
+                    if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
+                        self.record_cancelled_turn()?;
+                        return Err(e);
+                    }
                 }
             }
         };
@@ -1000,6 +1119,15 @@ impl Agent {
         Ok(())
     }
 
+    /// Close a cancelled turn with a short assistant note so the log keeps strict
+    /// user/assistant alternation and the model knows the previous request was interrupted.
+    fn record_cancelled_turn(&mut self) -> Result<()> {
+        self.session.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: CANCELLED_NOTE.to_string() }],
+        })
+    }
+
     fn retry_delay(&self, attempt: usize) -> std::time::Duration {
         let factor = 1u32 << attempt.min(3);
         self.retry_base_delay.saturating_mul(factor)
@@ -1015,6 +1143,9 @@ impl Agent {
 /// Returns a short display label (`"rate limited"`, `"network error"`, `"upstream error"`), or
 /// `None` for hard stops (auth/quota/billing/guard/400 schema rejections).
 fn classify_transient_error(err: &anyhow::Error, is_acp: bool) -> Option<&'static str> {
+    if is_turn_cancelled(err) {
+        return None;
+    }
     let msg = format!("{err:#}").to_ascii_lowercase();
 
     // Never retry hard stops: auth, billing, quota exhaustion, guard 403, bad request.
@@ -1659,6 +1790,55 @@ mod tests {
             .filter(|(_, e)| matches!(e, AgentEvent::Compacted { auto: true, .. }))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_tool_kills_bash_and_leaves_a_valid_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let bash = |id: &str, cmd: &str| StreamEvent::ToolCall {
+            id: id.into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": cmd }),
+            extra_content: None,
+        };
+        let (mut agent, _seen) = scripted_agent(
+            dir.path(),
+            vec![vec![usage(100, 0), bash("t1", "touch started.txt && sleep 30"), read_call("t2")]],
+        )
+        .await;
+        let (ctx, crx) = watch::channel(false);
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = ctx.send(true);
+            ctx
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let start = std::time::Instant::now();
+        let err = agent.send_turn_cancellable("run it", tx, crx).await.unwrap_err();
+        assert!(is_turn_cancelled(&err), "{err:#}");
+        assert!(classify_transient_error(&err, true).is_none(), "cancel is never retried");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "sleep 30 must be killed");
+        drop(canceller.await);
+
+        // user, assistant(tool_use x2), user(cancelled results for both), assistant(note).
+        let msgs = agent.session().messages();
+        assert_eq!(msgs.len(), 4);
+        let results: Vec<_> = msgs[2]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, is_error: true, content, .. } => {
+                    Some((tool_use_id.as_str(), content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [("t1", CANCELLED_TOOL_RESULT), ("t2", CANCELLED_TOOL_RESULT)]);
+        assert_eq!(msgs[3].role, Role::Assistant);
+        assert_eq!(msgs[3].text_summary(), CANCELLED_NOTE);
+        // Law 1 recorded the interrupted command's partial mutation.
+        let last = agent.physics().snapshots().timeline().snapshots.last().unwrap().clone();
+        assert!(last.diff.added.iter().any(|p| p.ends_with("started.txt")), "{:?}", last.diff);
     }
 
     #[tokio::test]

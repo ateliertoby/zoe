@@ -154,7 +154,9 @@ impl PhysicsRuntime {
         let (mut cmd, _) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // A timed-out or cancelled `Bash` future must not orphan its child.
+            .kill_on_drop(true);
         let output = cmd.output().await?;
         Ok((output.status.code().unwrap_or(-1), output.stdout, output.stderr))
     }
@@ -165,7 +167,9 @@ impl PhysicsRuntime {
         let (mut cmd, backend) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // A timed-out or cancelled `Bash` future must not orphan its child.
+            .kill_on_drop(true);
 
         let output = cmd.output().await?;
         let exit_code = output.status.code().unwrap_or(-1);

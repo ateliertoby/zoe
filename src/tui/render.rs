@@ -438,6 +438,12 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
+        let (hint, color) = if state.cancelling {
+            ("cancelling…  ", Color::Red)
+        } else {
+            ("Esc cancel  ", Color::Yellow)
+        };
+        spans.push(Span::styled(hint, Style::default().fg(color).add_modifier(Modifier::BOLD)));
     } else if state.focus == FocusMode::Browse {
         spans.push(Span::styled(
             " BROWSE ",
