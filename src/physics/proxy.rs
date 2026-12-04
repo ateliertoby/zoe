@@ -7,7 +7,10 @@ use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::{HashMap, HashSet};
@@ -214,6 +217,7 @@ impl CertAuthority {
         install_crypto_provider();
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
@@ -256,18 +260,27 @@ impl CertAuthority {
         Ok(())
     }
 
+    fn sign_leaf(&self, host: &str) -> Result<(Certificate, KeyPair)> {
+        let mut leaf_params = CertificateParams::new(vec![host.to_string()])?;
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, host);
+        // Required by strict RFC 5280 verifiers (e.g. OpenSSL 3.x / Python 3.13+ VERIFY_X509_STRICT).
+        leaf_params.use_authority_key_identifier_extension = true;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate()?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
+        Ok((leaf_cert, leaf_key))
+    }
+
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let key = host.to_ascii_lowercase();
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(Arc::clone(existing));
         }
 
-        let mut leaf_params = CertificateParams::new(vec![host.to_string()])?;
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, host);
-        let leaf_key = KeyPair::generate()?;
-        let leaf_cert = leaf_params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
+        let (leaf_cert, leaf_key) = self.sign_leaf(host)?;
 
         let cert_chain = vec![leaf_cert.der().clone(), self.ca_der.clone()];
         let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
@@ -1086,5 +1099,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn cert_authority_emits_aki_and_server_auth_extensions() {
+        // DER-encoded OIDs required by OpenSSL 3.x / Python 3.13+ VERIFY_X509_STRICT:
+        // - 2.5.29.35 (Authority Key Identifier)
+        // - 2.5.29.14 (Subject Key Identifier)
+        // - 1.3.6.1.5.5.7.3.1 (id-kp-serverAuth)
+        const OID_AKI: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+        const OID_SKI: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0e];
+        const OID_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+        let ca = CertAuthority::generate().unwrap();
+        let ca_der = ca.cert_der();
+        assert!(
+            ca_der.as_ref().windows(OID_SKI.len()).any(|w| w == OID_SKI),
+            "CA cert must include Subject Key Identifier"
+        );
+        assert!(
+            ca_der.as_ref().windows(OID_AKI.len()).any(|w| w == OID_AKI),
+            "CA cert must include Authority Key Identifier"
+        );
+
+        let (leaf_cert, _leaf_key) = ca.sign_leaf("api.github.com").unwrap();
+        let leaf_der = leaf_cert.der();
+        assert!(
+            leaf_der.as_ref().windows(OID_AKI.len()).any(|w| w == OID_AKI),
+            "leaf cert must include Authority Key Identifier"
+        );
+        assert!(
+            leaf_der
+                .as_ref()
+                .windows(OID_SERVER_AUTH.len())
+                .any(|w| w == OID_SERVER_AUTH),
+            "leaf cert must include serverAuth Extended Key Usage"
+        );
     }
 }
