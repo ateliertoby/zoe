@@ -357,6 +357,7 @@ pub struct AppState {
     pub status_notice: Option<(String, Instant)>,
 
     pub overlay: Overlay,
+    pub custom_title: Option<String>,
     pub new_build_available: bool,
     pub reload_session_id: Option<String>,
     pub should_quit: bool,
@@ -408,6 +409,7 @@ impl AppState {
             selection_head: None,
             status_notice: None,
             overlay: Overlay::None,
+            custom_title: None,
             new_build_available: false,
             reload_session_id: None,
             should_quit: false,
@@ -420,6 +422,33 @@ impl AppState {
         self.streaming = true;
         // Anchor viewport at the start of this turn so streaming NEVER drags user to the bottom.
         self.scroll_mode = ScrollMode::AnchorTurn { anchor_block };
+    }
+
+    /// Format the terminal tab/window title: `<workspace>[: <custom>] · zoe`, prefixed with `● `
+    /// while streaming so active tabs stand out at a glance. Control characters are stripped so
+    /// OSC title sequences can never be broken.
+    pub fn terminal_title(&self) -> String {
+        let raw_ws = std::path::Path::new(&self.workdir)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.workdir);
+        let ws = sanitize_title_fragment(raw_ws);
+        let ws = if ws.is_empty() { "zoe" } else { ws.as_str() };
+        let custom = self
+            .custom_title
+            .as_deref()
+            .map(sanitize_title_fragment)
+            .filter(|s| !s.is_empty());
+        let base = match custom {
+            Some(c) => format!("{ws}: {c} · zoe"),
+            None => format!("{ws} · zoe"),
+        };
+        if self.streaming {
+            format!("● {base}")
+        } else {
+            base
+        }
     }
 
     /// Append a context-boundary divider and reset the header's ctx/cache display.
@@ -1496,4 +1525,38 @@ mod tests {
         ));
         assert!(matches!(&blocks[2], Block::Assistant { text } if text == "All fixed."));
     }
+
+    #[test]
+    fn terminal_title_shows_workspace_streaming_and_custom_title() {
+        let mut s = AppState::new(
+            "gemini-4-neon".into(),
+            "sess".into(),
+            "/Users/me/Desktop/Project/wadhsons".into(),
+            1234,
+            true,
+            &[],
+        );
+        assert_eq!(s.terminal_title(), "wadhsons · zoe");
+
+        s.streaming = true;
+        assert_eq!(s.terminal_title(), "● wadhsons · zoe");
+
+        s.custom_title = Some("auth\x1b]0;refactor\n".into());
+        assert_eq!(s.terminal_title(), "● wadhsons: auth ]0;refactor · zoe");
+
+        s.streaming = false;
+        assert_eq!(s.terminal_title(), "wadhsons: auth ]0;refactor · zoe");
+
+        s.custom_title = None;
+        assert_eq!(s.terminal_title(), "wadhsons · zoe");
+    }
+}
+
+fn sanitize_title_fragment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }

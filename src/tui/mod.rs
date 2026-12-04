@@ -21,7 +21,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -629,6 +629,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            SetTitle(""),
             DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
@@ -1113,10 +1114,16 @@ pub async fn run_tui(
 
     let mut term_events = EventStream::new();
     let mut all_expanded = false;
+    let mut last_title = String::new();
     let mut build_poll = tokio::time::interval(Duration::from_secs(3));
     build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
+        let title = state.terminal_title();
+        if title != last_title {
+            let _ = execute!(io::stdout(), SetTitle(&title));
+            last_title = title;
+        }
         terminal.draw(|f| render::draw(f, &mut state))?;
         if state.should_quit {
             break;
@@ -1599,6 +1606,24 @@ fn handle_key(
                     "/quota" | "/usage" => {
                         state.set_status_notice("fetching plan quota...");
                         let _ = cmd_tx.send(WorkerCmd::CheckQuota);
+                    }
+                    _ if slash_arg(trimmed, "/title").is_some() => {
+                        match slash_arg(trimmed, "/title").flatten() {
+                            Some(t) => {
+                                state.custom_title = Some(t.to_string());
+                                state.set_status_notice(format!(
+                                    "tab title: {}",
+                                    state.terminal_title()
+                                ));
+                            }
+                            None => {
+                                state.custom_title = None;
+                                state.set_status_notice(format!(
+                                    "tab title reset: {}",
+                                    state.terminal_title()
+                                ));
+                            }
+                        }
                     }
                     _ if slash_arg(trimmed, "/compact").is_some() => {
                         let focus = slash_arg(trimmed, "/compact").flatten().map(str::to_string);
