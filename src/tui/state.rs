@@ -370,13 +370,15 @@ pub struct AppState {
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
     pub last_input_width: u16,
-    /// For mouse click-to-toggle: maps visible row index (0..viewport_height) -> block index.
+    /// Screen row (0-based) of the prompt box's top border from the most recent draw.
+    pub last_input_top_row: usize,
+    /// For mouse click-to-toggle: maps screen row (0..screen_height) -> block index.
     pub visible_row_blocks: Vec<Option<usize>>,
-    /// Plain text of each visible conversation row (0..viewport_height) for drag-to-copy.
+    /// Plain text of each visible screen row (0..screen_height) for drag-to-copy.
     pub visible_row_texts: Vec<String>,
     /// Per-row copy metadata (gutter width, soft-wrap join mode, one-click copy payload).
     pub visible_row_meta: Vec<RowCopyMeta>,
-    /// Mouse drag selection in conversation viewport: `(vis_row, col)`.
+    /// Mouse drag selection in screen coordinates: `(screen_row, col)`.
     pub selection_anchor: Option<(usize, u16)>,
     pub selection_head: Option<(usize, u16)>,
     /// Transient status-bar notice (e.g. "copied 42 chars"), expires after a few seconds.
@@ -430,6 +432,7 @@ impl AppState {
             last_total_lines: 0,
             last_viewport_height: 20,
             last_input_width: 78,
+            last_input_top_row: 0,
             visible_row_blocks: Vec::new(),
             visible_row_texts: Vec::new(),
             visible_row_meta: Vec::new(),
@@ -892,6 +895,22 @@ impl AppState {
     pub fn take_input(&mut self) -> String {
         self.cursor_byte = 0;
         std::mem::take(&mut self.input)
+    }
+
+    /// Place the input cursor at the clicked screen position if it falls inside the prompt box.
+    pub fn click_input_at(&mut self, screen_row: usize, col: u16) -> bool {
+        if self.last_input_top_row == 0 || screen_row <= self.last_input_top_row {
+            return false;
+        }
+        let rel_row = screen_row - self.last_input_top_row - 1;
+        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, 6);
+        let Some(row) = layout.visible_rows.get(rel_row) else {
+            return false;
+        };
+        let inner_col = col.saturating_sub(1);
+        self.cursor_byte = byte_offset_for_col(&self.input, row, inner_col);
+        self.focus = FocusMode::Input;
+        true
     }
 
     pub fn set_status_notice(&mut self, msg: impl Into<String>) {

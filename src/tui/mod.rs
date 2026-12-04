@@ -1355,31 +1355,22 @@ fn handle_term_event(
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
-                // Header occupies row 0, conversation starts at row 1.
-                if m.row >= 1 {
-                    let vis_row = (m.row - 1) as usize;
-                    if vis_row < state.last_viewport_height {
-                        state.selection_anchor = Some((vis_row, m.column));
-                        state.selection_head = Some((vis_row, m.column));
-                    } else {
-                        state.clear_selection();
-                    }
+                let row = m.row as usize;
+                if row < state.visible_row_texts.len() {
+                    state.selection_anchor = Some((row, m.column));
+                    state.selection_head = Some((row, m.column));
                 } else {
                     state.clear_selection();
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
-                if state.selection_anchor.is_some() && state.last_viewport_height > 0 {
-                    let vis_row = m
-                        .row
-                        .saturating_sub(1)
-                        .min(state.last_viewport_height.saturating_sub(1) as u16)
-                        as usize;
-                    state.selection_head = Some((vis_row, m.column));
+                if state.selection_anchor.is_some() && !state.visible_row_texts.is_empty() {
+                    let row = (m.row as usize).min(state.visible_row_texts.len() - 1);
+                    state.selection_head = Some((row, m.column));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
-                if let Some((anchor_row, _)) = state.selection_anchor {
+                if let Some((anchor_row, anchor_col)) = state.selection_anchor {
                     if let Some(selected) = state.extract_selected_text() {
                         let chars = selected.chars().count();
                         let res = clip::copy(&selected, &mut io::stdout());
@@ -1393,12 +1384,19 @@ fn handle_term_event(
                         .get(anchor_row)
                         .and_then(|m| m.copy_payload.clone())
                     {
-                        // Single click on a code block header (`┌─ bash  [copy]`) copies raw code.
+                        // Single click on a code block header or prompt `[copy]` copies verbatim.
+                        let kind = if state.last_input_top_row > 0
+                            && anchor_row >= state.last_input_top_row
+                        {
+                            "prompt"
+                        } else {
+                            "code block"
+                        };
                         let chars = payload.chars().count();
                         let res = clip::copy(&payload, &mut io::stdout());
                         let label = match res {
-                            clip::Copied::Local => format!("copied code block ({chars} chars)"),
-                            clip::Copied::Osc52 => format!("sent code block ({chars} chars) to clipboard"),
+                            clip::Copied::Local => format!("copied {kind} ({chars} chars)"),
+                            clip::Copied::Osc52 => format!("sent {kind} ({chars} chars) to clipboard"),
                         };
                         state.set_status_notice(label);
                     } else if let Some(Some(block_idx)) =
@@ -1408,6 +1406,9 @@ fn handle_term_event(
                         if let Some(blk) = state.blocks.get_mut(block_idx) {
                             blk.toggle_expanded();
                         }
+                    } else {
+                        // Single click inside the prompt box focuses it and positions the cursor.
+                        state.click_input_at(anchor_row, anchor_col);
                     }
                     state.clear_selection();
                 }
