@@ -2,6 +2,7 @@ pub mod clip;
 pub mod markdown;
 pub mod render;
 pub mod state;
+pub mod tool_view;
 
 use crate::agent::{Agent, AgentEvent, run_review};
 use crate::brief;
