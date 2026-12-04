@@ -469,12 +469,12 @@ fn render_table(
         })
         .collect();
 
-    // Compute natural display width of each column using stripped rendered text.
+    // Compute natural display width of each column using the widest explicit line in each cell.
     let mut natural = vec![3usize; ncols];
     for c in 0..ncols {
-        natural[c] = natural[c].max(spans_display_width(&header_spans[c]));
+        natural[c] = natural[c].max(spans_max_line_width(&header_spans[c]));
         for row in &body_spans {
-            natural[c] = natural[c].max(spans_display_width(&row[c]));
+            natural[c] = natural[c].max(spans_max_line_width(&row[c]));
         }
     }
 
@@ -672,9 +672,44 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
             }
         }
 
+        // HTML line break: <br>, <br/>, <br /> (case-insensitive)
+        if bytes[i] == b'<'
+            && let Some(next_i) = parse_html_br(text, i)
+        {
+            while buf.ends_with(' ') {
+                buf.pop();
+            }
+            buf.push('\n');
+            flush(&mut buf, &mut spans);
+            i = next_i;
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Bold + Italic: ***...***
+        if i + 2 < len
+            && bytes[i] == b'*'
+            && bytes[i + 1] == b'*'
+            && bytes[i + 2] == b'*'
+            && bytes.get(i + 3).is_some_and(|&b| b != b'*' && b != b' ')
+        {
+            if let Some(rel_end) = find_closing_triple_star(&text[i + 3..]) {
+                let inner = &text[i + 3..i + 3 + rel_end];
+                if !inner.is_empty() && !inner.ends_with(' ') {
+                    flush(&mut buf, &mut spans);
+                    let style = base.add_modifier(Modifier::BOLD | Modifier::ITALIC);
+                    spans.extend(parse_inline(inner, style));
+                    i = i + 3 + rel_end + 3;
+                    continue;
+                }
+            }
+        }
+
         // Bold: **...**
         if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            if let Some(rel_end) = text[i + 2..].find("**") {
+            if let Some(rel_end) = find_closing_double_star(&text[i + 2..]) {
                 let inner = &text[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
                     flush(&mut buf, &mut spans);
@@ -690,7 +725,7 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
         if bytes[i] == b'*'
             && bytes.get(i + 1).is_some_and(|&b| b != b'*' && b != b' ')
         {
-            if let Some(rel_end) = text[i + 1..].find('*') {
+            if let Some(rel_end) = find_closing_single_star(&text[i + 1..]) {
                 let inner = &text[i + 1..i + 1 + rel_end];
                 if !inner.is_empty() && !inner.ends_with(' ') {
                     flush(&mut buf, &mut spans);
@@ -732,6 +767,123 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
+fn parse_html_br(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    if !bytes.get(start + 1).is_some_and(|b| b.eq_ignore_ascii_case(&b'b'))
+        || !bytes.get(start + 2).is_some_and(|b| b.eq_ignore_ascii_case(&b'r'))
+    {
+        return None;
+    }
+    let mut j = start + 3;
+    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'/') {
+        j += 1;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+    }
+    if bytes.get(j) == Some(&b'>') {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+fn find_closing_triple_star(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut j = 0usize;
+    while j < len {
+        if bytes[j] == b'`'
+            && let Some(rel) = rest[j + 1..].find('`')
+        {
+            j = j + 1 + rel + 1;
+            continue;
+        }
+        if bytes[j] == b'*' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'*').count();
+            if run >= 3 && j > 0 && bytes[j - 1] != b' ' {
+                return Some(j);
+            }
+            j += run;
+            continue;
+        }
+        j += rest[j..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn find_closing_double_star(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut j = 0usize;
+    let mut in_single = false;
+    while j < len {
+        if bytes[j] == b'`'
+            && let Some(rel) = rest[j + 1..].find('`')
+        {
+            j = j + 1 + rel + 1;
+            continue;
+        }
+        if bytes[j] == b'*' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'*').count();
+            if run == 1 {
+                in_single = !in_single;
+                j += 1;
+            } else if run == 2 {
+                return Some(j);
+            } else {
+                // `***`: when an inner `*...*` is open, leave the first `*` for italic
+                // and close `**` on the trailing two asterisks.
+                return Some(if in_single { j + 1 } else { j });
+            }
+            continue;
+        }
+        j += rest[j..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn find_closing_single_star(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut j = 0usize;
+    let mut in_double = false;
+    while j < len {
+        if bytes[j] == b'`'
+            && let Some(rel) = rest[j + 1..].find('`')
+        {
+            j = j + 1 + rel + 1;
+            continue;
+        }
+        if bytes[j] == b'*' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'*').count();
+            if run == 1 {
+                if !in_double && j > 0 && bytes[j - 1] != b' ' {
+                    return Some(j);
+                }
+                j += 1;
+            } else if run == 2 {
+                in_double = !in_double;
+                j += 2;
+            } else if run == 3 && in_double {
+                // Inner `**...**` closes on the first two `*`; the 3rd `*` closes `*...*`.
+                return Some(j + 2);
+            } else {
+                j += run;
+            }
+            continue;
+        }
+        j += rest[j..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
 fn parse_link(text: &str, start: usize) -> Option<(&str, &str, usize)> {
     let rest = &text[start + 1..];
     let close_bracket = rest.find("](")?;
@@ -751,6 +903,22 @@ fn parse_link(text: &str, start: usize) -> Option<(&str, &str, usize)> {
 
 fn spans_display_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| s.content.as_ref().width()).sum()
+}
+
+fn spans_max_line_width(spans: &[Span<'_>]) -> usize {
+    let mut max_w = 0usize;
+    let mut cur_w = 0usize;
+    for span in spans {
+        for ch in span.content.chars() {
+            if ch == '\n' {
+                max_w = max_w.max(cur_w);
+                cur_w = 0;
+            } else {
+                cur_w += ch.width().unwrap_or(0);
+            }
+        }
+    }
+    max_w.max(cur_w)
 }
 
 /// Wrap styled spans into visual lines using `unicode-width` so CJK wide characters and
@@ -794,6 +962,13 @@ fn wrap_spans_with_join(
 
     for span in spans {
         for ch in span.content.chars() {
+            if ch == '\n' {
+                flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
+                lines.push((std::mem::take(&mut cur_line), cur_join));
+                cur_w = 0;
+                cur_join = WrapJoin::Newline;
+                continue;
+            }
             let w = ch.width().unwrap_or(0);
             let limit = if lines.is_empty() { first_width } else { cont_width };
             if cur_w + w > limit && (cur_w > 0 || !cur_text.is_empty()) {
@@ -935,5 +1110,54 @@ let x = 1;
         // Second logical code line starts a new line.
         assert_eq!(lines[3].meta.gutter_cols, 2);
         assert_eq!(lines[3].meta.wrap_join, WrapJoin::Newline);
+    }
+
+    #[test]
+    fn table_cells_render_html_br_and_nested_emphasis_cleanly() {
+        let md = "\
+| 聯絡人 | 備註 |
+| :--- | :--- |
+| **2. 名和 靖**<br>`nawayawan@icloud.com`<br>*(35條對話，最近至 **2024-04**)* | 保留 `<br>` 字面值<br />第二行 |";
+
+        let lines = render_markdown(md, 70);
+        let rendered = plain_lines(&lines);
+        let joined = rendered.join("\n");
+
+        // No raw `<br>` or `<br />` outside inline code, and no stray `*` markers.
+        assert!(!joined.contains("靖<br>"), "raw <br> leaked:\n{joined}");
+        assert!(!joined.contains("<br />"), "raw <br /> leaked:\n{joined}");
+        assert!(!joined.contains('*'), "raw * leaked:\n{joined}");
+        // Inline code `<br>` must remain literal.
+        assert!(joined.contains("保留 <br> 字面值"), "code <br> mangled:\n{joined}");
+        // Explicit `<br>` breaks put the name, email, and italic note on distinct rows.
+        assert!(
+            rendered.iter().any(|l| l.contains("2. 名和 靖") && !l.contains("nawayawan")),
+            "expected <br> line break after name:\n{joined}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("nawayawan@icloud.com") && !l.contains("35條對話")),
+            "expected <br> line break after email:\n{joined}"
+        );
+        assert!(
+            rendered.iter().any(|l| l.contains("(35條對話，最近至 2024-04)")),
+            "expected clean italic+bold note:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn nested_bold_and_italic_markers_do_not_leak_asterisks() {
+        let cases = [
+            ("**bold *italic***", "bold italic"),
+            ("*italic **bold***", "italic bold"),
+            ("***both***", "both"),
+            ("*(count **2024-04**)*", "(count 2024-04)"),
+        ];
+        for (input, expected) in cases {
+            let lines = render_markdown(input, 40);
+            let rendered = plain_lines(&lines).join("");
+            assert_eq!(rendered, expected, "failed for input: {input}");
+        }
     }
 }
