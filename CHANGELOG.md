@@ -2,6 +2,23 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Human-friendly expanded tool views (`src/tui/tool_view.rs`)**: Expanded tool inputs and outputs now render with zero-dependency syntax formatting instead of raw escaped JSON — `Bash`/`execute`/`run_command` shows unescaped multi-line commands with `$ ` shell highlighting, `Edit` renders red/green diffs, `Write` shows numbered code previews, `Read`/`View` compact to one line, and arbitrary JSON renders as colorized YAML-like structures with real multi-line strings and diff/error output highlighting.
+- **Full-screen drag-to-copy & one-click `[copy]`**:
+  - Fenced code blocks display a clickable `┌─ <lang>  [copy]` header to copy the raw snippet cleanly with one click.
+  - Mouse drag-to-copy now works across the entire TUI (header, conversation output, status bar, and prompt box) with automatic gutter stripping (`│ `, `in│ `, `out│ `) and soft-wrap rejoining so wrapped commands paste intact.
+  - The prompt box adds a clickable `[copy]` button on its top border and click-to-position cursor support.
+- **Mid-turn cancellation (`Esc` / `Ctrl+C`)**: Press `Esc` or the first `Ctrl+C` while streaming to cancel the active turn across ACP (`session/cancel` with 3-second graceful timeout and subprocess recovery), Claude Code, and native LLM backends without exiting `zoe`; a second `Ctrl+C` (or idle `Ctrl+C`/`Ctrl+D`) exits. Child `Bash` processes also enable `kill_on_drop(true)` so cancelled or timed-out commands leave no orphan shells.
+- **Terminal tab titles & `/title`**: Automatically sets the terminal tab title (OSC 0/2) to `<dir> · zoe` (prefixed with `● ` while active/streaming), customizable per tab via `/title [label]`, and cleared on exit.
+- **Single-instance `zoe delegate` lock**: Acquires a non-blocking per-user `flock` (`/tmp/zoe-delegate-<uid>.lock`, mode `0600`) so concurrent `zoe delegate` invocations fail fast with the holder's PID and workspace instead of colliding.
+
+### Fixed
+- **Node.js 22+/24+/26+ proxy & CLI update-prompt hangs**: Export `NODE_USE_ENV_PROXY=1` (so Node's built-in `fetch()` and `node:http(s)` route through `zoe`'s MITM proxy instead of hitting Seatbelt `EPERM`) and `NO_UPDATE_NOTIFIER=1` (preventing interactive `(Y/n)` upgrade prompts in PTYs without setting `CI=1`).
+- **Sticky bottom on multi-line prompt growth**: Scrolling to the end of the conversation now snaps into `ScrollMode::Bottom` (and keeps finished turns pinned when already at the bottom), so growing the prompt box from 1 to 6 lines pushes from the top instead of hiding the last line of output.
+- **Markdown tables `<br>` and nested emphasis**: Render HTML `<br>` / `<br/>` / `<br />` tags as real line breaks inside table cells (with accurate column-width calculation) and properly parse nested emphasis such as `*italic **bold***` and `***bold italic***`.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
