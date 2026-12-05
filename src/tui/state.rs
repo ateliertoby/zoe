@@ -1202,34 +1202,41 @@ fn prev_word_boundary(s: &str, idx: usize) -> usize {
     if pos == 0 {
         return 0;
     }
-    let mut cut = pos;
-    let mut graphemes: Vec<(usize, &str)> = s[..pos].grapheme_indices(true).collect();
-    // Skip trailing non-newline whitespace.
-    while let Some(&(i, g)) = graphemes.last() {
-        if g == "\n" {
+    if s.as_bytes()[pos - 1] == b'\n' {
+        return pos - 1;
+    }
+    let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    let line = &s[line_start..line_end];
+    let rel_pos = pos - line_start;
+    let tokens = tokenize_line_words(line);
+
+    let mut i = tokens.len();
+    for (idx_tok, &(start, end)) in tokens.iter().enumerate() {
+        if rel_pos <= end {
+            if rel_pos > start {
+                // Cursor sits inside this token.
+                if !is_whitespace_token(&line[start..end]) {
+                    return line_start + start;
+                }
+                i = idx_tok;
+            } else {
+                i = idx_tok;
+            }
             break;
         }
-        if g.chars().all(|c| c.is_whitespace()) {
-            cut = i;
-            graphemes.pop();
+    }
+
+    // Skip preceding whitespace tokens on this line.
+    while i > 0 {
+        let (start, end) = tokens[i - 1];
+        if is_whitespace_token(&line[start..end]) {
+            i -= 1;
         } else {
-            break;
+            return line_start + start;
         }
     }
-    // Skip word characters up to whitespace or newline.
-    while let Some(&(i, g)) = graphemes.last() {
-        if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
-            break;
-        }
-        cut = i;
-        graphemes.pop();
-    }
-    if cut == pos {
-        // Only a newline sits immediately before the cursor; step past it.
-        prev_grapheme_boundary(s, pos)
-    } else {
-        cut
-    }
+    line_start
 }
 
 fn next_word_boundary(s: &str, idx: usize) -> usize {
@@ -1237,33 +1244,156 @@ fn next_word_boundary(s: &str, idx: usize) -> usize {
     if pos >= s.len() {
         return s.len();
     }
-    let mut end = pos;
-    let mut iter = s[pos..].grapheme_indices(true).peekable();
-    // Skip leading non-newline whitespace.
-    while let Some(&(rel, g)) = iter.peek() {
-        if g == "\n" {
-            break;
-        }
-        if g.chars().all(|c| c.is_whitespace()) {
-            end = pos + rel + g.len();
-            iter.next();
+    if s.as_bytes()[pos] == b'\n' {
+        return pos + 1;
+    }
+    let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    let line = &s[line_start..line_end];
+    let rel_pos = pos - line_start;
+    let tokens = tokenize_line_words(line);
+
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].1 <= rel_pos {
+        i += 1;
+    }
+    // Skip leading whitespace tokens on this line.
+    while i < tokens.len() {
+        let (start, end) = tokens[i];
+        if is_whitespace_token(&line[start..end]) {
+            i += 1;
         } else {
-            break;
+            return line_start + end;
         }
     }
-    // Skip word characters up to whitespace or newline.
-    while let Some(&(rel, g)) = iter.peek() {
-        if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
-            break;
-        }
-        end = pos + rel + g.len();
-        iter.next();
+    line_end
+}
+
+fn is_whitespace_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.chars().all(|c| c.is_whitespace())
+}
+
+/// Split a single line (no `\n`) into non-empty `(start, end)` UTF-8 byte ranges
+/// representing word/punctuation/whitespace tokens.
+///
+/// On macOS, delegates to CoreFoundation's `CFStringTokenizer` (ICU dictionary
+/// segmentation, matching native macOS `Option+Delete` / `Option+Arrow` behavior
+/// for CJK and mixed-script text) with zero binary bloat. Falls back to UAX #29
+/// word boundaries elsewhere.
+fn tokenize_line_words(line: &str) -> Vec<(usize, usize)> {
+    if line.is_empty() {
+        return Vec::new();
     }
-    if end == pos {
-        // Only a newline sits immediately at the cursor; step past it.
-        next_grapheme_boundary(s, pos)
-    } else {
-        end
+    #[cfg(target_os = "macos")]
+    if let Some(tokens) = tokenize_line_macos(line) {
+        return tokens;
+    }
+    tokenize_line_unicode(line)
+}
+
+fn tokenize_line_unicode(line: &str) -> Vec<(usize, usize)> {
+    line.split_word_bound_indices()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(start, s)| (start, start + s.len()))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn tokenize_line_macos(line: &str) -> Option<Vec<(usize, usize)>> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: isize,
+        length: isize,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringTokenizerCreate(
+            alloc: *const c_void,
+            string: *const c_void,
+            range: CFRange,
+            options: usize,
+            locale: *const c_void,
+        ) -> *const c_void;
+        fn CFStringTokenizerAdvanceToNextToken(tokenizer: *const c_void) -> usize;
+        fn CFStringTokenizerGetCurrentTokenRange(tokenizer: *const c_void) -> CFRange;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_STRING_TOKENIZER_UNIT_WORD_BOUNDARY: usize = 4;
+
+    // Build UTF-16 code-unit offset -> UTF-8 byte offset table.
+    let mut utf16_to_byte = Vec::with_capacity(line.len() + 1);
+    for (byte_idx, ch) in line.char_indices() {
+        utf16_to_byte.push(byte_idx);
+        if ch.len_utf16() == 2 {
+            utf16_to_byte.push(byte_idx);
+        }
+    }
+    utf16_to_byte.push(line.len());
+
+    unsafe {
+        let cf_str = CFStringCreateWithBytes(
+            std::ptr::null(),
+            line.as_ptr(),
+            line.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if cf_str.is_null() {
+            return None;
+        }
+        let utf16_len = CFStringGetLength(cf_str);
+        if utf16_len as usize + 1 != utf16_to_byte.len() {
+            CFRelease(cf_str);
+            return None;
+        }
+        let tokenizer = CFStringTokenizerCreate(
+            std::ptr::null(),
+            cf_str,
+            CFRange {
+                location: 0,
+                length: utf16_len,
+            },
+            K_CF_STRING_TOKENIZER_UNIT_WORD_BOUNDARY,
+            std::ptr::null(),
+        );
+        if tokenizer.is_null() {
+            CFRelease(cf_str);
+            return None;
+        }
+
+        let mut tokens = Vec::new();
+        while CFStringTokenizerAdvanceToNextToken(tokenizer) != 0 {
+            let r = CFStringTokenizerGetCurrentTokenRange(tokenizer);
+            if r.location >= 0 && r.length > 0 {
+                let u_start = r.location as usize;
+                let u_end = (r.location + r.length) as usize;
+                if u_end < utf16_to_byte.len() {
+                    let b_start = utf16_to_byte[u_start];
+                    let b_end = utf16_to_byte[u_end];
+                    if b_start < b_end {
+                        tokens.push((b_start, b_end));
+                    }
+                }
+            }
+        }
+
+        CFRelease(tokenizer);
+        CFRelease(cf_str);
+        Some(tokens)
     }
 }
 
@@ -1915,6 +2045,43 @@ mod tests {
         assert_eq!(st.input, "alpha  beta\n");
         st.kill_word_back();
         assert_eq!(st.input, "alpha  beta");
+    }
+
+    #[test]
+    fn cjk_word_motion_and_deletion_segment_without_nuking_sentence() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let sample = "我發覺一撳option delete係成句刪走，係中文字嘅問題？";
+        st.paste_text(sample);
+
+        // Must not delete the entire sentence on a single Option+Delete.
+        st.kill_word_back();
+        assert!(
+            !st.input.is_empty() && st.input.len() < sample.len(),
+            "single kill_word_back should remove only the trailing token, got: {:?}",
+            st.input
+        );
+        // Deleting a second time removes the next word (e.g. 問題), still leaving most of the prompt.
+        let after_first = st.input.len();
+        st.kill_word_back();
+        assert!(
+            st.input.starts_with("我發覺") && st.input.len() < after_first,
+            "second kill_word_back should only remove one word, got: {:?}",
+            st.input
+        );
+
+        // Surrogate-pair emoji + CJK + ASCII mixed text must stay on valid UTF-8 boundaries.
+        st.take_input();
+        st.paste_text("你好🚀世界 hello/world");
+        let mut steps = 0;
+        while st.cursor_byte > 0 {
+            let prev = st.cursor_byte;
+            st.move_word_left();
+            assert!(st.cursor_byte < prev);
+            assert!(st.input.is_char_boundary(st.cursor_byte));
+            steps += 1;
+            assert!(steps < 30);
+        }
+        assert!(steps >= 5, "expected multiple word stops, got {steps}");
     }
 }
 
