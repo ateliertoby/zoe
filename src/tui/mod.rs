@@ -206,6 +206,8 @@ enum WorkerEvent {
     },
     ReloadReady(String),
     ReloadFailed(String),
+    /// Local estimate of the baseline context the next turn would send.
+    ContextEstimate(u64),
 }
 
 const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -516,6 +518,11 @@ fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) ->
     }
 }
 
+/// Push a fresh local context-size estimate to the header (`ctx:~…`).
+fn emit_context_estimate(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) {
+    let _ = ev_tx.send(WorkerEvent::ContextEstimate(agent.estimated_context_tokens()));
+}
+
 /// End-of-turn soft-threshold handoff when the rolling brief is enabled: wait for the brief
 /// update, then seamlessly `/clear` with the 3-layer handoff (no main-model call). Falls back
 /// to a main-model auto-compact so the session never stays over the threshold.
@@ -533,6 +540,7 @@ async fn auto_clear(
     match cleared {
         Ok(handoff) => {
             refresh_history(agent, ev_tx);
+            emit_context_estimate(agent, ev_tx);
             let _ = ev_tx.send(WorkerEvent::AutoCleared(handoff));
         }
         Err(e) => {
@@ -549,6 +557,7 @@ async fn auto_clear(
                 },
             };
             refresh_history(agent, ev_tx);
+            emit_context_estimate(agent, ev_tx);
             let _ = ev_tx.send(ev);
         }
     }
@@ -657,6 +666,7 @@ pub async fn run_tui(
         sandbox_active,
         &agent.session().timeline(),
     );
+    state.estimated_input_tokens = agent.estimated_context_tokens();
     state.effort = agent.reasoning_effort().map(str::to_string);
     state.profile = profile
         .as_deref()
@@ -746,6 +756,7 @@ pub async fn run_tui(
                     refresh_history(&agent, &ev_tx);
                     if res.as_ref().is_err_and(crate::agent::is_turn_cancelled) {
                         // No brief update, auto-clear, or keepwarm for an interrupted turn.
+                        emit_context_estimate(&agent, &ev_tx);
                         let _ = ev_tx.send(WorkerEvent::TurnCancelled);
                         continue;
                     }
@@ -766,6 +777,7 @@ pub async fn run_tui(
                     if res.is_ok() && brief_cfg.enabled && agent.over_soft_limit() {
                         auto_clear(&mut agent, brief_cfg.max_chars, &mut brief_task, &ev_tx).await;
                     }
+                    emit_context_estimate(&agent, &ev_tx);
                     match res {
                         // An end-of-turn auto-clear/compact leaves a context that was never sent
                         // (`last_input_tokens == 0`): nothing is cached yet, so stay paused.
@@ -868,6 +880,7 @@ pub async fn run_tui(
                     .await;
                     let ev = match res {
                         Ok(track_name) => {
+                            emit_context_estimate(&agent, &ev_tx);
                             profile = Some(target.clone());
                             // Prompt caches are per model: the old cache cannot be kept warm.
                             keepwarm_change = keepwarm.pause();
@@ -906,6 +919,7 @@ pub async fn run_tui(
                     .await;
                     let ev = match res {
                         Ok(track_name) => {
+                            emit_context_estimate(&agent, &ev_tx);
                             keepwarm_change = keepwarm.pause();
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
@@ -930,6 +944,9 @@ pub async fn run_tui(
                     let res = run_review_cmd(&mut agent, name)
                         .await
                         .map_err(|e| format!("{e:#}"));
+                    if res.is_ok() {
+                        emit_context_estimate(&agent, &ev_tx);
+                    }
                     let _ = ev_tx.send(WorkerEvent::ReviewDone(res));
                 }
                 WorkerCmd::ClearContext { blank } => {
@@ -946,6 +963,7 @@ pub async fn run_tui(
                     .await
                     .map_err(|e| format!("{e:#}"));
                     refresh_history(&agent, &ev_tx);
+                    emit_context_estimate(&agent, &ev_tx);
                     if res.is_ok() {
                         keepwarm_change = keepwarm.pause();
                     }
@@ -977,6 +995,7 @@ pub async fn run_tui(
                         .await
                         .map_err(|e| format!("{e:#}"));
                     refresh_history(&agent, &ev_tx);
+                    emit_context_estimate(&agent, &ev_tx);
                     if res.is_ok() {
                         keepwarm_change = keepwarm.pause();
                     }
@@ -1265,6 +1284,7 @@ fn handle_worker_event(
             }
         }
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
+        WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
         WorkerEvent::Brief(res) => {
             state.stop_streaming();
             match res {

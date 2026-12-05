@@ -114,6 +114,12 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState) {
             format!("  {ctx}"),
             Style::default().fg(Color::Cyan),
         ));
+    } else if state.estimated_input_tokens > 0 {
+        let ctx = super::state::format_ctx_estimate(state.estimated_input_tokens);
+        spans.push(Span::styled(
+            format!("  {ctx}"),
+            Style::default().fg(Color::DarkGray),
+        ));
     }
     if let Some(pill) = keepwarm_pill(state.keepwarm) {
         spans.push(Span::raw(" "));

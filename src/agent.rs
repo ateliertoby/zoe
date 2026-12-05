@@ -156,6 +156,8 @@ pub struct Agent {
     session: Session,
     physics: PhysicsRuntime,
     system_prompt: String,
+    /// First-prompt instructions for external agents, cached so estimates skip disk reads.
+    acp_instructions: String,
     user_agents: Option<PathBuf>,
     compact_at_tokens: u64,
     compact_buffer_tokens: u64,
@@ -202,6 +204,7 @@ impl Agent {
             session,
             physics,
             system_prompt: String::new(),
+            acp_instructions: String::new(),
             user_agents,
             compact_at_tokens: DEFAULT_COMPACT_AT_TOKENS,
             compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
@@ -222,12 +225,39 @@ impl Agent {
             self.reasoning_effort(),
             self.user_agents.as_deref(),
         );
-        let instructions = || Some(build_acp_instructions(&self.workdir, self.user_agents.as_deref()));
+        self.acp_instructions = build_acp_instructions(&self.workdir, self.user_agents.as_deref());
+        let instructions = Some(self.acp_instructions.clone());
         match &mut self.backend {
-            Backend::Acp(acp) => acp.set_instructions(instructions()),
-            Backend::Claude(c) => c.set_instructions(instructions()),
+            Backend::Acp(acp) => acp.set_instructions(instructions),
+            Backend::Claude(c) => c.set_instructions(instructions),
             Backend::Llm(_) => {}
         }
+    }
+
+    /// Local, zero-cost estimate of the baseline prompt the next turn would send: system
+    /// prompt + current context (LLM), or instructions + rendered handoff (external agent).
+    pub fn estimated_context_tokens(&self) -> u64 {
+        let messages = self.session.context_messages();
+        if self.is_external_agent() {
+            let handoff = render_context(&messages).map_or(0, |c| estimate_tokens(&c));
+            return estimate_tokens(&self.acp_instructions) + handoff;
+        }
+        let blocks: u64 = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .map(|b| match b {
+                ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => estimate_tokens(text),
+                ContentBlock::ToolUse { name, input, .. } => {
+                    estimate_tokens(name) + estimate_tokens(&input.to_string())
+                }
+                ContentBlock::ToolResult { content, .. } => estimate_tokens(content),
+                ContentBlock::AcpTool { summary, input, output, .. } => {
+                    estimate_tokens(summary) + estimate_tokens(input) + estimate_tokens(output)
+                }
+                ContentBlock::ReasoningItem { .. } | ContentBlock::Image { .. } => 0,
+            })
+            .sum();
+        estimate_tokens(&self.system_prompt) + blocks
     }
 
     /// `true` when turns run on an external ACP agent rather than zoe's own tool loop.
@@ -1305,6 +1335,20 @@ fn format_retry_notice(
     format!("[{label} — retry {attempt}/{MAX_HARNESS_RETRIES} in {secs}s] {short}")
 }
 
+/// Fast, dependency-free token estimate: ~4 chars/token for ASCII, ~1.5 chars/token for
+/// non-ASCII (CJK etc.). Good enough for a header hint; never sent anywhere.
+pub fn estimate_tokens(text: &str) -> u64 {
+    let (mut ascii, mut non_ascii) = (0u64, 0u64);
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3)
+}
+
 /// Max characters of prior zoe context replayed into a brand-new ACP session (newest kept).
 const ACP_HANDOFF_MAX_CHARS: usize = 32_000;
 
@@ -1627,6 +1671,44 @@ mod tests {
         let last = agent.session().messages().last().unwrap();
         assert!(matches!(last.role, Role::User));
         assert!(last.text_summary().starts_with("[Independent review by sol (high)]:\nLooks fine."));
+    }
+
+    #[test]
+    fn estimate_tokens_handles_ascii_cjk_and_mixed() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("你好世"), 2);
+        assert_eq!(estimate_tokens("你好"), 2);
+        // 8 ASCII -> 2, 3 CJK -> 2.
+        assert_eq!(estimate_tokens("hi there你好世"), 2 + 2);
+    }
+
+    #[tokio::test]
+    async fn estimated_context_tokens_tracks_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false)
+            .await
+            .unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        let mut agent = Agent::new(
+            workdir,
+            Box::new(MockProvider { model: "m", effort: None }),
+            session,
+            physics,
+        );
+        let base = agent.estimated_context_tokens();
+        assert!(base > 0, "system prompt alone yields a non-zero baseline");
+        assert_eq!(base, estimate_tokens(agent.system_prompt()));
+
+        agent.session_mut().push(Message::user_text("x".repeat(400))).unwrap();
+        let grown = agent.estimated_context_tokens();
+        assert_eq!(grown, base + 100);
+
+        agent.clear_context(None).unwrap();
+        assert_eq!(agent.estimated_context_tokens(), base);
     }
 
     #[tokio::test]

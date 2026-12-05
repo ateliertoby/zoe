@@ -356,6 +356,9 @@ pub struct AppState {
     pub last_input_tokens: u64,
     /// Cached portion of the most recent request's prompt.
     pub last_cached_tokens: u64,
+    /// Local estimate of the baseline prompt the next turn would send (shown until the
+    /// server reports real usage, e.g. on fresh start or after `/clear` / `/compact`).
+    pub estimated_input_tokens: u64,
     pub effort: Option<String>,
     pub quota_info: Option<String>,
     pub keepwarm: KeepwarmState,
@@ -420,6 +423,7 @@ impl AppState {
             total_usage: Usage::default(),
             last_input_tokens: 0,
             last_cached_tokens: 0,
+            estimated_input_tokens: 0,
             effort: None,
             quota_info: None,
             keepwarm: KeepwarmState::Off,
@@ -1360,15 +1364,25 @@ fn parse_legacy_acp_tools(section: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// Compact token count: `842`, `1.2k`, `2.5M`.
+fn format_token_count(tokens: u64) -> String {
+    if tokens < 1000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    }
+}
+
+/// Header label for a local (pre-usage-report) context estimate, e.g. `ctx:~1.4k`.
+pub fn format_ctx_estimate(tokens: u64) -> String {
+    format!("ctx:~{}", format_token_count(tokens))
+}
+
 /// Compact context-size + cache-hit label for the header, e.g. `ctx:28.4k (92% cached)`.
 pub fn format_ctx_usage(input: u64, cached: u64) -> String {
-    let size = if input < 1000 {
-        input.to_string()
-    } else if input < 1_000_000 {
-        format!("{:.1}k", input as f64 / 1000.0)
-    } else {
-        format!("{:.1}M", input as f64 / 1_000_000.0)
-    };
+    let size = format_token_count(input);
     if cached == 0 || input == 0 {
         return format!("ctx:{size}");
     }
@@ -1400,6 +1414,13 @@ mod tests {
         assert!(s.begin_cancel());
         s.apply_agent_event(AgentEvent::TurnFinished);
         assert!(!s.streaming && !s.cancelling);
+    }
+
+    #[test]
+    fn format_ctx_estimate_compact_forms() {
+        assert_eq!(format_ctx_estimate(350), "ctx:~350");
+        assert_eq!(format_ctx_estimate(1_400), "ctx:~1.4k");
+        assert_eq!(format_ctx_estimate(1_200_000), "ctx:~1.2M");
     }
 
     #[test]
