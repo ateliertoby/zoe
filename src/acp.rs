@@ -385,14 +385,14 @@ impl AcpClient {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<AcpTurnResult> {
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         let fresh = !self.is_session_live();
         if fresh {
             self.open_session(physics).await?;
         }
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         let body = if fresh {
             compose_prompt(self.instructions.as_deref(), self.pending_handoff.as_deref(), text)
@@ -413,6 +413,10 @@ impl AcpClient {
         // the caller reseeds from its own (more complete) context instead.
         if res.is_ok() || self.session_id.is_some() || res.as_ref().is_err_and(is_turn_cancelled) {
             self.pending_handoff = None;
+        }
+        if res.as_ref().is_err_and(is_turn_cancelled) {
+            // Carry back whatever the agent already streamed so the caller can persist it.
+            return Err(TurnCancelled::with_partial(turn.text).into());
         }
         let result = res.map_err(|e| self.annotate("session/prompt", e))?;
         turn.stop_reason = result["stopReason"].as_str().map(str::to_string);
@@ -581,7 +585,7 @@ impl AcpClient {
                     Err(_) => {
                         // Stuck (e.g. on a hung child / PTY): kill it so the next turn respawns.
                         self.drop_conn();
-                        return Err(TurnCancelled.into());
+                        return Err(TurnCancelled::new().into());
                     }
                 },
             };
@@ -600,7 +604,7 @@ impl AcpClient {
                 };
                 if !sent {
                     self.drop_conn();
-                    return Err(TurnCancelled.into());
+                    return Err(TurnCancelled::new().into());
                 }
                 continue;
             };
@@ -609,7 +613,7 @@ impl AcpClient {
                 res => {
                     self.drop_conn();
                     if grace_deadline.is_some() {
-                        return Err(TurnCancelled.into());
+                        return Err(TurnCancelled::new().into());
                     }
                     let why = res.err().map(|e| e.to_string()).unwrap_or_else(|| "EOF".into());
                     bail!("ACP agent exited ({why})");
@@ -630,7 +634,7 @@ impl AcpClient {
                     if let Err(e) = write_line(&mut conn.stdin, &reply).await {
                         self.drop_conn();
                         if grace_deadline.is_some() {
-                            return Err(TurnCancelled.into());
+                            return Err(TurnCancelled::new().into());
                         }
                         return Err(e);
                     }
@@ -643,7 +647,7 @@ impl AcpClient {
                 (Some(rid), None) if rid.as_u64() == Some(id) => {
                     if grace_deadline.is_some() {
                         // Wound down cleanly: the session stays usable for the next turn.
-                        return Err(TurnCancelled.into());
+                        return Err(TurnCancelled::new().into());
                     }
                     if let Some(err) = msg.get("error") {
                         bail!(
@@ -864,6 +868,11 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(crate::agent::is_turn_cancelled(&err), "{err:#}");
+        assert_eq!(
+            crate::agent::TurnCancelled::cancelled_partial_text(&err),
+            Some("working"),
+            "text streamed before the cancel is carried back"
+        );
         assert!(start.elapsed() < CANCEL_GRACE, "cooperative cancel must not wait for the grace period");
         let msgs = logged(&log);
         let cancel = msgs.iter().find(|m| m["method"] == "session/cancel").expect("session/cancel sent");
@@ -906,6 +915,7 @@ pub(crate) mod tests {
             .unwrap_err();
         let elapsed = start.elapsed();
         assert!(crate::agent::is_turn_cancelled(&err), "{err:#}");
+        assert_eq!(crate::agent::TurnCancelled::cancelled_partial_text(&err), Some("working"));
         assert!(elapsed >= CANCEL_GRACE, "{elapsed:?}");
         assert!(elapsed < CANCEL_GRACE + Duration::from_secs(3), "{elapsed:?}");
         assert!(logged(&log).iter().any(|m| m["method"] == "session/cancel"));

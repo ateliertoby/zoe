@@ -19,8 +19,30 @@ const CANCELLED_TOOL_RESULT: &str = "[harness] Cancelled by the operator before 
 
 /// Marker error: the operator cancelled the in-flight turn. Never auto-retried; frontends
 /// recognize it with [`is_turn_cancelled`] and show it as an interruption, not a failure.
-#[derive(Debug)]
-pub struct TurnCancelled;
+///
+/// It may carry the assistant text already streamed before the cancel, so the session log
+/// keeps a reply the operator has already seen (see [`TurnCancelled::cancelled_partial_text`]).
+#[derive(Debug, Default)]
+pub struct TurnCancelled {
+    partial_text: Option<String>,
+}
+
+impl TurnCancelled {
+    pub fn new() -> Self {
+        Self { partial_text: None }
+    }
+
+    /// A cancel that keeps `text` streamed so far; blank text is dropped.
+    pub fn with_partial(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self { partial_text: (!text.trim().is_empty()).then_some(text) }
+    }
+
+    /// The partially streamed assistant text carried by a [`TurnCancelled`] error, if any.
+    pub fn cancelled_partial_text(err: &anyhow::Error) -> Option<&str> {
+        err.downcast_ref::<TurnCancelled>().and_then(|c| c.partial_text.as_deref())
+    }
+}
 
 impl std::fmt::Display for TurnCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,7 +68,7 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
 async fn sleep_or_cancel(delay: std::time::Duration, cancel: &mut watch::Receiver<bool>) -> Result<()> {
     tokio::select! {
         _ = tokio::time::sleep(delay) => Ok(()),
-        _ = wait_cancelled(cancel) => Err(TurnCancelled.into()),
+        _ = wait_cancelled(cancel) => Err(TurnCancelled::new().into()),
     }
 }
 
@@ -624,7 +646,7 @@ impl Agent {
             Backend::Llm(_) => {}
         }
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         self.session.push(Message::user_text(user_prompt))?;
         let tools = tool_definitions();
@@ -712,13 +734,19 @@ impl Agent {
                         )
                     });
 
-                    let streamed = tokio::select! {
-                        res = self.llm()?.stream(req, tx) => res,
-                        _ = wait_cancelled(&mut cancel) => {
-                            collector.abort();
-                            self.record_cancelled_turn()?;
-                            return Err(TurnCancelled.into());
+                    let streamed = {
+                        let stream = self.llm()?.stream(req, tx);
+                        tokio::select! {
+                            res = stream => Some(res),
+                            _ = wait_cancelled(&mut cancel) => None,
                         }
+                    };
+                    let Some(streamed) = streamed else {
+                        // The stream future (and its `tx`) is dropped: the collector drains what
+                        // already arrived and returns, so the visible partial reply is kept.
+                        let text = collector.await.map(|(_, _, _, text, ..)| text).unwrap_or_default();
+                        self.record_cancelled_turn(Some(text.as_str()))?;
+                        return Err(TurnCancelled::with_partial(text).into());
                     };
                     match streamed {
                         Ok(()) => break collector.await?,
@@ -735,7 +763,7 @@ impl Agent {
                             let notice = format_retry_notice(label, attempt, delay, &err);
                             let _ = events.send(AgentEvent::Notice(notice));
                             if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
-                                self.record_cancelled_turn()?;
+                                self.record_cancelled_turn(None)?;
                                 return Err(e);
                             }
                         }
@@ -821,8 +849,8 @@ impl Agent {
                             });
                         }
                         self.session.push(Message { role: Role::User, content: result_blocks })?;
-                        self.record_cancelled_turn()?;
-                        return Err(TurnCancelled.into());
+                        self.record_cancelled_turn(None)?;
+                        return Err(TurnCancelled::new().into());
                     }
                 };
                 let _ = events.send(AgentEvent::ToolDone {
@@ -910,7 +938,7 @@ impl Agent {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         self.seed_acp_session();
         self.session.push(Message::user_text(user_prompt))?;
@@ -936,7 +964,7 @@ impl Agent {
                 }
                 Err(err) if is_turn_cancelled(&err) => {
                     // The Law 1 snapshot above already recorded any partial disk mutations.
-                    self.record_cancelled_turn()?;
+                    self.record_cancelled_turn(TurnCancelled::cancelled_partial_text(&err))?;
                     return Err(err);
                 }
                 Err(err) => {
@@ -975,7 +1003,7 @@ impl Agent {
                     }
 
                     if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
-                        self.record_cancelled_turn()?;
+                        self.record_cancelled_turn(None)?;
                         return Err(e);
                     }
                 }
@@ -996,7 +1024,7 @@ impl Agent {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         self.seed_acp_session();
         self.session.push(Message::user_text(user_prompt))?;
@@ -1022,7 +1050,7 @@ impl Agent {
                 }
                 Err(err) if is_turn_cancelled(&err) => {
                     // The Law 1 snapshot above already recorded any partial disk mutations.
-                    self.record_cancelled_turn()?;
+                    self.record_cancelled_turn(TurnCancelled::cancelled_partial_text(&err))?;
                     return Err(err);
                 }
                 Err(err) => {
@@ -1057,7 +1085,7 @@ impl Agent {
                             .to_string();
                     }
                     if let Err(e) = sleep_or_cancel(delay, &mut cancel).await {
-                        self.record_cancelled_turn()?;
+                        self.record_cancelled_turn(None)?;
                         return Err(e);
                     }
                 }
@@ -1121,10 +1149,15 @@ impl Agent {
 
     /// Close a cancelled turn with a short assistant note so the log keeps strict
     /// user/assistant alternation and the model knows the previous request was interrupted.
-    fn record_cancelled_turn(&mut self) -> Result<()> {
+    /// Any `partial_text` already streamed to the operator is kept ahead of the note.
+    fn record_cancelled_turn(&mut self, partial_text: Option<&str>) -> Result<()> {
+        let text = match partial_text.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(trimmed) => format!("{trimmed}\n\n{CANCELLED_NOTE}"),
+            None => CANCELLED_NOTE.to_string(),
+        };
         self.session.push(Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: CANCELLED_NOTE.to_string() }],
+            content: vec![ContentBlock::Text { text }],
         })
     }
 
@@ -1839,6 +1872,103 @@ mod tests {
         // Law 1 recorded the interrupted command's partial mutation.
         let last = agent.physics().snapshots().timeline().snapshots.last().unwrap().clone();
         assert!(last.diff.added.iter().any(|p| p.ends_with("started.txt")), "{:?}", last.diff);
+    }
+
+    #[test]
+    fn turn_cancelled_with_partial_drops_blank_text() {
+        let keep: anyhow::Error = TurnCancelled::with_partial("  partial reply \n").into();
+        assert!(is_turn_cancelled(&keep));
+        assert_eq!(keep.to_string(), "turn cancelled");
+        assert_eq!(TurnCancelled::cancelled_partial_text(&keep), Some("  partial reply \n"));
+        for blank in ["", "  \n\t "] {
+            let err: anyhow::Error = TurnCancelled::with_partial(blank).into();
+            assert!(is_turn_cancelled(&err));
+            assert_eq!(TurnCancelled::cancelled_partial_text(&err), None);
+        }
+        let plain: anyhow::Error = TurnCancelled::new().into();
+        assert_eq!(TurnCancelled::cancelled_partial_text(&plain), None);
+    }
+
+    #[tokio::test]
+    async fn record_cancelled_turn_keeps_partial_text_ahead_of_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, _seen) = scripted_agent(dir.path(), vec![]).await;
+        agent.record_cancelled_turn(Some("  Done: all green.\n")).unwrap();
+        agent.record_cancelled_turn(Some(" \n\t")).unwrap();
+        agent.record_cancelled_turn(Some("")).unwrap();
+        agent.record_cancelled_turn(None).unwrap();
+        let texts: Vec<_> = agent.session().messages().iter().map(|m| m.text_summary()).collect();
+        assert_eq!(
+            texts,
+            [
+                format!("Done: all green.\n\n{CANCELLED_NOTE}"),
+                CANCELLED_NOTE.to_string(),
+                CANCELLED_NOTE.to_string(),
+                CANCELLED_NOTE.to_string(),
+            ]
+        );
+        assert!(agent.session().messages().iter().all(|m| m.role == Role::Assistant));
+    }
+
+    /// Streams two text deltas, then hangs until the stream future is dropped.
+    struct HangingTextProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for HangingTextProvider {
+        fn model_name(&self) -> &str {
+            "hanging"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest<'_>,
+            tx: mpsc::UnboundedSender<StreamEvent>,
+        ) -> Result<()> {
+            let _ = tx.send(StreamEvent::TextDelta("All tests ".into()));
+            let _ = tx.send(StreamEvent::TextDelta("pass.".into()));
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_keeps_the_streamed_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "hang").unwrap();
+        let mut agent = Agent::new(workdir, Box::new(HangingTextProvider), session, physics);
+
+        let (ctx, crx) = watch::channel(false);
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = ctx.send(true);
+            ctx
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            agent.send_turn_cancellable("status?", tx, crx),
+        )
+        .await
+        .expect("cancel must end the hung stream")
+        .unwrap_err();
+        drop(canceller.await);
+        assert!(is_turn_cancelled(&err), "{err:#}");
+        assert_eq!(TurnCancelled::cancelled_partial_text(&err), Some("All tests pass."));
+
+        let mut streamed = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::TextDelta(d) = ev {
+                streamed.push_str(&d);
+            }
+        }
+        assert_eq!(streamed, "All tests pass.");
+
+        let msgs = agent.session().messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text_summary(), format!("All tests pass.\n\n{CANCELLED_NOTE}"));
     }
 
     #[tokio::test]

@@ -431,7 +431,7 @@ async fn run_turn(
     loop {
         let next = tokio::select! {
             line = stdout.next_line() => line,
-            _ = wait_cancelled(cancel) => return Err(TurnCancelled.into()),
+            _ = wait_cancelled(cancel) => return Err(TurnCancelled::with_partial(turn.text).into()),
         };
         let line = match next {
             Ok(Some(l)) => l,
@@ -601,7 +601,7 @@ impl ClaudeClient {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<ClaudeTurnResult> {
         if *cancel.borrow() {
-            return Err(TurnCancelled.into());
+            return Err(TurnCancelled::new().into());
         }
         if self.in_flight {
             self.shutdown();
