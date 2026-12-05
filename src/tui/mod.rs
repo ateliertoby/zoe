@@ -1630,8 +1630,20 @@ fn handle_key(
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 state.kill_to_start();
             }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.kill_to_end();
+            }
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 state.kill_word_back();
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+                state.move_word_left();
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
+                state.move_word_right();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
+                state.kill_word_forward();
             }
             KeyCode::Enter => {
                 if state.streaming {
@@ -1796,6 +1808,39 @@ fn handle_key(
                     }
                 }
             }
+            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
+                state.kill_to_start();
+            }
+            KeyCode::Backspace
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.kill_word_back();
+            }
+            KeyCode::Delete
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.kill_word_forward();
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::SUPER) => {
+                state.move_cursor_home();
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
+                state.move_cursor_end();
+            }
+            KeyCode::Left
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.move_word_left();
+            }
+            KeyCode::Right
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.move_word_right();
+            }
             KeyCode::Backspace => state.backspace(),
             KeyCode::Delete => state.delete_forward(),
             KeyCode::Left => state.move_cursor_left(),
@@ -1804,7 +1849,12 @@ fn handle_key(
             KeyCode::Down => state.move_cursor_down(),
             KeyCode::Home => state.move_cursor_home(),
             KeyCode::End => state.move_cursor_end(),
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                    && !(key.modifiers.contains(KeyModifiers::ALT) && c.is_ascii()) =>
+            {
                 state.insert_char(c);
             }
             _ => {}
@@ -1897,5 +1947,59 @@ mod tests {
         assert!(watch.has_changed(), "replaced binary should trigger");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option_word_shortcuts_do_not_insert_letters() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let mut all_expanded = false;
+
+        st.paste_text("hello world foo");
+        assert_eq!(st.cursor_byte, 15);
+
+        // macOS Option+Left (ESC b -> Alt+b) jumps left one word without inserting 'b'.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "hello world foo");
+        assert_eq!(&st.input[st.cursor_byte..], "foo");
+
+        // macOS Option+Right (ESC f -> Alt+f) jumps right one word without inserting 'f'.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "hello world foo");
+        assert_eq!(st.cursor_byte, 15);
+
+        // Option+Backspace (Alt+Backspace) deletes the previous word.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "hello world ");
+
+        // Unhandled Alt+x must not insert stray ASCII letters.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "hello world ");
     }
 }

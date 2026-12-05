@@ -842,40 +842,43 @@ impl AppState {
         }
     }
 
+    pub fn kill_to_end(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        let line_end = self.input[pos..]
+            .find('\n')
+            .map_or(self.input.len(), |rel| pos + rel);
+        if pos < line_end {
+            self.input.drain(pos..line_end);
+        }
+    }
+
+    pub fn move_word_left(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        self.cursor_byte = prev_word_boundary(&self.input, pos);
+    }
+
+    pub fn move_word_right(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        self.cursor_byte = next_word_boundary(&self.input, pos);
+    }
+
     pub fn kill_word_back(&mut self) {
         let pos = self.cursor_byte.min(self.input.len());
         if pos == 0 {
             return;
         }
-        let prefix = &self.input[..pos];
-        let mut cut = pos;
-        // Skip trailing whitespace (staying on the same line if possible).
-        let mut graphemes: Vec<(usize, &str)> = prefix.grapheme_indices(true).collect();
-        while let Some(&(idx, g)) = graphemes.last() {
-            if g == "\n" {
-                break;
-            }
-            if g.chars().all(|c| c.is_whitespace()) {
-                cut = idx;
-                graphemes.pop();
-            } else {
-                break;
-            }
-        }
-        // Delete word characters up to whitespace or newline.
-        while let Some(&(idx, g)) = graphemes.last() {
-            if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
-                break;
-            }
-            cut = idx;
-            graphemes.pop();
-        }
-        if cut == pos {
-            // Only a newline was right before the cursor; delete that single grapheme.
-            cut = prev_grapheme_boundary(&self.input, pos);
-        }
+        let cut = prev_word_boundary(&self.input, pos);
         self.input.drain(cut..pos);
         self.cursor_byte = cut;
+    }
+
+    pub fn kill_word_forward(&mut self) {
+        let pos = self.cursor_byte.min(self.input.len());
+        if pos >= self.input.len() {
+            return;
+        }
+        let end = next_word_boundary(&self.input, pos);
+        self.input.drain(pos..end);
     }
 
     pub fn move_cursor_up(&mut self) {
@@ -1192,6 +1195,76 @@ fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
         .grapheme_indices(true)
         .nth(1)
         .map_or(s.len(), |(rel, _)| idx + rel)
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let pos = idx.min(s.len());
+    if pos == 0 {
+        return 0;
+    }
+    let mut cut = pos;
+    let mut graphemes: Vec<(usize, &str)> = s[..pos].grapheme_indices(true).collect();
+    // Skip trailing non-newline whitespace.
+    while let Some(&(i, g)) = graphemes.last() {
+        if g == "\n" {
+            break;
+        }
+        if g.chars().all(|c| c.is_whitespace()) {
+            cut = i;
+            graphemes.pop();
+        } else {
+            break;
+        }
+    }
+    // Skip word characters up to whitespace or newline.
+    while let Some(&(i, g)) = graphemes.last() {
+        if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
+            break;
+        }
+        cut = i;
+        graphemes.pop();
+    }
+    if cut == pos {
+        // Only a newline sits immediately before the cursor; step past it.
+        prev_grapheme_boundary(s, pos)
+    } else {
+        cut
+    }
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let pos = idx.min(s.len());
+    if pos >= s.len() {
+        return s.len();
+    }
+    let mut end = pos;
+    let mut iter = s[pos..].grapheme_indices(true).peekable();
+    // Skip leading non-newline whitespace.
+    while let Some(&(rel, g)) = iter.peek() {
+        if g == "\n" {
+            break;
+        }
+        if g.chars().all(|c| c.is_whitespace()) {
+            end = pos + rel + g.len();
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    // Skip word characters up to whitespace or newline.
+    while let Some(&(rel, g)) = iter.peek() {
+        if g == "\n" || g.chars().all(|c| c.is_whitespace()) {
+            break;
+        }
+        end = pos + rel + g.len();
+        iter.next();
+    }
+    if end == pos {
+        // Only a newline sits immediately at the cursor; step past it.
+        next_grapheme_boundary(s, pos)
+    } else {
+        end
+    }
 }
 
 /// Rebuild display blocks from the persisted timeline (messages + context boundaries).
@@ -1804,6 +1877,44 @@ mod tests {
         st.selection_anchor = Some((0, 0));
         st.selection_head = Some((1, 4));
         assert_eq!(st.extract_selected_text().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn word_motion_and_deletion_work_across_words_and_lines() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.paste_text("alpha  beta\ngamma delta");
+        assert_eq!(st.cursor_byte, st.input.len());
+
+        // Move left by word across spaces and newline.
+        st.move_word_left();
+        assert_eq!(&st.input[st.cursor_byte..], "delta");
+        st.move_word_left();
+        assert_eq!(&st.input[st.cursor_byte..], "gamma delta");
+        st.move_word_left();
+        assert_eq!(&st.input[st.cursor_byte..], "\ngamma delta");
+        st.move_word_left();
+        assert_eq!(&st.input[st.cursor_byte..], "beta\ngamma delta");
+        st.move_word_left();
+        assert_eq!(st.cursor_byte, 0);
+
+        // Move right by word.
+        st.move_word_right();
+        assert_eq!(&st.input[..st.cursor_byte], "alpha");
+        st.move_word_right();
+        assert_eq!(&st.input[..st.cursor_byte], "alpha  beta");
+        st.move_word_right();
+        assert_eq!(&st.input[..st.cursor_byte], "alpha  beta\n");
+
+        // Forward word delete and backward word delete.
+        st.kill_word_forward();
+        assert_eq!(st.input, "alpha  beta\n delta");
+        st.move_cursor_end();
+        st.kill_word_back();
+        assert_eq!(st.input, "alpha  beta\n ");
+        st.kill_word_back();
+        assert_eq!(st.input, "alpha  beta\n");
+        st.kill_word_back();
+        assert_eq!(st.input, "alpha  beta");
     }
 }
 
