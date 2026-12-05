@@ -1895,6 +1895,38 @@ mod tests {
     }
 
     #[test]
+    fn hydrate_preserves_interleaved_external_turn_order_after_round_trip() {
+        let tool = |id: &str, is_error: bool| ContentBlock::AcpTool {
+            id: id.into(),
+            name: "execute".into(),
+            summary: format!("run {id}"),
+            input: String::new(),
+            output: "out".into(),
+            is_error,
+        };
+        let msg = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking { text: "plan".into(), signature: None },
+                tool("t1", false),
+                ContentBlock::Text { text: "first".into() },
+                tool("t2", true),
+                ContentBlock::Text { text: "second".into() },
+            ],
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let restored: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, msg);
+        let blocks = hydrate_timeline(&[TimelineEntry::Message(restored)]);
+        assert_eq!(blocks.len(), 5);
+        assert!(matches!(&blocks[0], Block::Thinking { text, .. } if text == "plan"));
+        assert!(matches!(&blocks[1], Block::Tool { id, is_error: false, .. } if id == "t1"));
+        assert!(matches!(&blocks[2], Block::Assistant { text } if text == "first"));
+        assert!(matches!(&blocks[3], Block::Tool { id, is_error: true, .. } if id == "t2"));
+        assert!(matches!(&blocks[4], Block::Assistant { text } if text == "second"));
+    }
+
+    #[test]
     fn hydrate_acp_tools_structured_and_legacy() {
         let structured = Message {
             role: Role::Assistant,

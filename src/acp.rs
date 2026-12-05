@@ -8,6 +8,7 @@ use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled}
 use crate::config::ResolvedModel;
 use crate::physics::PhysicsRuntime;
 use crate::provider::Usage;
+use crate::session::ContentBlock;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,8 @@ pub struct AcpTurnResult {
     pub context_size: Option<u64>,
     pub stop_reason: Option<String>,
     last_was_thought: bool,
+    /// Thinking / tool / text blocks in the exact order they streamed, for persistence.
+    content: Vec<ContentBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +66,97 @@ pub fn sanitize_summary(s: &str, max_chars: usize) -> String {
         Some((cut, _)) => format!("{}…", &collapsed[..cut]),
         None => collapsed,
     }
+}
+
+/// Append a thinking chunk, extending the trailing `Thinking` block when there is one.
+pub(crate) fn push_thinking_block(content: &mut Vec<ContentBlock>, t: &str) {
+    match content.last_mut() {
+        Some(ContentBlock::Thinking { text, .. }) => text.push_str(t),
+        _ => content.push(ContentBlock::Thinking {
+            text: t.to_string(),
+            signature: None,
+        }),
+    }
+}
+
+/// Append a text chunk, extending the trailing `Text` block when there is one.
+pub(crate) fn push_text_block(content: &mut Vec<ContentBlock>, t: &str) {
+    match content.last_mut() {
+        Some(ContentBlock::Text { text }) => text.push_str(t),
+        _ => content.push(ContentBlock::Text { text: t.to_string() }),
+    }
+}
+
+/// Record a new external tool call at its chronological position.
+pub(crate) fn push_tool_block(content: &mut Vec<ContentBlock>, call: &AcpToolCall) {
+    content.push(ContentBlock::AcpTool {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        summary: sanitize_summary(&call.title, 120),
+        input: call.input.clone(),
+        output: String::new(),
+        is_error: false,
+    });
+}
+
+/// Refresh the recorded `AcpTool` block for `call` in place (title, output, failure).
+pub(crate) fn update_tool_block(content: &mut [ContentBlock], call: &AcpToolCall) {
+    for b in content.iter_mut() {
+        if let ContentBlock::AcpTool {
+            id,
+            summary,
+            output,
+            is_error,
+            ..
+        } = b
+        {
+            if *id == call.id {
+                *summary = sanitize_summary(&call.title, 120);
+                output.clone_from(&call.output);
+                *is_error = call.status == "failed";
+                return;
+            }
+        }
+    }
+}
+
+/// Finalize chronological turn blocks for the session log: trim thinking/text, drop the
+/// ones left empty, and merge same-kind neighbours that only whitespace used to separate.
+pub(crate) fn finalize_content_blocks(content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    let mut out: Vec<ContentBlock> = Vec::with_capacity(content.len());
+    for b in content {
+        match b {
+            ContentBlock::Thinking { text, signature } => {
+                let t = text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(ContentBlock::Thinking { text: prev, .. }) = out.last_mut() {
+                    prev.push_str("\n\n");
+                    prev.push_str(t);
+                } else {
+                    out.push(ContentBlock::Thinking {
+                        text: t.to_string(),
+                        signature,
+                    });
+                }
+            }
+            ContentBlock::Text { text } => {
+                let t = text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(ContentBlock::Text { text: prev }) = out.last_mut() {
+                    prev.push_str("\n\n");
+                    prev.push_str(t);
+                } else {
+                    out.push(ContentBlock::Text { text: t.to_string() });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub(crate) fn format_tool_input(raw: &Value) -> String {
@@ -92,6 +186,11 @@ impl AcpTurnResult {
         out
     }
 
+    /// The turn's thinking, tool calls, and text in their exact streamed order.
+    pub fn into_content_blocks(self) -> Vec<ContentBlock> {
+        finalize_content_blocks(self.content)
+    }
+
     /// Fold one `session/update` payload into the turn and forward it as `AgentEvent`s.
     fn apply(&mut self, update: &Value, events: &UnboundedSender<AgentEvent>) {
         let text = || update["content"]["text"].as_str().map(str::to_string);
@@ -106,6 +205,7 @@ impl AcpTurnResult {
                     }
                     self.thinking.push_str(&t);
                     self.last_was_thought = true;
+                    push_thinking_block(&mut self.content, &t);
                     let _ = events.send(AgentEvent::ThinkingDelta(t));
                 }
             }
@@ -113,6 +213,7 @@ impl AcpTurnResult {
                 if let Some(t) = text() {
                     self.last_was_thought = false;
                     self.text.push_str(&t);
+                    push_text_block(&mut self.content, &t);
                     let _ = events.send(AgentEvent::TextDelta(t));
                 }
             }
@@ -134,6 +235,7 @@ impl AcpTurnResult {
                             input: format_tool_input(&raw_input),
                             output: String::new(),
                         });
+                        push_tool_block(&mut self.content, &self.tool_calls[self.tool_calls.len() - 1]);
                         let _ = events.send(AgentEvent::ToolStart {
                             id: id.clone(),
                             name: name.to_string(),
@@ -147,6 +249,7 @@ impl AcpTurnResult {
                 if kind == "tool_call_update" {
                     if let Some(t) = update["title"].as_str() {
                         call.title = t.to_string();
+                        update_tool_block(&mut self.content, call);
                     }
                 }
                 let done = matches!(call.status.as_str(), "completed" | "failed");
@@ -156,6 +259,7 @@ impl AcpTurnResult {
                 if !done && matches!(call.status.as_str(), "completed" | "failed") {
                     let out = tool_output(update, &call.status);
                     call.output = out.clone();
+                    update_tool_block(&mut self.content, call);
                     let _ = events.send(AgentEvent::ToolDone {
                         id,
                         name: call.name.clone(),
@@ -828,6 +932,67 @@ pub(crate) mod tests {
             "rules\n\n---\n\nhandoff\n\n---\n\nhi"
         );
         assert_eq!(compose_prompt(Some(""), Some("h"), "hi"), "h\n\n---\n\nhi");
+    }
+
+    #[test]
+    fn content_blocks_keep_chronological_order_and_update_tools_in_place() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut turn = AcpTurnResult::default();
+        for u in [
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"text": "plan "}}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"text": "it"}}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "execute", "title": "ls", "rawInput": {"cmd": "ls"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "  \n"}}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "title": "ls -la\n src"}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "Listed. "}}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "b", "kind": "edit", "title": "edit x"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "rawOutput": "a.rs"}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"text": "   "}}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "failed", "rawOutput": "denied"}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"text": "retry?"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "Done.\n"}}),
+        ] {
+            turn.apply(&u, &tx);
+        }
+        // Legacy flattened fields are unchanged.
+        assert_eq!(turn.tool_calls.len(), 2);
+        assert_eq!(turn.text, "  \nListed. Done.\n");
+        assert!(turn.transcript().contains("[ACP tool calls]"));
+
+        let blocks = turn.into_content_blocks();
+        let tool = |id: &str, name: &str, summary: &str, input: &str, output: &str, is_error: bool| {
+            ContentBlock::AcpTool {
+                id: id.into(),
+                name: name.into(),
+                summary: summary.into(),
+                input: input.into(),
+                output: output.into(),
+                is_error,
+            }
+        };
+        assert_eq!(
+            blocks,
+            vec![
+                ContentBlock::Thinking { text: "plan it".into(), signature: None },
+                tool("a", "execute", "ls -la src", &format_tool_input(&json!({"cmd": "ls"})), "a.rs", false),
+                ContentBlock::Text { text: "Listed.".into() },
+                tool("b", "edit", "edit x", "", "denied", true),
+                ContentBlock::Thinking { text: "retry?".into(), signature: None },
+                ContentBlock::Text { text: "Done.".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn finalize_drops_blank_blocks_and_merges_exposed_neighbours() {
+        let blocks = finalize_content_blocks(vec![
+            ContentBlock::Text { text: " a ".into() },
+            ContentBlock::Thinking { text: " \n".into(), signature: None },
+            ContentBlock::Text { text: "b".into() },
+            ContentBlock::Text { text: "\t".into() },
+        ]);
+        assert_eq!(blocks, vec![ContentBlock::Text { text: "a\n\nb".into() }]);
+        assert!(finalize_content_blocks(vec![ContentBlock::Text { text: "  ".into() }]).is_empty());
     }
 
     #[test]

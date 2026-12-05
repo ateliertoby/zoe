@@ -1,4 +1,4 @@
-use crate::acp::{AcpClient, AcpToolCall};
+use crate::acp::AcpClient;
 use crate::claude::ClaudeClient;
 use crate::config::{ProviderKind, ResolvedModel};
 use crate::physics::PhysicsRuntime;
@@ -1041,7 +1041,7 @@ impl Agent {
         };
 
         let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
-        self.finish_external_turn(&turn.thinking, &turn.tool_calls, &turn.text, used, &events)
+        self.finish_external_turn(turn.into_content_blocks(), used, &events)
             .await
     }
 
@@ -1123,44 +1123,18 @@ impl Agent {
         };
 
         let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
-        self.finish_external_turn(&turn.thinking, &turn.tool_calls, &turn.text, used, &events)
+        self.finish_external_turn(turn.into_content_blocks(), used, &events)
             .await
     }
 
-    /// Persist an external agent turn (thinking, tool calls, text), track the context fill,
-    /// and auto-compact when over the soft threshold.
+    /// Persist an external agent turn (thinking, tool calls, and text in streamed order),
+    /// track the context fill, and auto-compact when over the soft threshold.
     async fn finish_external_turn(
         &mut self,
-        thinking: &str,
-        tool_calls: &[AcpToolCall],
-        text: &str,
+        blocks: Vec<ContentBlock>,
         context_used: Option<u64>,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
-        let mut blocks = Vec::new();
-        let thinking = thinking.trim();
-        if !thinking.is_empty() {
-            blocks.push(ContentBlock::Thinking {
-                text: thinking.to_string(),
-                signature: None,
-            });
-        }
-        for t in tool_calls {
-            blocks.push(ContentBlock::AcpTool {
-                id: t.id.clone(),
-                name: t.name.clone(),
-                summary: crate::acp::sanitize_summary(&t.title, 120),
-                input: t.input.clone(),
-                output: t.output.clone(),
-                is_error: t.status == "failed",
-            });
-        }
-        let text = text.trim();
-        if !text.is_empty() {
-            blocks.push(ContentBlock::Text {
-                text: text.to_string(),
-            });
-        }
         if !blocks.is_empty() {
             self.session.push(Message {
                 role: Role::Assistant,
@@ -2329,16 +2303,19 @@ mod tests {
         let ctx = agent.session().context_messages();
         assert_eq!(ctx.len(), 3);
         assert_eq!(ctx[1].text_summary(), "build it");
-        assert_eq!(ctx[2].text_summary(), "Hello world");
-        assert!(ctx[2].content.iter().any(|b| matches!(
-            b,
-            ContentBlock::Thinking { text, signature: None } if text == "hmm"
-        )));
-        assert!(ctx[2].content.iter().any(|b| matches!(
-            b,
+        // Blocks keep their live streamed order: text before the tools stays before them.
+        assert_eq!(ctx[2].text_summary(), "Hello\nworld");
+        let c = &ctx[2].content;
+        assert_eq!(c.len(), 5, "{c:?}");
+        assert!(matches!(&c[0], ContentBlock::Thinking { text, signature: None } if text == "hmm"));
+        assert!(matches!(&c[1], ContentBlock::Text { text } if text == "Hello"));
+        assert!(matches!(
+            &c[2],
             ContentBlock::AcpTool { name, summary, is_error: false, .. }
             if name == "execute" && summary == "Run ls"
-        )));
+        ));
+        assert!(matches!(&c[3], ContentBlock::AcpTool { summary, is_error: true, .. } if summary == "Edit b.rs"));
+        assert!(matches!(&c[4], ContentBlock::Text { text } if text == "world"));
 
         let prompt_text = |n: usize| {
             let prompts: Vec<Value> = crate::acp::tests::logged(&log)

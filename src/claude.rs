@@ -6,7 +6,11 @@
 //! turn in `Agent`). `run_oneshot` serves `zoe delegate`, which is typically already running
 //! inside a zoe sandbox and therefore spawns `claude` directly.
 
-use crate::acp::{AcpToolCall, compose_prompt, format_tool_input, sanitize_summary};
+use crate::acp::{
+    AcpToolCall, compose_prompt, finalize_content_blocks, format_tool_input, push_text_block, push_thinking_block,
+    push_tool_block, sanitize_summary, update_tool_block,
+};
+use crate::session::ContentBlock;
 use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled};
 use crate::config::{CLAUDE_COMMAND, ResolvedModel};
 use crate::physics::PhysicsRuntime;
@@ -135,6 +139,8 @@ pub struct ClaudeTurnResult {
     last_was_thought: bool,
     blocks: HashMap<u64, StreamBlock>,
     emitted: HashSet<String>,
+    /// Thinking / tool / text blocks in the exact order they streamed, for persistence.
+    content: Vec<ContentBlock>,
 }
 
 impl ClaudeTurnResult {
@@ -158,6 +164,11 @@ impl ClaudeTurnResult {
             }
         }
         out
+    }
+
+    /// The turn's thinking, tool calls, and text in their exact streamed order.
+    pub fn into_content_blocks(self) -> Vec<ContentBlock> {
+        finalize_content_blocks(self.content)
     }
 
     /// Fold one stdout NDJSON message into the turn, forwarding `AgentEvent`s. Returns
@@ -235,6 +246,7 @@ impl ClaudeTurnResult {
                             }
                             self.thinking.push_str(t);
                             self.last_was_thought = true;
+                            push_thinking_block(&mut self.content, t);
                             let _ = events.send(AgentEvent::ThinkingDelta(t.to_string()));
                         }
                     }
@@ -242,6 +254,7 @@ impl ClaudeTurnResult {
                         if let Some(t) = d["text"].as_str().filter(|t| !t.is_empty()) {
                             self.last_was_thought = false;
                             self.text.push_str(t);
+                            push_text_block(&mut self.content, t);
                             let _ = events.send(AgentEvent::TextDelta(t.to_string()));
                         }
                     }
@@ -284,6 +297,7 @@ impl ClaudeTurnResult {
             input: format_tool_input(&input),
             output: String::new(),
         });
+        push_tool_block(&mut self.content, &self.tool_calls[self.tool_calls.len() - 1]);
         let _ = events.send(AgentEvent::ToolStart {
             id: id.to_string(),
             name: name.to_string(),
@@ -302,6 +316,7 @@ impl ClaudeTurnResult {
         call.status = if is_error { "failed" } else { "completed" }.into();
         let out = tool_result_text(&block["content"]);
         call.output = if out.trim().is_empty() { call.status.clone() } else { out };
+        update_tool_block(&mut self.content, call);
         let _ = events.send(AgentEvent::ToolDone {
             id: id.to_string(),
             name: call.name.clone(),
@@ -319,6 +334,7 @@ impl ClaudeTurnResult {
         if self.text.trim().is_empty() {
             if let Some(r) = self.result_text.as_deref().filter(|s| !s.trim().is_empty()) {
                 self.text = r.to_string();
+                push_text_block(&mut self.content, r);
             }
         }
         if let Some(size) = msg["modelUsage"]
@@ -696,6 +712,58 @@ pub(crate) mod tests {
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         let v: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v, json!({"type": "user", "message": {"role": "user", "content": "hi \"x\"\nnext"}}));
+    }
+
+    #[test]
+    fn content_blocks_keep_chronological_order_and_result_fallback() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut turn = ClaudeTurnResult::default();
+        let msgs = [
+            se(json!({"type": "message_start", "message": {"usage": {}}})),
+            se(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "think"}})),
+            se(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Checking. "}})),
+            se(json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}})),
+            se(json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"ls\"}"}})),
+            se(json!({"type": "content_block_stop", "index": 2})),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a.rs", "is_error": true}]}}),
+            se(json!({"type": "message_start", "message": {"usage": {}}})),
+            se(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "All good."}})),
+            json!({"type": "result", "subtype": "success", "result": "All good."}),
+        ];
+        assert!(feed(&mut turn, &msgs, &tx).unwrap().is_ok());
+        assert_eq!(turn.text, "Checking. All good.");
+        assert_eq!(
+            turn.into_content_blocks(),
+            vec![
+                ContentBlock::Thinking { text: "think".into(), signature: None },
+                ContentBlock::Text { text: "Checking.".into() },
+                ContentBlock::AcpTool {
+                    id: "t1".into(),
+                    name: "Bash".into(),
+                    summary: "Bash: ls".into(),
+                    input: format_tool_input(&json!({"command": "ls"})),
+                    output: "a.rs".into(),
+                    is_error: true,
+                },
+                ContentBlock::Text { text: "All good.".into() },
+            ]
+        );
+
+        // No streamed text: the `result` text becomes the trailing Text block.
+        let mut turn = ClaudeTurnResult::default();
+        let msgs = [
+            se(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}})),
+            json!({"type": "result", "subtype": "success", "result": "final"}),
+        ];
+        assert!(feed(&mut turn, &msgs, &tx).unwrap().is_ok());
+        assert_eq!(
+            turn.into_content_blocks(),
+            vec![
+                ContentBlock::Thinking { text: "hmm".into(), signature: None },
+                ContentBlock::Text { text: "final".into() },
+            ]
+        );
     }
 
     #[test]
