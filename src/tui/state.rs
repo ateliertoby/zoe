@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 pub enum Block {
     User {
         text: String,
-        /// Unix seconds when the prompt was sent (`None` for hydrated history).
+        /// Unix seconds when the prompt was sent (`None` if the log has no timestamp).
         sent_at: Option<u64>,
     },
     Thinking {
@@ -302,7 +302,7 @@ pub const LOAD_EARLIER_BATCH: usize = 120;
 /// assistant message whose tool call it answers.
 fn safe_split(timeline: &[TimelineEntry], mut start: usize) -> usize {
     let tool_results_only = |e: &TimelineEntry| {
-        matches!(e, TimelineEntry::Message(m) if m.role == Role::User
+        matches!(e, TimelineEntry::Message { message: m, .. } if m.role == Role::User
             && !m.content.is_empty()
             && m.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. })))
     };
@@ -796,6 +796,22 @@ impl AppState {
             (true, None) => self.splice_front(1, Vec::new()),
             (false, None) => {}
         }
+    }
+
+    /// Number of `Block::User` turns still in `deferred_timeline` (not yet hydrated), so
+    /// turn numbers in the visible window stay absolute. Mirrors `hydrate_message`.
+    pub fn turn_offset(&self) -> usize {
+        self.deferred_timeline
+            .iter()
+            .filter_map(|e| match e {
+                TimelineEntry::Message { message, .. } if message.role == Role::User => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::Text { text } if !text.is_empty()))
+            .count()
     }
 
     /// Hydrate the next `LOAD_EARLIER_BATCH` older timeline entries in front of the current
@@ -1552,8 +1568,8 @@ impl AppState {
         let Some(row) = layout.visible_rows.get(rel_row) else {
             return false;
         };
-        // Input text starts after the 2-col margin and the `❯ ` marker.
-        let inner_col = col.saturating_sub(4);
+        // Input text starts after the left margin and the `❯ ` marker.
+        let inner_col = col.saturating_sub((super::render::LEFT + super::render::INDENT) as u16);
         self.cursor_byte = byte_offset_for_col(&self.input, row, inner_col);
         self.focus = FocusMode::Input;
         true
@@ -2046,7 +2062,10 @@ pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
     let mut blocks = Vec::new();
     for entry in timeline {
         match entry {
-            TimelineEntry::Message(msg) => hydrate_message(msg, &mut blocks),
+            TimelineEntry::Message {
+                message,
+                ts_unix_ms,
+            } => hydrate_message(message, *ts_unix_ms, &mut blocks),
             TimelineEntry::Boundary { kind, summary } => {
                 blocks.push(Block::divider(*kind, summary.clone()))
             }
@@ -2055,7 +2074,7 @@ pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
     blocks
 }
 
-fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
+fn hydrate_message(msg: &Message, ts_unix_ms: Option<u64>, blocks: &mut Vec<Block>) {
     match msg.role {
         Role::User => {
             for b in &msg.content {
@@ -2063,7 +2082,7 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                     ContentBlock::Text { text } if !text.is_empty() => {
                         blocks.push(Block::User {
                             text: text.clone(),
-                            sent_at: None,
+                            sent_at: ts_unix_ms.filter(|&ms| ms > 0).map(|ms| ms / 1000),
                         });
                     }
                     ContentBlock::ToolResult {
@@ -2670,9 +2689,9 @@ mod tests {
     #[test]
     fn hydrate_timeline_renders_boundaries_as_dividers() {
         let tl = vec![
-            TimelineEntry::Message(Message::user_text("hi")),
+            TimelineEntry::from(Message::user_text("hi")),
             TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None },
-            TimelineEntry::Message(Message::user_text("again")),
+            TimelineEntry::from(Message::user_text("again")),
             TimelineEntry::Boundary {
                 kind: BoundaryKind::Compact,
                 summary: Some("## Current Goal\nship".into()),
@@ -2706,9 +2725,9 @@ mod tests {
     fn clear_with_brief_hydrates_foldable_and_blank_stays_plain() {
         let brief = "## Current Goal & Why\nship".to_string();
         let tl = vec![
-            TimelineEntry::Message(Message::user_text("hi")),
+            TimelineEntry::from(Message::user_text("hi")),
             TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some(brief.clone()) },
-            TimelineEntry::Message(Message::user_text("again")),
+            TimelineEntry::from(Message::user_text("again")),
             TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: None },
         ];
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &tl);
@@ -2785,7 +2804,7 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         let restored: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, msg);
-        let blocks = hydrate_timeline(&[TimelineEntry::Message(restored)]);
+        let blocks = hydrate_timeline(&[TimelineEntry::from(restored)]);
         assert_eq!(blocks.len(), 5);
         assert!(matches!(&blocks[0], Block::Thinking { text, .. } if text == "plan"));
         assert!(matches!(&blocks[1], Block::Tool { id, is_error: false, .. } if id == "t1"));
@@ -2812,7 +2831,7 @@ mod tests {
                 ContentBlock::Text { text: "Done.".into() },
             ],
         };
-        let blocks = hydrate_timeline(&[TimelineEntry::Message(structured)]);
+        let blocks = hydrate_timeline(&[TimelineEntry::from(structured)]);
         assert_eq!(blocks.len(), 2);
         assert!(matches!(
             &blocks[0],
@@ -2827,7 +2846,7 @@ mod tests {
                 text: "All fixed.\n\n[ACP tool calls]\n- git status (completed)\n- git commit -m \"title\n\nbody line\" (failed)".into(),
             }],
         };
-        let blocks = hydrate_timeline(&[TimelineEntry::Message(legacy)]);
+        let blocks = hydrate_timeline(&[TimelineEntry::from(legacy)]);
         assert_eq!(blocks.len(), 3);
         assert!(matches!(
             &blocks[0],
@@ -3016,7 +3035,7 @@ mod tests {
     }
 
     fn assistant(content: Vec<ContentBlock>) -> TimelineEntry {
-        TimelineEntry::Message(Message {
+        TimelineEntry::from(Message {
             role: Role::Assistant,
             content,
         })
@@ -3079,7 +3098,7 @@ mod tests {
         let out_ref = crate::session::append_blob(&blobs, &output).unwrap();
         let res_ref = crate::session::append_blob(&blobs, &result).unwrap();
         let tl = vec![
-            TimelineEntry::Message(Message::user_text("go")),
+            TimelineEntry::from(Message::user_text("go")),
             assistant(vec![
                 ContentBlock::AcpTool {
                     id: "a1".into(),
@@ -3098,7 +3117,7 @@ mod tests {
                     extra_content: None,
                 },
             ]),
-            TimelineEntry::Message(Message {
+            TimelineEntry::from(Message {
                 role: Role::User,
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "t1".into(),
@@ -3221,19 +3240,8 @@ mod tests {
         assert_eq!(st.selected_block, Some(35));
         assert_eq!(format!("{:?}", st.blocks[35]), sel_text);
         let rows_after = draw_rows(&mut st, 60, 12);
-        // Turn numbers legitimately shift once earlier turns are prepended.
-        let norm = |rows: &[String]| -> Vec<String> {
-            rows.iter()
-                .map(|r| {
-                    if r.trim_start().starts_with('─') && r.contains(" turn ") {
-                        "<turn rule>".to_string()
-                    } else {
-                        r.clone()
-                    }
-                })
-                .collect()
-        };
-        assert_eq!(norm(&rows_after[1..12]), norm(&rows_before[1..12]), "view does not jump");
+        // Turn numbers are absolute, so prepending earlier turns leaves the view unchanged.
+        assert_eq!(rows_after[1..12], rows_before[1..12], "view does not jump");
 
         // Batch 2 crosses into the parent session; the chain ends there.
         st.scroll_mode = ScrollMode::AnchorTurn { anchor_block: 40 };
@@ -3248,6 +3256,81 @@ mod tests {
         assert_eq!(st.selected_block, Some(94));
         assert_eq!(st.deferred_owner, parent_id);
         assert_eq!(st.load_earlier_history(), 0, "nothing left to load");
+    }
+
+    #[test]
+    fn resumed_prompts_keep_their_sent_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = crate::session::Session::create(&dir, tmp.path(), "m").unwrap();
+        s.push(Message::user_text("first")).unwrap();
+        s.push(Message::user_text("second")).unwrap();
+        s.push(Message::user_text("dropped")).unwrap();
+        s.rewind(2, 0).unwrap();
+
+        let reopened = crate::session::Session::open(s.path()).unwrap();
+        let tl = reopened.timeline();
+        assert_eq!(tl, s.timeline(), "timestamps survive the round-trip");
+        let ts: Vec<u64> = tl
+            .iter()
+            .map(|e| match e {
+                TimelineEntry::Message { ts_unix_ms: Some(ms), .. } => *ms,
+                other => panic!("expected a timestamped message, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ts.len(), 2, "rewind keeps timestamps in lockstep");
+        assert!(ts[0] > 0 && ts[0] <= ts[1]);
+
+        let blocks = hydrate_timeline(&tl);
+        assert!(matches!(&blocks[0], Block::User { text, sent_at: Some(t) } if text == "first" && *t == ts[0] / 1000));
+        assert!(matches!(&blocks[1], Block::User { text, sent_at: Some(t) } if text == "second" && *t == ts[1] / 1000));
+
+        // Messages without a recorded (or with a zero) timestamp hydrate without a time.
+        let blocks = hydrate_timeline(&[
+            TimelineEntry::from(Message::user_text("a")),
+            TimelineEntry::Message { message: Message::user_text("b"), ts_unix_ms: Some(0) },
+        ]);
+        assert!(blocks.iter().all(|b| matches!(b, Block::User { sent_at: None, .. })));
+    }
+
+    #[test]
+    fn turn_numbers_stay_absolute_across_windowed_hydration() {
+        let turns = 100;
+        let mut tl = Vec::new();
+        for i in 1..=turns {
+            tl.push(TimelineEntry::from(Message::user_text(format!("q{i}"))));
+            tl.push(assistant(vec![ContentBlock::Text { text: format!("a{i}") }]));
+        }
+        // A tool-result-only user message is not a turn.
+        tl.insert(
+            1,
+            TimelineEntry::from(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "x".into(),
+                    name: "Bash".into(),
+                    content: "out".into(),
+                    is_error: false,
+                    snapshot_step: None,
+                    content_blob: None,
+                }],
+            }),
+        );
+        assert!(tl.len() > INITIAL_HYDRATE_ENTRIES);
+
+        let mut st = AppState::new("m".into(), "sid".into(), "/w".into(), 0, false, &tl);
+        let hydrated = st.blocks.iter().filter(|b| matches!(b, Block::User { .. })).count();
+        assert_eq!(st.turn_offset() + hydrated, turns);
+        assert!(st.turn_offset() > 0);
+        let rows = draw_rows(&mut st, 60, 12);
+        assert!(rows.iter().any(|r| r.contains(&format!(" turn {turns} "))), "{rows:#?}");
+
+        st.load_earlier_history();
+        assert!(st.deferred_timeline.is_empty());
+        assert_eq!(st.turn_offset(), 0);
+        st.scroll_mode = ScrollMode::Bottom;
+        let rows = draw_rows(&mut st, 60, 12);
+        assert!(rows.iter().any(|r| r.contains(&format!(" turn {turns} "))), "{rows:#?}");
     }
 }
 

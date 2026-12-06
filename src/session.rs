@@ -171,11 +171,25 @@ pub enum BoundaryKind {
 /// One item of the continuous, human-visible session timeline (messages + context boundaries).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineEntry {
-    Message(Message),
+    /// `ts_unix_ms` is the on-disk append time (`None` for in-memory-only messages).
+    Message {
+        message: Message,
+        ts_unix_ms: Option<u64>,
+    },
     Boundary {
         kind: BoundaryKind,
         summary: Option<String>,
     },
+}
+
+impl From<Message> for TimelineEntry {
+    /// A message with no recorded timestamp (in-memory only).
+    fn from(message: Message) -> Self {
+        Self::Message {
+            message,
+            ts_unix_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,6 +273,8 @@ pub struct Session {
     id: String,
     path: PathBuf,
     messages: Vec<Message>,
+    /// Append time of each entry in `messages`, kept in lockstep with it.
+    message_timestamps: Vec<Option<u64>>,
     boundaries: Vec<Boundary>,
     last_model: Option<SessionModelState>,
     workdir: PathBuf,
@@ -290,6 +306,7 @@ impl Session {
             id: id.clone(),
             path,
             messages: Vec::new(),
+            message_timestamps: Vec::new(),
             boundaries: Vec::new(),
             last_model,
             workdir: workdir.to_path_buf(),
@@ -315,6 +332,7 @@ impl Session {
             id: format!("ephemeral-{now}-{}", std::process::id()),
             path: PathBuf::new(),
             messages: Vec::new(),
+            message_timestamps: Vec::new(),
             boundaries: Vec::new(),
             last_model: Some(SessionModelState {
                 profile: None,
@@ -337,6 +355,7 @@ impl Session {
             .to_string_lossy()
             .into_owned();
         let mut messages = Vec::new();
+        let mut message_timestamps = Vec::new();
         let mut boundaries = Vec::new();
         let mut last_model = None;
         let mut workdir = PathBuf::new();
@@ -384,9 +403,16 @@ impl Session {
                         reasoning_effort,
                     });
                 }
-                SessionEntry::Message { message, .. } => messages.push(message),
+                SessionEntry::Message {
+                    ts_unix_ms,
+                    message,
+                } => {
+                    messages.push(message);
+                    message_timestamps.push(Some(ts_unix_ms));
+                }
                 SessionEntry::Rewind { keep_messages, .. } => {
                     messages.truncate(keep_messages);
+                    message_timestamps.truncate(keep_messages);
                     truncate_boundaries(&mut boundaries, keep_messages);
                 }
                 SessionEntry::ContextBoundary {
@@ -417,6 +443,7 @@ impl Session {
             id,
             path,
             messages,
+            message_timestamps,
             boundaries,
             last_model,
             workdir,
@@ -641,7 +668,10 @@ impl Session {
                     summary: b.summary.clone(),
                 });
             }
-            out.push(TimelineEntry::Message(m.clone()));
+            out.push(TimelineEntry::Message {
+                message: m.clone(),
+                ts_unix_ms: self.message_timestamps.get(i).copied().flatten(),
+            });
         }
         for b in bi {
             out.push(TimelineEntry::Boundary {
@@ -781,6 +811,7 @@ impl Session {
         self.path = new_path;
         self.parent_session_id = Some(old_id);
         self.messages.clear();
+        self.message_timestamps.clear();
         self.boundaries = vec![Boundary { at: 0, kind, summary }];
         Ok(Some(self.id.clone()))
     }
@@ -790,6 +821,7 @@ impl Session {
     pub fn push(&mut self, mut message: Message) -> Result<()> {
         let Some(dir) = self.sessions_dir() else {
             self.messages.push(message);
+            self.message_timestamps.push(None);
             return Ok(());
         };
         let blobs = is_safe_session_id(&self.id).then(|| blobs_path_for(dir, &self.id));
@@ -836,11 +868,13 @@ impl Session {
                 }
             }
         }
+        let ts_unix_ms = now_unix_ms();
         self.append_entry(&SessionEntry::Message {
-            ts_unix_ms: now_unix_ms(),
+            ts_unix_ms,
             message: disk,
         })?;
         self.messages.push(message);
+        self.message_timestamps.push(Some(ts_unix_ms));
         Ok(())
     }
 
@@ -852,6 +886,7 @@ impl Session {
             snapshot_step,
         })?;
         self.messages.truncate(keep);
+        self.message_timestamps.truncate(keep);
         truncate_boundaries(&mut self.boundaries, keep);
         Ok(())
     }

@@ -124,7 +124,7 @@ pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
                 last_header = None;
                 continue;
             }
-            TimelineEntry::Message(m) => m,
+            TimelineEntry::Message { message: m, .. } => m,
         };
         let mut body = String::new();
         match m.role {
@@ -309,7 +309,7 @@ pub fn extract_recent_tail(timeline: &[TimelineEntry], max_turns: usize, max_cha
         })
         .map_or(0, |i| i + 1);
     let messages = timeline[start..].iter().filter_map(|e| match e {
-        TimelineEntry::Message(m) => Some(m),
+        TimelineEntry::Message { message: m, .. } => Some(m),
         TimelineEntry::Boundary { .. } => None,
     });
     let mut turns: Vec<Turn> = Vec::new();
@@ -695,17 +695,17 @@ mod tests {
     #[test]
     fn history_markdown_keeps_text_and_tool_summaries_and_boundaries() {
         let tl = vec![
-            TimelineEntry::Message(Message::user_text("fix the parser\nkeep it fast")),
-            TimelineEntry::Message(assistant(vec![
+            TimelineEntry::from(Message::user_text("fix the parser\nkeep it fast")),
+            TimelineEntry::from(assistant(vec![
                 thinking("secret thoughts"),
                 text("Running tests."),
                 tool_use("t1", "cargo test"),
             ])),
-            TimelineEntry::Message(tool_result("t1", "BUILD LOG line 1\nline 2")),
-            TimelineEntry::Message(assistant(vec![text("All green.")])),
+            TimelineEntry::from(tool_result("t1", "BUILD LOG line 1\nline 2")),
+            TimelineEntry::from(assistant(vec![text("All green.")])),
             TimelineEntry::Boundary { kind: BoundaryKind::Clear, summary: Some("brief body".into()) },
-            TimelineEntry::Message(Message::user_text("next: docs")),
-            TimelineEntry::Message(assistant(vec![text("Done.")])),
+            TimelineEntry::from(Message::user_text("next: docs")),
+            TimelineEntry::from(assistant(vec![text("Done.")])),
             TimelineEntry::Boundary { kind: BoundaryKind::Compact, summary: Some("sum".into()) },
         ];
         let md = render_history_markdown(&tl);
@@ -731,8 +731,8 @@ mod tests {
         let multi_cmd = "git commit -m 'fix(brief): keep full commands'\n\necho '```nested```'";
         let acp_cmd = "curl -fsSL https://api.github.com/repos/example/zoe/releases/tags/v0.3.0 | python3 -c \"import sys,json; print(json.load(sys.stdin)['tag_name'])\"";
         let tl = vec![
-            TimelineEntry::Message(Message::user_text("run diagnostics")),
-            TimelineEntry::Message(assistant(vec![
+            TimelineEntry::from(Message::user_text("run diagnostics")),
+            TimelineEntry::from(assistant(vec![
                 tool_use("t1", long_cmd),
                 tool_use("t2", multi_cmd),
                 ContentBlock::ToolUse {
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn write_history_atomic_writes_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let tl = vec![TimelineEntry::Message(Message::user_text("hello"))];
+        let tl = vec![TimelineEntry::from(Message::user_text("hello"))];
         write_history_atomic(dir.path(), &tl).unwrap();
         let got = fs::read_to_string(history_path(dir.path())).unwrap();
         assert_eq!(got, render_history_markdown(&tl));
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn write_history_atomic_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let tl = vec![TimelineEntry::Message(Message::user_text("hello"))];
+        let tl = vec![TimelineEntry::from(Message::user_text("hello"))];
         let secret = dir.path().join("secret.key");
         fs::write(&secret, "sk-secret").unwrap();
 
@@ -802,7 +802,7 @@ mod tests {
     }
 
     fn tl(msgs: Vec<Message>) -> Vec<TimelineEntry> {
-        msgs.into_iter().map(TimelineEntry::Message).collect()
+        msgs.into_iter().map(TimelineEntry::from).collect()
     }
 
     fn exchange(i: usize) -> Vec<TimelineEntry> {
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn recent_tail_crosses_seamless_boundaries_but_stops_at_blank_clear() {
-        let handoff = |s: &str| TimelineEntry::Message(Message::user_text(format!(
+        let handoff = |s: &str| TimelineEntry::from(Message::user_text(format!(
             "{}\n{s}",
             crate::session::CLEAR_BRIEF_HEADER
         )));

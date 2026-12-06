@@ -49,7 +49,7 @@ fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut App
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
     let mut texts: Vec<String> = Vec::with_capacity(height);
-    let head = format!("  ─ {} · ↑/↓ Tab Enter Esc ", menu.title);
+    let head = format!("─ {} · ↑/↓ Tab Enter Esc ", menu.title);
     let head_text = format!("{head}{}", "─".repeat(width.saturating_sub(head.width())));
     lines.push(Line::from(Span::styled(head_text.clone(), dim)));
     texts.push(head_text);
@@ -58,16 +58,16 @@ fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut App
         let used = it.display.width() + if it.hint.is_empty() { 0 } else { it.hint.width() + 1 };
         let pad = " ".repeat(label_w.saturating_sub(used) + 2);
         let mut spans = vec![if selected {
-            Span::styled("  ▸ ", accent)
+            Span::styled("▸ ", accent)
         } else {
-            Span::raw("    ")
+            Span::raw("  ")
         }];
         spans.push(if selected {
             Span::styled(it.display.clone(), accent.add_modifier(Modifier::BOLD))
         } else {
             Span::raw(it.display.clone())
         });
-        let mut text = format!("    {}", it.display);
+        let mut text = format!("  {}", it.display);
         if !it.hint.is_empty() {
             spans.push(Span::styled(format!(" {}", it.hint), dim));
             text.push(' ');
@@ -99,9 +99,9 @@ fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut App
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    // 2-col margin + `❯ ` marker + 2-col right margin: identical to `Block::User` wrap width,
-    // so a sent prompt looks like the input row pushed straight up.
-    let input_inner_width = area.width.saturating_sub(6).max(1);
+    // `❯ ` marker + 2-col right margin: identical to `Block::User` wrap width, so a sent
+    // prompt looks like the input row pushed straight up.
+    let input_inner_width = area.width.saturating_sub((LEFT + INDENT + RIGHT) as u16).max(1);
     state.last_input_width = input_inner_width;
     let input_layout = compute_input_layout(&state.input, state.cursor_byte, input_inner_width, 6);
     let input_lines = input_layout.visible_rows.len().clamp(1, 6) as u16;
@@ -265,9 +265,12 @@ struct CachedBlock {
 }
 
 /// Left margin of the conversation pane (turn rules, prompts, banners).
-const LEFT: usize = 2;
-/// Extra indent of output blocks (thinking, tools, assistant, notices, dividers).
-const INDENT: usize = 2;
+pub(super) const LEFT: usize = 0;
+/// Indent of body text past `LEFT`: the `❯ ` marker column for prompts, and the indent of
+/// output blocks (thinking, tools, assistant, notices, dividers).
+pub(super) const INDENT: usize = 2;
+/// Right margin of body text, mirroring `LEFT + INDENT`.
+const RIGHT: usize = 2;
 /// Width of the dashed stub under a sent prompt.
 const STUB_LEN: usize = 12;
 
@@ -403,6 +406,9 @@ fn deco_line(line: Line<'static>) -> CachedLine {
 
 /// Prepend `cols` spaces to every line and widen its copy gutter to match.
 fn indent_lines(lines: &mut [CachedLine], cols: usize) {
+    if cols == 0 {
+        return;
+    }
     for cl in lines {
         cl.line.spans.insert(0, margin_span(cols));
         cl.meta.gutter_cols += cols;
@@ -429,7 +435,7 @@ fn turn_rule_text(turn: usize, sent_at: Option<u64>, width: usize) -> String {
 }
 
 fn dashed_stub() -> String {
-    format!("{}{}", " ".repeat(LEFT + 2), "╌".repeat(STUB_LEN))
+    format!("{}{}", " ".repeat(LEFT + INDENT), "╌".repeat(STUB_LEN))
 }
 
 /// Wrapped prompt rows (`(text, wrap_join)`) at `text_width`, the same wrap as the input box.
@@ -446,7 +452,7 @@ fn user_prompt_rows(text: &str, text_width: usize) -> Vec<(String, WrapJoin)> {
     rows
 }
 
-/// `  ❯ text` (first row) / `    text` (continuation), normal weight, gutter 4.
+/// `❯ text` (first row) / `  text` (continuation), normal weight, gutter `LEFT + INDENT`.
 fn user_prompt_line(first: bool, text: String, wrap_join: WrapJoin) -> CachedLine {
     let marker = if first { "❯ " } else { "  " };
     CachedLine {
@@ -457,14 +463,14 @@ fn user_prompt_line(first: bool, text: String, wrap_join: WrapJoin) -> CachedLin
         ]),
         clickable: false,
         meta: RowCopyMeta {
-            gutter_cols: LEFT + 2,
+            gutter_cols: LEFT + INDENT,
             wrap_join,
             ..RowCopyMeta::default()
         },
     }
 }
 
-/// Render one block at conversation width `width` (`convo_width`), margins included.
+/// Render one block at full conversation width `width`, margins included.
 fn render_block(
     blk: &Block,
     is_selected: bool,
@@ -472,7 +478,7 @@ fn render_block(
     turn: usize,
     key: BlockCacheKey,
 ) -> CachedBlock {
-    let out_width = width.saturating_sub(INDENT).max(10);
+    let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
     let mut lines: Vec<CachedLine> = Vec::new();
     let mut margin = LEFT + INDENT;
     match blk {
@@ -481,7 +487,7 @@ fn render_block(
             lines.push(deco_line(Line::from(vec![
                 margin_span(LEFT),
                 Span::styled(
-                    turn_rule_text(turn, *sent_at, width),
+                    turn_rule_text(turn, *sent_at, width.saturating_sub(LEFT)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ])));
@@ -803,10 +809,13 @@ fn truncate_with_ellipsis(s: &str, width: usize) -> String {
 }
 
 fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let width = area.width.saturating_sub((LEFT * 2) as u16).max(10) as usize;
-    let out_width = width.saturating_sub(INDENT).max(10);
+    let width = (area.width as usize).max(10);
+    let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
     let browse = state.focus == FocusMode::Browse;
     let selected = state.selected_block;
+
+    // Turns still deferred (not hydrated) precede the window, so numbering stays absolute.
+    let turn_offset = state.turn_offset();
 
     // 1. Refresh stale cache entries and lay out block start rows (no line cloning).
     let cache = &mut state.render_cache;
@@ -818,7 +827,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let mut block_start_lines: Vec<usize> = Vec::with_capacity(state.blocks.len());
     let mut gaps: Vec<usize> = Vec::with_capacity(state.blocks.len());
     let mut total_lines = 0usize;
-    let mut turn = 0usize;
+    let mut turn = turn_offset;
     for (idx, blk) in state.blocks.iter().enumerate() {
         if matches!(blk, Block::User { .. }) {
             turn += 1;
@@ -896,8 +905,8 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let hidden = body_start.saturating_sub(prompt_end);
         let seam_text = match hidden {
             0 => dashed_stub(),
-            1 => format!("{}⋮ 1 row", " ".repeat(LEFT + 2)),
-            n => format!("{}⋮ {n} rows", " ".repeat(LEFT + 2)),
+            1 => format!("{}⋮ 1 row", " ".repeat(LEFT + INDENT)),
+            n => format!("{}⋮ {n} rows", " ".repeat(LEFT + INDENT)),
         };
         let seam = deco_line(Line::from(Span::styled(
             seam_text,
@@ -1057,7 +1066,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
     for (idx, row) in layout.visible_rows.iter().enumerate() {
         let screen_y = area.y as usize + 1 + idx;
         let is_first = idx == 0;
-        let prefix = if is_first { "  ❯ " } else { "    " };
+        let prefix = if is_first { "❯ " } else { "  " };
         if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
             *slot = format!("{prefix}{}", row.text);
         }
@@ -1065,7 +1074,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
             let is_logical_start = row.start == 0
                 || state.input.as_bytes().get(row.start - 1) == Some(&b'\n');
             *meta = RowCopyMeta {
-                gutter_cols: LEFT + 2,
+                gutter_cols: LEFT + INDENT,
                 wrap_join: if is_logical_start {
                     WrapJoin::Newline
                 } else {
@@ -1088,7 +1097,8 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
     frame.render_widget(Paragraph::new(lines), area);
 
     if focused && matches!(state.overlay, Overlay::None) {
-        let cx = (area.x + 4 + layout.cursor_col).min(area.x + area.width.saturating_sub(2));
+        let cx = (area.x + (LEFT + INDENT) as u16 + layout.cursor_col)
+            .min(area.x + area.width.saturating_sub(1));
         let cy = (area.y + 1 + layout.cursor_row_in_view).min(area.y + area.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
@@ -1317,7 +1327,7 @@ mod tests {
         st.cursor_byte = st.input.len();
         st.focus = FocusMode::Browse;
 
-        // Narrow width (14 cols -> inner prompt width 8) forces soft-wrap on line 1.
+        // Narrow width (14 cols -> inner prompt width 10) forces soft-wrap on line 1.
         let backend = TestBackend::new(14, 14);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &mut st)).unwrap();
@@ -1343,14 +1353,14 @@ mod tests {
         );
         assert!(st.visible_row_meta[top].skip_copy);
 
-        // 4. Prompt rows start at col 4 behind `  ❯ ` / 4-space continuation.
-        assert_eq!(st.visible_row_texts[top + 1], "  ❯ abcdefgh");
-        assert_eq!(st.visible_row_texts[top + 2], "    ij123456");
-        assert_eq!(st.visible_row_texts[top + 4], "    second");
+        // 4. Prompt rows start at col 2 behind `❯ ` / 2-space continuation.
+        assert_eq!(st.visible_row_texts[top + 1], "❯ abcdefghij");
+        assert_eq!(st.visible_row_texts[top + 2], "  1234567890");
+        assert_eq!(st.visible_row_texts[top + 3], "  second");
 
         // 5. Dragging across soft-wrapped prompt rows strips the gutter and rejoins cleanly.
         let p0 = top + 1;
-        let p3 = top + 4;
+        let p3 = top + 3;
         st.selection_anchor = Some((p0, 0));
         st.selection_head = Some((p3, 13));
         assert_eq!(
@@ -1358,8 +1368,8 @@ mod tests {
             Some("abcdefghij1234567890\nsecond")
         );
 
-        // 6. Clicking inside the prompt focuses Input and moves the cursor (text at col 4).
-        assert!(st.click_input_at(p0, 7));
+        // 6. Clicking inside the prompt focuses Input and moves the cursor (text at col 2).
+        assert!(st.click_input_at(p0, 5));
         assert_eq!(st.focus, FocusMode::Input);
         assert_eq!(st.cursor_byte, 3);
         assert!(!st.click_input_at(top, 7), "the top rule is not a text row");
@@ -1404,20 +1414,55 @@ mod tests {
         st.cursor_byte = st.input.len();
         let buf = draw_once(&mut st, 40, 20);
 
-        let sent = row_of(&st, |r| r.starts_with("  ❯ hello world"));
+        let sent = row_of(&st, |r| r.starts_with("❯ hello world"));
         let input_row = st.last_input_top_row + 1;
         assert_eq!(st.visible_row_texts[input_row], st.visible_row_texts[sent]);
-        assert_eq!(st.visible_row_meta[sent].gutter_cols, 4);
-        assert_eq!(st.visible_row_meta[input_row].gutter_cols, 4);
+        assert_eq!(st.visible_row_meta[sent].gutter_cols, 2);
+        assert_eq!(st.visible_row_meta[input_row].gutter_cols, 2);
         for y in [sent, input_row] {
-            let marker = &buf[(2u16, y as u16)];
+            let marker = &buf[(0u16, y as u16)];
             assert_eq!(marker.symbol(), "❯");
             assert!(!marker.modifier.contains(Modifier::BOLD));
-            let text = &buf[(4u16, y as u16)];
+            let text = &buf[(2u16, y as u16)];
             assert_eq!(text.symbol(), "h");
             assert!(!text.modifier.contains(Modifier::BOLD));
             assert_eq!(text.fg, Color::Reset, "no forced foreground color");
         }
+    }
+
+    #[test]
+    fn input_and_sent_prompt_share_symmetric_two_col_margins() {
+        let w: u16 = 30;
+        let prompt = "the quick brown fox jumps over the lazy dog again and again";
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn(prompt.into());
+        st.input = prompt.into();
+        st.cursor_byte = 0;
+        draw_once(&mut st, w, 24);
+
+        assert_eq!(st.last_input_width as usize, w as usize - (LEFT + INDENT + RIGHT));
+        let sent = row_of(&st, |r| r.starts_with("❯ the quick"));
+        let input = st.last_input_top_row + 1;
+        let mut n = 0;
+        while st.visible_row_texts[input + n].starts_with(|c| c == '❯' || c == ' ')
+            && !st.visible_row_texts[input + n].is_empty()
+        {
+            let (a, b) = (&st.visible_row_texts[sent + n], &st.visible_row_texts[input + n]);
+            assert_eq!(a, b, "wrapped row {n} matches");
+            assert_eq!(st.visible_row_meta[sent + n].gutter_cols, 2);
+            assert_eq!(st.visible_row_meta[input + n].gutter_cols, 2);
+            assert!(a.width() <= w as usize - 2, "2-col right margin: {a:?}");
+            if n > 0 {
+                assert!(a.starts_with("  ") && !a.starts_with("   "), "body at col 2: {a:?}");
+            }
+            n += 1;
+            if input + n >= st.visible_row_texts.len() {
+                break;
+            }
+        }
+        assert!(n >= 2, "prompt wrapped");
+        let stub = &st.visible_row_texts[sent + n];
+        assert_eq!(stub, &format!("  {}", "╌".repeat(STUB_LEN)));
     }
 
     #[test]
@@ -1434,25 +1479,25 @@ mod tests {
 
         let rule = row_of(&st, |r| r.contains("turn 1"));
         let text = &st.visible_row_texts[rule];
-        assert!(text.starts_with("  ─"), "rule at col 2: {text:?}");
+        assert!(text.starts_with("─"), "rule at col 0: {text:?}");
         assert!(text.ends_with(" ─"));
         assert!(text.contains(" · "), "live turn shows HH:MM: {text:?}");
-        assert_eq!(text.width(), 2 + 46, "rule spans convo_width");
+        assert_eq!(text.width(), 50, "rule spans the full width");
         assert!(st.visible_row_meta[rule].skip_copy);
 
-        assert_eq!(st.visible_row_texts[rule + 1], "  ❯ q");
-        assert_eq!(st.visible_row_texts[rule + 2], format!("    {}", "╌".repeat(12)));
+        assert_eq!(st.visible_row_texts[rule + 1], "❯ q");
+        assert_eq!(st.visible_row_texts[rule + 2], format!("  {}", "╌".repeat(12)));
         assert!(st.visible_row_meta[rule + 2].skip_copy);
 
-        // Output directly under the stub, indented 4, consecutive tools packed tight.
+        // Output directly under the stub, indented 2, consecutive tools packed tight.
         let t1 = rule + 3;
-        assert!(st.visible_row_texts[t1].starts_with("    ▸ Bash ls"));
-        assert!(st.visible_row_texts[t1 + 1].starts_with("    ▸ Bash ls"));
-        assert_eq!(st.visible_row_meta[t1].gutter_cols, 4);
+        assert!(st.visible_row_texts[t1].starts_with("  ▸ Bash ls"));
+        assert!(st.visible_row_texts[t1 + 1].starts_with("  ▸ Bash ls"));
+        assert_eq!(st.visible_row_meta[t1].gutter_cols, 2);
         // Tool -> Assistant: exactly one blank line.
         assert_eq!(st.visible_row_texts[t1 + 2], "");
-        assert_eq!(st.visible_row_texts[t1 + 3], "    answer");
-        assert_eq!(st.visible_row_meta[t1 + 3].gutter_cols, 4);
+        assert_eq!(st.visible_row_texts[t1 + 3], "  answer");
+        assert_eq!(st.visible_row_meta[t1 + 3].gutter_cols, 2);
     }
 
     #[test]
@@ -1462,12 +1507,12 @@ mod tests {
         finished_tool(&mut st, "t1");
         let buf = draw_once(&mut st, 50, 20);
         let y = row_of(&st, |r| r.contains("Bash ls")) as u16;
-        assert!(!buf[(6u16, y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(4u16, y)].modifier.contains(Modifier::BOLD));
 
         st.focus = FocusMode::Browse;
         st.selected_block = Some(1);
         let buf = draw_once(&mut st, 50, 20);
-        assert!(buf[(6u16, y)].modifier.contains(Modifier::BOLD));
+        assert!(buf[(4u16, y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1484,7 +1529,7 @@ mod tests {
         draw_once(&mut st, 50, 30);
 
         let r0 = row_of(&st, |r| r.contains("turn 1"));
-        let r1 = row_of(&st, |r| r == "    two");
+        let r1 = row_of(&st, |r| r == "  two");
         st.selection_anchor = Some((r0, 0));
         st.selection_head = Some((r1, 49));
         assert_eq!(
@@ -1505,7 +1550,7 @@ mod tests {
         draw_once(&mut st, 50, 24);
 
         let convo_top = 1usize;
-        assert_eq!(st.visible_row_texts[convo_top], "  ❯ the question");
+        assert_eq!(st.visible_row_texts[convo_top], "❯ the question");
         let (seam_row, seam_block) = st.visible_seam.expect("seam drawn");
         assert_eq!(seam_row, convo_top + 1);
         assert_eq!(seam_block, 0);
@@ -1515,7 +1560,7 @@ mod tests {
 
         // The final line is still on screen, directly above the status bar.
         let status_row = st.last_input_top_row - 1;
-        assert_eq!(st.visible_row_texts[status_row - 1], "    THE END");
+        assert_eq!(st.visible_row_texts[status_row - 1], "  THE END");
         assert_eq!(st.lines_below_viewport(), 0);
 
         // Hidden-row count matches the scroll geometry: total minus what is visible.
