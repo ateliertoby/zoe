@@ -9,6 +9,8 @@ A minimal, trust-first coding agent harness backed by **three OS physics laws** 
    - **Reversible** (local disk) → instant OS-native Copy-on-Write snapshots & per-command text/byte diffs.
    - **Irreversible** (external network writes / privilege escalation / killing host processes / leaking credentials) → enforced at the OS & proxy boundary.
 
+For the deeper rationale behind what `zoe` deliberately refuses to build (no allowlists, no subagent frameworks, no skill runtimes, no hidden magic), see [MARROW.md](MARROW.md).
+
 ## The 3 Physics Laws
 
 1. **Disk (`src/physics/snapshot.rs`)**: Per-command Copy-on-Write snapshots — macOS APFS `clonefile(2)`, Linux `FICLONE` reflinks (Btrfs/XFS) with ext4 fallback. Records exact unified text and binary byte-offset diffs between commands and rewinds instantaneously.
