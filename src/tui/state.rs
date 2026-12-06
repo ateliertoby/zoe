@@ -1333,7 +1333,7 @@ impl AppState {
         };
         let menu = if !self.input.contains(char::is_whitespace) {
             let q = &self.input[1..];
-            let items = rank_matches(SLASH_COMMANDS, q, |c| {
+            let mut items: Vec<SlashMenuItem> = rank_matches(SLASH_COMMANDS, q, |c| {
                 (vec![c.name[1..].to_string()], vec![c.name.to_string(), c.description.to_string()])
             })
             .into_iter()
@@ -1344,11 +1344,22 @@ impl AppState {
                     format!("{} ", c.name)
                 },
                 display: c.name.to_string(),
-                hint: c.args_hint.to_string(),
+                hint: if c.name == "/reload" && self.new_build_available {
+                    "↑ new build".to_string()
+                } else {
+                    c.args_hint.to_string()
+                },
                 description: c.description.to_string(),
                 execute_on_enter: !c.requires_arg,
             })
             .collect();
+            if q.is_empty()
+                && self.new_build_available
+                && let Some(pos) = items.iter().position(|it| it.display == "/reload")
+            {
+                let reload = items.remove(pos);
+                items.insert(0, reload);
+            }
             SlashMenu { title: "commands", items }
         } else if let Some(q) = arg_of("/model ") {
             let items = rank_matches(&self.slash_models, q, |m| {
@@ -2308,6 +2319,23 @@ mod tests {
 
         s.set_input("/zzzz");
         assert!(s.active_slash_menu().is_none());
+    }
+
+    #[test]
+    fn slash_menu_promotes_reload_when_new_build_available() {
+        let mut s = st();
+        s.set_input("/");
+        assert_eq!(displays(&s.active_slash_menu().unwrap())[0], "/model");
+
+        s.new_build_available = true;
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(m.items[0].display, "/reload");
+        assert_eq!(m.items[0].hint, "↑ new build");
+        assert!(m.items[0].execute_on_enter);
+
+        // Typing a filter query keeps normal match ranking.
+        s.set_input("/m");
+        assert_eq!(displays(&s.active_slash_menu().unwrap())[0], "/model");
     }
 
     #[test]
