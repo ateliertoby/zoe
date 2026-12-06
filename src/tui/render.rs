@@ -767,13 +767,16 @@ impl HeldPrompt {
 }
 
 /// Decide whether the prompt owning `scroll_top` should be held at the top of the viewport.
+#[allow(clippy::too_many_arguments)]
 fn compute_held_prompt(
     state: &AppState,
     starts: &[usize],
     gaps: &[usize],
     scroll_top: usize,
     viewport_height: usize,
+    width: usize,
     out_width: usize,
+    turn_offset: usize,
 ) -> Option<HeldPrompt> {
     if viewport_height < 6 || state.blocks.is_empty() {
         return None;
@@ -782,12 +785,17 @@ fn compute_held_prompt(
     let user_idx = (0..=cover)
         .rev()
         .find(|&i| matches!(state.blocks[i], Block::User { .. }))?;
-    let Block::User { text, .. } = &state.blocks[user_idx] else {
+    let Block::User { text, sent_at } = &state.blocks[user_idx] else {
         return None;
     };
-    // First prompt row sits right below the turn rule.
-    let prompt_first_row = starts[user_idx] + gaps[user_idx] + 1;
-    if scroll_top <= prompt_first_row {
+    let include_turn_rule = viewport_height >= 12;
+    let turn_rule_row = starts[user_idx] + gaps[user_idx];
+    let trigger_row = if include_turn_rule {
+        turn_rule_row
+    } else {
+        turn_rule_row + 1
+    };
+    if scroll_top <= trigger_row {
         return None;
     }
 
@@ -797,11 +805,24 @@ fn compute_held_prompt(
         let (second, _) = &mut wrapped[1];
         *second = truncate_with_ellipsis(second, out_width);
     }
-    let rows: Vec<CachedLine> = wrapped
-        .into_iter()
-        .enumerate()
-        .map(|(i, (t, j))| user_prompt_line(i == 0, t, j))
-        .collect();
+    let mut rows: Vec<CachedLine> = Vec::with_capacity(wrapped.len() + usize::from(include_turn_rule));
+    if include_turn_rule {
+        let user_turn = turn_offset
+            + state.blocks[..=user_idx]
+                .iter()
+                .filter(|b| matches!(b, Block::User { .. }))
+                .count();
+        rows.push(deco_line(Line::from(vec![
+            margin_span(LEFT),
+            Span::styled(
+                turn_rule_text(user_turn, *sent_at, width.saturating_sub(LEFT)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])));
+    }
+    for (i, (t, j)) in wrapped.into_iter().enumerate() {
+        rows.push(user_prompt_line(i == 0, t, j));
+    }
     let held = HeldPrompt { user_idx, rows };
 
     // Don't hold a prompt whose turn ends before the first body row below the seam.
@@ -813,6 +834,37 @@ fn compute_held_prompt(
         return None;
     }
     Some(held)
+}
+
+/// Full-width dashed separator below the sticky prompt, with an accented hidden-row badge.
+fn held_prompt_seam(hidden: usize, width: usize) -> CachedLine {
+    let rule_w = width.saturating_sub(LEFT);
+    let mut spans = vec![margin_span(LEFT)];
+    if hidden == 0 {
+        spans.push(Span::styled(
+            "┄".repeat(rule_w),
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        let label = if hidden == 1 {
+            " ↑ 1 row ".to_string()
+        } else {
+            format!(" ↑ {hidden} rows ")
+        };
+        let tail = "┄";
+        let label_w = label.width() + tail.width();
+        if rule_w > label_w {
+            spans.push(Span::styled(
+                "┄".repeat(rule_w - label_w),
+                Style::default().fg(Color::DarkGray),
+            ));
+            spans.push(Span::styled(label, Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled(tail, Style::default().fg(Color::DarkGray)));
+        } else {
+            spans.push(Span::styled(label, Style::default().fg(Color::Cyan)));
+        }
+    }
+    deco_line(Line::from(spans))
 }
 
 /// Trim `s` so that `s + "…"` fits in `width` columns.
@@ -907,7 +959,9 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         &gaps,
         scroll_top,
         viewport_height,
+        width,
         out_width,
+        turn_offset,
     );
     let held_height = held.as_ref().map_or(0, HeldPrompt::height);
     let body_start = (scroll_top + held_height).min(total_lines);
@@ -927,15 +981,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let prompt_end =
             block_start_lines[h.user_idx] + gaps[h.user_idx] + user_lines;
         let hidden = body_start.saturating_sub(prompt_end);
-        let seam_text = match hidden {
-            0 => dashed_stub(),
-            1 => format!("{}⋮ 1 row", " ".repeat(LEFT + INDENT)),
-            n => format!("{}⋮ {n} rows", " ".repeat(LEFT + INDENT)),
-        };
-        let seam = deco_line(Line::from(Span::styled(
-            seam_text,
-            Style::default().fg(Color::DarkGray),
-        )));
+        let seam = held_prompt_seam(hidden, width);
         state.visible_seam = Some((area.y as usize + rows.len(), h.user_idx));
         rows.push((seam.line, None, seam.meta));
     }
@@ -1964,16 +2010,28 @@ mod tests {
         st.apply_agent_event(AgentEvent::TextDelta(format!("{body}THE END")));
         st.apply_agent_event(AgentEvent::TurnFinished);
         st.scroll_mode = super::super::state::ScrollMode::Bottom;
-        draw_once(&mut st, 50, 24);
+        let buf = draw_once(&mut st, 50, 24);
 
         let convo_top = 1usize;
-        assert_eq!(st.visible_row_texts[convo_top], "❯ the question");
+        assert!(
+            st.visible_row_texts[convo_top].starts_with("─")
+                && st.visible_row_texts[convo_top].contains(" turn 1 "),
+            "sticky top pins the turn rule: {:?}",
+            st.visible_row_texts[convo_top]
+        );
+        assert!(st.visible_row_meta[convo_top].skip_copy);
+        assert_eq!(st.visible_row_texts[convo_top + 1], "❯ the question");
         let (seam_row, seam_block) = st.visible_seam.expect("seam drawn");
-        assert_eq!(seam_row, convo_top + 1);
+        assert_eq!(seam_row, convo_top + 2);
         assert_eq!(seam_block, 0);
-        assert!(st.visible_row_texts[seam_row].trim_start().starts_with("⋮ "));
-        assert!(st.visible_row_texts[seam_row].ends_with(" rows"));
+        let seam_text = &st.visible_row_texts[seam_row];
+        assert!(seam_text.starts_with("┄"), "full-width dashed seam: {seam_text:?}");
+        assert!(seam_text.contains(" ↑ ") && seam_text.ends_with(" rows ┄"), "{seam_text:?}");
+        assert_eq!(seam_text.width(), 50);
         assert!(st.visible_row_meta[seam_row].skip_copy);
+        // The `↑ N rows` badge is accented in Cyan so it doesn't blend into DarkGray Thinking rows.
+        let arrow_col = seam_text[..seam_text.find('↑').unwrap()].width() as u16;
+        assert_eq!(buf[(arrow_col, seam_row as u16)].fg, Color::Cyan);
 
         // The final line is still on screen, directly above the status bar.
         let status_row = st.last_input_top_row - 1;
@@ -1981,15 +2039,18 @@ mod tests {
         assert_eq!(st.lines_below_viewport(), 0);
 
         // Hidden-row count matches the scroll geometry: total minus what is visible.
-        let n: usize = st.visible_row_texts[seam_row]
-            .split_whitespace()
+        let n: usize = seam_text
+            .split(" ↑ ")
             .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
             .unwrap()
             .parse()
             .unwrap();
         let viewport = st.last_viewport_height;
-        // turn rule + prompt + stub = 3 rows before the hidden output.
-        assert_eq!(n, st.last_total_lines - (viewport - 2) - 3);
+        // Held header takes 3 rows (turn rule + 1-line prompt + seam); turn head is 3 rows.
+        assert_eq!(n, st.last_total_lines - (viewport - 3) - 3);
 
         // Clicking the seam jumps to the prompt; the held prompt then disappears.
         st.scroll_to_block(seam_block);
