@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Max display width of [`SubprocessInfo::label`].
 const LABEL_MAX_CHARS: usize = 72;
@@ -55,6 +56,7 @@ const SCRIPT_HOSTS: &[&str] = &["node", "bun", "deno"];
 /// Run `ps` and return the folded meaningful descendants of `root_pid` (oldest first).
 /// Returns an empty list when `ps` is unavailable or fails.
 pub fn scan_descendants(root_pid: u32) -> Vec<SubprocessInfo> {
+    reap_inherited_children();
     let Some(raw) = run_ps() else {
         return Vec::new();
     };
@@ -68,17 +70,107 @@ pub fn scan_descendants(root_pid: u32) -> Vec<SubprocessInfo> {
     procs
 }
 
+/// `ps` format shared by every scan (`stat` lets zombies be filtered out).
+const PS_FORMAT: &str = "pid=,ppid=,stat=,etime=,command=";
+
 fn run_ps() -> Option<String> {
+    run_ps_with_pid().map(|(raw, _)| raw)
+}
+
+/// Run `ps`, returning its output and its own PID (so callers can drop the `ps` row itself).
+fn run_ps_with_pid() -> Option<(String, u32)> {
     // `-A` (= BSD `-ax`) and `-ww` (no width truncation) behave the same on macOS and procps.
-    let out = std::process::Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=,ppid=,etime=,command="])
+    let child = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", PS_FORMAT])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let ps_pid = child.id();
+    let out = child.wait_with_output().ok()?;
     out.status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| (String::from_utf8_lossy(&out.stdout).into_owned(), ps_pid))
+}
+
+/// Non-blockingly reap **every** terminated direct child of this process.
+///
+/// `waitpid(-1)` also consumes exit statuses that live `std`/`tokio` `Child` handles are still
+/// going to wait for (their `wait()` would then fail with `ECHILD`), so this is only safe when
+/// no such handle will ever be waited again — i.e. right before `exec()` in `/reload`.
+/// Steady-state scans use [`reap_inherited_children`] instead.
+pub fn reap_zombies() {
+    #[cfg(unix)]
+    {
+        // SAFETY: WNOHANG never blocks; a null status pointer is explicitly allowed.
+        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+    }
+}
+
+/// Env var through which `/reload` hands the exec'd image the PIDs of children it inherits
+/// (`<zoe pid>:<pid>,<pid>,...`). `exec()` keeps the PID, so the prefix proves the list was
+/// meant for this process and not for a descendant that merely inherited the environment.
+pub const INHERITED_CHILDREN_ENV: &str = "ZOE_RELOAD_INHERITED_CHILDREN";
+
+/// Value for [`INHERITED_CHILDREN_ENV`]: every direct child of this process still alive right
+/// before `exec()`. The new image has no `Child` handle for any of them, so nobody else would
+/// ever reap them once they exit. Returns `None` when there are none (or `ps` failed).
+pub fn inherited_children_env_value() -> Option<String> {
+    let me = std::process::id();
+    let (raw, ps_pid) = run_ps_with_pid()?;
+    let pids: Vec<String> = parse_rows(&raw)
+        .into_iter()
+        .filter(|r| r.ppid == me && r.pid != ps_pid && r.pid != me)
+        .map(|r| r.pid.to_string())
+        .collect();
+    (!pids.is_empty()).then(|| format!("{me}:{}", pids.join(",")))
+}
+
+fn parse_inherited_children(value: &str, me: u32) -> Vec<u32> {
+    let Some((owner, list)) = value.split_once(':') else {
+        return Vec::new();
+    };
+    if owner.trim().parse::<u32>().ok() != Some(me) {
+        return Vec::new();
+    }
+    list.split(',')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .filter(|&p| p != 0 && p != me)
+        .collect()
+}
+
+/// Children inherited across `/reload` that have not been reaped yet (lazily read from the env).
+static INHERITED_CHILDREN: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+
+/// Reap (`waitpid(pid, WNOHANG)`) children inherited from the pre-`/reload` process image once
+/// they exit, so they never linger as zombies. Only those exact PIDs are waited on, so exit
+/// statuses owned by live `Child` handles of this image are never stolen.
+pub fn reap_inherited_children() {
+    let Ok(mut guard) = INHERITED_CHILDREN.lock() else {
+        return;
+    };
+    let pending = guard.get_or_insert_with(|| {
+        std::env::var(INHERITED_CHILDREN_ENV)
+            .map(|v| parse_inherited_children(&v, std::process::id()))
+            .unwrap_or_default()
+    });
+    reap_pids(pending);
+}
+
+/// `waitpid(pid, WNOHANG)` each PID, keeping only those still running.
+fn reap_pids(pids: &mut Vec<u32>) {
+    #[cfg(unix)]
+    pids.retain(|&pid| {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: WNOHANG never blocks; a null status pointer is explicitly allowed. `0` means
+        // still running; a PID means reaped; `-1` (ECHILD) means it is not ours any more.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) == 0 }
+    });
+    #[cfg(not(unix))]
+    pids.clear();
 }
 
 fn parse_rows(raw: &str) -> Vec<PsRow> {
@@ -93,9 +185,12 @@ fn parse_rows(raw: &str) -> Vec<PsRow> {
             };
             let pid = next_field().parse().ok()?;
             let ppid = next_field().parse().ok()?;
+            let stat = next_field().to_string();
             let etime_secs = parse_etime(next_field())?;
             let command = rest.trim_end().to_string();
-            (!command.is_empty()).then_some(PsRow {
+            // Zombies (`Z`, `Z+`; macOS `(agy)`, Linux `[agy] <defunct>`) have already exited:
+            // they are not running work and cannot be signalled meaningfully.
+            (!command.is_empty() && !stat.is_empty() && !stat.starts_with('Z')).then_some(PsRow {
                 pid,
                 ppid,
                 etime_secs,
@@ -119,7 +214,7 @@ fn children_map(rows: &[PsRow]) -> HashMap<u32, Vec<usize>> {
     map
 }
 
-/// Parse `ps -o pid=,ppid=,etime=,command=` output and fold the descendants of `root_pid` into
+/// Parse `ps -o pid=,ppid=,stat=,etime=,command=` output and fold the descendants of `root_pid` into
 /// the meaningful commands an operator cares about (oldest first). Pure: `log_path` is `None`.
 pub fn parse_ps_table(raw: &str, root_pid: u32) -> Vec<SubprocessInfo> {
     let rows = parse_rows(raw);
@@ -517,33 +612,36 @@ mod tests {
 
     fn table() -> String {
         [
-            "    1     0 10-00:00:00 /sbin/launchd",
-            "  100     1    01:00:00 /usr/local/bin/zoe",
+            "    1     0 S 10-00:00:00 /sbin/launchd",
+            "  100     1 S    01:00:00 /usr/local/bin/zoe",
             // Unrelated process tree: never reported.
-            "  555     1       05:00 cargo build --release",
+            "  555     1 S       05:00 cargo build --release",
             // ACP harness through Seatbelt, with a helper daemon and a tool command below it.
-            "  110   100    59:00 agy acp --dangerously-skip-permissions --disable-telemetry",
-            "  111   110    58:00 /Applications/Antigravity.app/language_server_macos --port 1",
-            "  112   111    57:00 node helper.js",
-            "  120   110       01:12 /bin/zsh -c cargo build --release",
-            "  121   120       01:11 /Users/u/.cargo/bin/cargo build --release",
-            "  122   121       00:30 rustc --crate-name zoe",
+            "  110   100 S    59:00 agy acp --dangerously-skip-permissions --disable-telemetry",
+            "  111   110 S    58:00 /Applications/Antigravity.app/language_server_macos --port 1",
+            "  112   111 S    57:00 node helper.js",
+            "  120   110 S       01:12 /bin/zsh -c cargo build --release",
+            "  121   120 S       01:11 /Users/u/.cargo/bin/cargo build --release",
+            "  122   121 S       00:30 rustc --crate-name zoe",
             // `zoe delegate` behind `sh -c`, with its claude worker.
-            "  130   100    1-02:03:04 sandbox-exec -p (version 1) /bin/sh -c zoe delegate --model opus fix it",
-            "  131   130    1-02:03:03 /bin/sh -c zoe delegate --model opus fix it",
-            "  132   131    1-02:03:02 /usr/local/bin/zoe delegate --model opus fix it",
-            "  133   132    1-02:03:00 claude -p --input-format stream-json --model opus",
+            "  130   100 S    1-02:03:04 sandbox-exec -p (version 1) /bin/sh -c zoe delegate --model opus fix it",
+            "  131   130 S    1-02:03:03 /bin/sh -c zoe delegate --model opus fix it",
+            "  132   131 S    1-02:03:02 /usr/local/bin/zoe delegate --model opus fix it",
+            "  133   132 S    1-02:03:00 claude -p --input-format stream-json --model opus",
             // Idle shells and the poller's own `ps`.
-            "  140   100       00:40 -zsh",
-            "  141   100       00:18 /bin/bash -c sleep 1",
-            "  142   141       00:18 sleep 30",
-            "  150   100       00:00 ps -A -ww -o pid=,ppid=,etime=,command=",
-            "  160   100       00:05 bash",
+            "  140   100 S       00:40 -zsh",
+            "  141   100 S       00:18 /bin/bash -c sleep 1",
+            "  142   141 S       00:18 sleep 30",
+            "  150   100 S       00:00 ps -A -ww -o pid=,ppid=,stat=,etime=,command=",
+            "  160   100 S       00:05 bash",
             // Persistent Claude Code client is plumbing; its tool command is not.
-            "  170   100       10:00 claude -p --input-format stream-json --output-format stream-json",
-            "  171   170       00:03 /bin/zsh -c npm run dev",
-            "  172   171       00:03 node /repo/node_modules/.bin/vite",
-            "  180   100       00:09 zoe review -p sol",
+            "  170   100 S       10:00 claude -p --input-format stream-json --output-format stream-json",
+            "  171   170 S       00:03 /bin/zsh -c npm run dev",
+            "  172   171 S       00:03 node /repo/node_modules/.bin/vite",
+            "  180   100 S       00:09 zoe review -p sol",
+            // Exited-but-unreaped children (macOS `(agy)`, Linux `[agy] <defunct>`): never listed.
+            "  190   100 Z       00:00 (agy)",
+            "  191   100 Z+      00:00 [agy] <defunct>",
             "garbage line",
         ]
         .join("\n")
@@ -576,8 +674,58 @@ mod tests {
     #[test]
     fn parse_ps_table_handles_empty_and_cycles() {
         assert!(parse_ps_table("", ROOT).is_empty());
-        let cyclic = "  200   201 00:01 sleep 1\n  201   200 00:01 sleep 2\n  202   100 00:01 sh -c x";
+        let cyclic = "  200   201 S 00:01 sleep 1\n  201   200 S 00:01 sleep 2\n  202   100 S 00:01 sh -c x";
         assert!(parse_ps_table(cyclic, ROOT).is_empty());
+    }
+
+    #[test]
+    fn parse_ps_table_excludes_zombies() {
+        let raw = [
+            " 1230   100 S+   00:05 sleep 30",
+            " 1231   100 Z    00:00 (agy)",
+            " 1232   100 Z+   00:00 [agy] <defunct>",
+            " 1233   100 Zs   00:00 (cargo)",
+        ]
+        .join("\n");
+        let pids: Vec<u32> = parse_ps_table(&raw, ROOT).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![1230]);
+        // Zombies are not signallable descendants either.
+        let d = descendant_pids(&raw, ROOT);
+        assert!(d.contains(&1230) && !d.contains(&1231) && !d.contains(&1232));
+        // A row without a stat column no longer parses (etime would be read as stat).
+        assert!(parse_rows("  1234   100 00:05 sleep 30").is_empty());
+    }
+
+    #[test]
+    fn inherited_children_env_is_scoped_to_this_pid() {
+        assert_eq!(parse_inherited_children("42:7,8, 9", 42), vec![7, 8, 9]);
+        assert_eq!(parse_inherited_children("42:7,x,0,42", 42), vec![7]);
+        assert!(parse_inherited_children("43:7,8", 42).is_empty());
+        assert!(parse_inherited_children("7,8", 42).is_empty());
+        assert!(parse_inherited_children("", 42).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_pids_reaps_only_exited_listed_children() {
+        // (A `waitpid(-1)` test would steal statuses from other tests' children.)
+        let mut done = std::process::Command::new("true").spawn().unwrap();
+        let mut live = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (done_pid, live_pid) = (done.id(), live.id());
+        let mut pending = vec![done_pid, live_pid];
+        for _ in 0..500 {
+            reap_pids(&mut pending);
+            if !pending.contains(&done_pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pending, vec![live_pid], "exited child reaped, running child kept");
+        assert!(done.try_wait().is_err(), "status was consumed by reap_pids");
+        live.kill().unwrap();
+        live.wait().unwrap();
+        reap_pids(&mut pending);
+        assert!(pending.is_empty(), "ECHILD drops PIDs that are no longer ours");
     }
 
     #[test]

@@ -724,6 +724,10 @@ pub struct AppState {
     pub procs_pill_span: Option<(usize, u16, u16)>,
     /// Ask the event loop to re-scan subprocesses now (e.g. `/ps` opened, kill requested).
     pub procs_rescan: bool,
+    /// `/ps` process list area from the most recent draw: `(x, y, width, height, scroll)`.
+    pub procs_list_rect: Option<(u16, u16, u16, u16, usize)>,
+    /// `/ps` popup outer area from the most recent draw: `(x, y, width, height)`.
+    pub procs_popup_rect: Option<(u16, u16, u16, u16)>,
     /// `/ps` kill to perform (off the event loop) on the next scan.
     pub pending_kill: Option<u32>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
@@ -818,6 +822,8 @@ impl AppState {
             subprocesses: Vec::new(),
             procs_pill_span: None,
             procs_rescan: false,
+            procs_list_rect: None,
+            procs_popup_rect: None,
             pending_kill: None,
             title_spinner: 0,
             new_build_available: false,
@@ -1094,6 +1100,39 @@ impl AppState {
             m.sync(&self.subprocesses);
         }
         true
+    }
+
+    /// Plain (non-drag) left click while `/ps` is open, at screen `(row, col)`: clicking a
+    /// process row selects it and opens its details (clicking the selected row toggles them);
+    /// clicking outside the popup closes the overlay.
+    pub fn procs_click(&mut self, row: usize, col: u16) {
+        let Overlay::Procs(modal) = &mut self.overlay else {
+            return;
+        };
+        let (row, col) = (row.min(u16::MAX as usize) as u16, col);
+        let inside = |(x, y, w, h): (u16, u16, u16, u16)| {
+            col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
+        };
+        if let Some((x, y, w, h, scroll)) = self.procs_list_rect
+            && inside((x, y, w, h))
+        {
+            let idx = scroll + (row - y) as usize;
+            if idx < self.subprocesses.len() {
+                if modal.selected == idx {
+                    modal.log_open = !modal.log_open;
+                } else {
+                    modal.selected = idx;
+                    modal.selected_pid = Some(self.subprocesses[idx].pid);
+                    modal.log_open = true;
+                }
+                modal.log_lines.clear();
+                self.procs_rescan = true;
+            }
+            return;
+        }
+        if self.procs_popup_rect.is_some_and(|r| !inside(r)) {
+            self.overlay = Overlay::None;
+        }
     }
 
     /// Terminal `OSC 9;4` progress state, by the same priority as [`Self::terminal_title`].
@@ -3156,6 +3195,33 @@ mod tests {
         s.unseen_error = true;
         s.push_user_turn("next".into());
         assert!(!s.unseen_error);
+    }
+
+    #[test]
+    fn procs_click_selects_toggles_and_closes() {
+        let mut s = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[]);
+        s.set_subprocesses(vec![proc(1, "a"), proc(2, "b"), proc(3, "c")]);
+        s.overlay = Overlay::Procs(ProcsModal::new(&s.subprocesses));
+        s.procs_popup_rect = Some((10, 5, 60, 20));
+        // List starts at row 6, scrolled by one row: screen row 6 is process index 1.
+        s.procs_list_rect = Some((11, 6, 58, 2, 1));
+        let modal = |s: &AppState| match &s.overlay {
+            Overlay::Procs(m) => (m.selected, m.selected_pid, m.log_open),
+            _ => panic!("overlay closed"),
+        };
+
+        s.procs_click(6, 20);
+        assert_eq!(modal(&s), (1, Some(2), true), "click selects and opens details");
+        assert!(s.procs_rescan);
+        s.procs_click(6, 20);
+        assert_eq!(modal(&s), (1, Some(2), false), "click on selected row toggles");
+        s.procs_click(7, 20);
+        assert_eq!(modal(&s), (2, Some(3), true));
+        // Inside the popup but past the list / below the last process: no-op.
+        s.procs_click(15, 20);
+        assert_eq!(modal(&s), (2, Some(3), true));
+        s.procs_click(2, 2);
+        assert!(matches!(s.overlay, Overlay::None), "click outside closes /ps");
     }
 
     #[test]

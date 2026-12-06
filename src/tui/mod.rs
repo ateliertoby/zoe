@@ -1886,6 +1886,10 @@ fn handle_term_event(
                 state.clear_selection();
                 match &mut state.overlay {
                     Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
+                    Overlay::Procs(m) => {
+                        m.move_by(&state.subprocesses, -1);
+                        state.procs_rescan |= m.log_open;
+                    }
                     _ => state.scroll_by(-3),
                 }
             }
@@ -1896,10 +1900,16 @@ fn handle_term_event(
                         r.diff_scroll =
                             (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
                     }
+                    Overlay::Procs(m) => {
+                        m.move_by(&state.subprocesses, 1);
+                        state.procs_rescan |= m.log_open;
+                    }
                     _ => state.scroll_by(3),
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
+            MouseEventKind::Down(MouseButton::Left)
+                if matches!(state.overlay, Overlay::None | Overlay::Procs(_)) =>
+            {
                 let row = m.row as usize;
                 if row < state.visible_row_texts.len() {
                     state.selection_anchor = Some((row, m.column));
@@ -1908,10 +1918,29 @@ fn handle_term_event(
                     state.clear_selection();
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
+            MouseEventKind::Drag(MouseButton::Left)
+                if matches!(state.overlay, Overlay::None | Overlay::Procs(_)) =>
+            {
                 if state.selection_anchor.is_some() && !state.visible_row_texts.is_empty() {
                     let row = (m.row as usize).min(state.visible_row_texts.len() - 1);
                     state.selection_head = Some((row, m.column));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::Procs(_)) => {
+                if let Some((anchor_row, anchor_col)) = state.selection_anchor {
+                    if state.selection_head != state.selection_anchor {
+                        if let Some(selected) = state.extract_selected_text() {
+                            let chars = selected.chars().count();
+                            let label = match clip::copy(&selected, &mut io::stdout()) {
+                                clip::Copied::Local => format!("copied {chars} chars"),
+                                clip::Copied::Osc52 => format!("sent {chars} chars to clipboard"),
+                            };
+                            state.set_status_notice(label);
+                        }
+                    } else {
+                        state.procs_click(anchor_row, anchor_col);
+                    }
+                    state.clear_selection();
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
@@ -2104,6 +2133,18 @@ fn handle_key(
                 modal.log_open = !modal.log_open;
                 modal.log_lines.clear();
                 state.procs_rescan = true;
+            }
+            KeyCode::Char('c') => {
+                if let Some(p) = state.subprocesses.get(modal.selected) {
+                    let (pid, chars) = (p.pid, p.command.chars().count());
+                    let label = match clip::copy(&p.command, &mut io::stdout()) {
+                        clip::Copied::Local => format!("copied command for PID {pid} ({chars} chars)"),
+                        clip::Copied::Osc52 => {
+                            format!("sent command for PID {pid} ({chars} chars) to clipboard")
+                        }
+                    };
+                    state.set_status_notice(label);
+                }
             }
             KeyCode::Char('k') => {
                 if let Some(pid) = modal.selected_pid {

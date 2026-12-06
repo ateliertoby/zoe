@@ -713,7 +713,17 @@ fn exec_reload(
         // The old cwd may have been renamed away; children should start in the live workspace.
         std::env::set_current_dir(workdir)
             .with_context(|| format!("cd into {}", workdir.display()))?;
-        let err = std::process::Command::new(&exe_path).args(&args).exec();
+        // `exec()` keeps our PID and children: reap the already-exited ones now (no handle in
+        // this image will wait on them again), and tell the new image which still-running ones
+        // it inherits so `/ps` scans can reap them once they exit instead of leaking zombies.
+        zoe::procs::reap_zombies();
+        let mut cmd = std::process::Command::new(&exe_path);
+        cmd.args(&args);
+        match zoe::procs::inherited_children_env_value() {
+            Some(v) => cmd.env(zoe::procs::INHERITED_CHILDREN_ENV, v),
+            None => cmd.env_remove(zoe::procs::INHERITED_CHILDREN_ENV),
+        };
+        let err = cmd.exec();
         bail!(
             "failed to exec {}: {err}\nResume manually with:\n  cd {} && zoe --resume {session_id}",
             exe_path.display(),

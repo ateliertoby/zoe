@@ -135,8 +135,21 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         draw_slash_menu(frame, chunks[0], chunks[3], state, &menu);
     }
 
-    // Highlight active mouse drag selection across the full screen (header, output, status, prompt).
-    if matches!(state.overlay, Overlay::None)
+    state.procs_list_rect = None;
+    state.procs_popup_rect = None;
+    match &state.overlay {
+        Overlay::None => {}
+        Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
+        Overlay::ModelPicker(m) => draw_model_picker_overlay(frame, area, m),
+        Overlay::Procs(m) => {
+            let m = m.clone();
+            draw_procs_overlay(frame, area, state, &m);
+        }
+    }
+
+    // Highlight the active mouse drag selection across the full screen (header, output, status,
+    // prompt) — after overlays, so a drag inside `/ps` is visible on top of the popup.
+    if matches!(state.overlay, Overlay::None | Overlay::Procs(_))
         && let Some(((r0, c0), (r1, c1))) = state.selection_bounds()
     {
         let buf = frame.buffer_mut();
@@ -153,13 +166,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
                 }
             }
         }
-    }
-
-    match &state.overlay {
-        Overlay::None => {}
-        Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
-        Overlay::ModelPicker(m) => draw_model_picker_overlay(frame, area, m),
-        Overlay::Procs(m) => draw_procs_overlay(frame, area, &state.subprocesses, m),
     }
 }
 
@@ -1312,12 +1318,8 @@ fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &ModelPickerModal
     frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
-fn draw_procs_overlay(
-    frame: &mut Frame,
-    area: Rect,
-    procs: &[crate::procs::SubprocessInfo],
-    m: &ProcsModal,
-) {
+fn draw_procs_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &ProcsModal) {
+    let procs = &state.subprocesses;
     let popup = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup);
 
@@ -1333,8 +1335,8 @@ fn draw_procs_overlay(
     let inner = outer.inner(popup);
     frame.render_widget(outer, popup);
 
-    let log_h = if m.log_open {
-        (inner.height / 2).clamp(3, 18)
+    let detail_h = if m.log_open {
+        (inner.height * 3 / 5).clamp(4, 24)
     } else {
         0
     };
@@ -1342,7 +1344,7 @@ fn draw_procs_overlay(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(2),
-            Constraint::Length(log_h),
+            Constraint::Length(detail_h),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -1375,39 +1377,57 @@ fn draw_procs_overlay(
         }
         lines.push(Line::from(spans));
     }
-    let view_h = chunks[0].height as usize;
-    let scroll = (m.selected + 1).saturating_sub(view_h);
-    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), chunks[0]);
+    let list = chunks[0];
+    let scroll = (m.selected + 1).saturating_sub(list.height as usize);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
 
-    if m.log_open && log_h > 0 {
+    if m.log_open && detail_h > 0 {
         let selected = procs.get(m.selected);
+        let kind = if selected.is_some_and(|p| p.log_path.is_some()) {
+            "live log"
+        } else {
+            "details"
+        };
         let pane = RBlock::default()
             .borders(Borders::TOP)
             .border_style(muted)
             .title(format!(
-                " live log{} ",
+                " {kind}{} ",
                 selected.map(|p| format!(" · PID {}", p.pid)).unwrap_or_default()
             ));
         let pane_inner = pane.inner(chunks[1]);
         frame.render_widget(pane, chunks[1]);
-        let body: Vec<Line<'static>> = match selected {
-            Some(p) if p.log_path.is_none() => vec![Line::from(Span::styled(
-                "  (no live log file for this process)",
+        let mut body: Vec<Line<'static>> = Vec::new();
+        if let Some(p) = selected {
+            body.push(Line::from(Span::styled(
+                format!("  PID {} · PPID {} · {}", p.pid, p.ppid, p.elapsed),
                 muted,
-            ))],
-            Some(_) if m.log_lines.is_empty() => {
-                vec![Line::from(Span::styled("  (log is empty so far)", muted))]
+            )));
+            let wrap_w = (pane_inner.width as usize).saturating_sub(4).max(1);
+            for row in wrap_text(&p.command, wrap_w) {
+                body.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                )));
             }
-            Some(_) => {
-                let h = pane_inner.height as usize;
-                let skip = m.log_lines.len().saturating_sub(h);
-                m.log_lines[skip..]
-                    .iter()
-                    .map(|l| Line::from(Span::raw(format!("  {l}"))))
-                    .collect()
+            if p.log_path.is_none() {
+                body.push(Line::from(Span::styled(
+                    "  (no live log — only zoe delegate/review stream logs)",
+                    muted,
+                )));
+            } else if m.log_lines.is_empty() {
+                body.push(Line::from(Span::styled("  (log is empty so far)", muted)));
+            } else {
+                // Keep the command visible and show the newest log lines in the remaining rows.
+                let room = (pane_inner.height as usize).saturating_sub(body.len()).max(1);
+                let skip = m.log_lines.len().saturating_sub(room);
+                body.extend(
+                    m.log_lines[skip..]
+                        .iter()
+                        .map(|l| Line::from(Span::raw(format!("  {l}")))),
+                );
             }
-            None => Vec::new(),
-        };
+        }
         frame.render_widget(Paragraph::new(body), pane_inner);
     }
 
@@ -1415,13 +1435,55 @@ fn draw_procs_overlay(
         Span::styled(" ↑/↓ ", Style::default().fg(Color::Cyan)),
         Span::raw("select  "),
         Span::styled("Enter ", Style::default().fg(Color::Green)),
-        Span::raw(if m.log_open { "hide log  " } else { "live log  " }),
+        Span::raw(if m.log_open { "hide details  " } else { "details/log  " }),
+        Span::styled("c ", Style::default().fg(Color::Cyan)),
+        Span::raw("copy  "),
         Span::styled("k ", Style::default().fg(Color::Red)),
         Span::raw("kill (SIGTERM)  "),
         Span::styled("Esc/q ", Style::default().fg(Color::DarkGray)),
         Span::raw("close"),
     ]);
     frame.render_widget(Paragraph::new(footer), chunks[2]);
+
+    state.procs_list_rect = Some((list.x, list.y, list.width, list.height, scroll));
+    state.procs_popup_rect = Some((popup.x, popup.y, popup.width, popup.height));
+    capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
+}
+
+/// Re-read screen rows `y0..y1` from the frame buffer into `visible_row_texts` (plain text,
+/// one char per display column) so drag-to-copy over an overlay lines up exactly with mouse
+/// columns. Rows lose their conversation copy metadata / click targets.
+fn capture_rows_for_copy(frame: &mut Frame, area: Rect, state: &mut AppState, y0: u16, y1: u16) {
+    let buf = frame.buffer_mut();
+    for y in y0..y1.min(area.y + area.height) {
+        let row = (y - area.y) as usize;
+        if row >= state.visible_row_texts.len() {
+            break;
+        }
+        let mut text = String::new();
+        let mut skip = 0usize;
+        for x in area.x..area.x + area.width {
+            if skip > 0 {
+                // Trailing cell(s) of a wide glyph.
+                skip -= 1;
+                continue;
+            }
+            let sym = buf.cell((x, y)).map_or(" ", |c| c.symbol());
+            skip = UnicodeWidthStr::width(sym).saturating_sub(1);
+            text.push_str(if sym.is_empty() { " " } else { sym });
+        }
+        text.truncate(text.trim_end().len());
+        state.visible_row_texts[row] = text;
+        if let Some(meta) = state.visible_row_meta.get_mut(row) {
+            *meta = RowCopyMeta::default();
+        }
+        if let Some(b) = state.visible_row_blocks.get_mut(row) {
+            *b = None;
+        }
+        if state.visible_seam.is_some_and(|(r, _)| r == row) {
+            state.visible_seam = None;
+        }
+    }
 }
 
 /// Character-wrap `s` (honoring embedded newlines) to `max_width` display columns using
@@ -1457,6 +1519,85 @@ mod tests {
                 "    5h  27% used",
             ]
         );
+    }
+
+    #[test]
+    fn procs_overlay_shows_full_command_and_is_drag_copyable() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let long_cmd = format!("/usr/bin/python3 -m pytest -q {} --tail-marker", "tests/x".repeat(12));
+        st.subprocesses = vec![
+            crate::procs::SubprocessInfo {
+                pid: 4242,
+                ppid: 7,
+                elapsed: "1m12s".into(),
+                label: "python3 -m pytest".into(),
+                command: long_cmd.clone(),
+                log_path: None,
+            },
+            crate::procs::SubprocessInfo {
+                pid: 4343,
+                ppid: 7,
+                elapsed: "5s".into(),
+                label: "sleep 30".into(),
+                command: "sleep 30".into(),
+                log_path: None,
+            },
+        ];
+        let mut modal = ProcsModal::new(&st.subprocesses);
+        modal.log_open = true;
+        st.overlay = Overlay::Procs(modal);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+
+        let rows = &st.visible_row_texts;
+        let find = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} not in {rows:#?}"))
+        };
+        find(" details · PID 4242 ");
+        find("PID 4242 · PPID 7 · 1m12s");
+        find("(no live log — only zoe delegate/review stream logs)");
+        find("c copy");
+        // The full command is wrapped (not truncated) inside the detail pane.
+        let first = find("/usr/bin/python3 -m pytest");
+        let last = find("--tail-marker");
+        assert!(last > first, "command wraps over several rows");
+        let joined: String = rows[first..=last]
+            .iter()
+            .map(|r| r.trim_matches(|c: char| c == ' ' || c == '│'))
+            .collect();
+        assert_eq!(joined.replace(' ', ""), long_cmd.replace(' ', ""));
+
+        // Geometry is recorded for mouse hit-testing; the list row maps to its process.
+        let (lx, ly, _, _, scroll) = st.procs_list_rect.expect("list rect");
+        assert_eq!(scroll, 0);
+        assert!(rows[ly as usize + 1].contains("[4343]"));
+        assert!(st.procs_popup_rect.is_some());
+
+        // Drag-copy columns line up with the buffer: select `4343` on the second list row.
+        let row = ly as usize + 1;
+        let byte = rows[row].find("4343").unwrap();
+        let col = UnicodeWidthStr::width(&rows[row][..byte]) as u16;
+        assert!(col > lx);
+        st.selection_anchor = Some((row, col));
+        st.selection_head = Some((row, col + 3));
+        assert_eq!(st.extract_selected_text().as_deref(), Some("4343"));
+
+        // The drag highlight is painted on top of the popup.
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        let cell = terminal.backend().buffer().cell((col, row as u16)).unwrap().clone();
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+
+        // Closing the overlay clears the geometry.
+        st.overlay = Overlay::None;
+        st.clear_selection();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        assert!(st.procs_list_rect.is_none() && st.procs_popup_rect.is_none());
     }
 
     #[test]
