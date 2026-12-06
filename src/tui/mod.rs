@@ -18,9 +18,10 @@ use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use crate::workspace::{self, WorkspaceAction};
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -251,6 +252,10 @@ impl WorkerEvent {
 
 /// Minimum spacing between redraws driven purely by streaming deltas (~30fps).
 const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const TITLE_SPINNER_INTERVAL: Duration = Duration::from_millis(250);
+/// OSC 9;4 progress indicator (ConEmu / Ghostty / WezTerm / Windows Terminal / cratonic).
+const OSC_PROGRESS_BUSY: &[u8] = b"\x1b]9;4;3;0\x07";
+const OSC_PROGRESS_CLEAR: &[u8] = b"\x1b]9;4;0;0\x07";
 /// Lifetime of a transient status-bar notice (mirrors `AppState::active_status_notice`).
 const STATUS_NOTICE_TTL: Duration = Duration::from_secs(3);
 
@@ -667,7 +672,8 @@ impl TerminalGuard {
             io::stdout(),
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableFocusChange
         )?;
         // Best-effort Kitty keyboard protocol so Shift+Enter is distinguishable from Enter
         // on Ghostty / iTerm2 / Kitty / WezTerm; terminals that do not support it ignore it.
@@ -681,11 +687,14 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        let mut out = io::stdout();
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+        let _ = io::Write::write_all(&mut out, OSC_PROGRESS_CLEAR);
         let _ = disable_raw_mode();
         let _ = execute!(
-            io::stdout(),
+            out,
             SetTitle(""),
+            DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
@@ -1257,8 +1266,11 @@ pub async fn run_tui(
     let mut term_events = EventStream::new();
     let mut all_expanded = false;
     let mut last_title = String::new();
+    let mut last_busy = false;
     let mut build_poll = tokio::time::interval(Duration::from_secs(3));
     build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut title_spinner = tokio::time::interval(TITLE_SPINNER_INTERVAL);
+    title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Redraw only when something changed: input and discrete state changes draw at once,
     // streaming-delta bursts are coalesced to at most one frame per `STREAM_FRAME_INTERVAL`.
@@ -1277,12 +1289,8 @@ pub async fn run_tui(
         let _ = cmd_tx.send(WorkerCmd::SendTurn(p));
     }
     loop {
+        sync_terminal_indicators(&state, &mut last_title, &mut last_busy);
         if dirty {
-            let title = state.terminal_title();
-            if title != last_title {
-                let _ = execute!(io::stdout(), SetTitle(&title));
-                last_title = title;
-            }
             terminal.draw(|f| render::draw(f, &mut state))?;
             last_draw = Instant::now();
             dirty = false;
@@ -1351,6 +1359,10 @@ pub async fn run_tui(
                     dirty = true;
                 }
             }
+            _ = title_spinner.tick(), if state.streaming => {
+                // Only animates the OSC tab title; never triggers a full TUI redraw.
+                state.tick_title_spinner();
+            }
             _ = tokio::time::sleep_until(pending_frame.unwrap_or(last_draw)), if pending_frame.is_some() => {
                 dirty = true;
             }
@@ -1369,6 +1381,32 @@ pub async fn run_tui(
     drop(_guard);
 
     Ok(state.reload_exit.take().unwrap_or(TuiExit::Quit))
+}
+
+/// Sync the terminal tab title (`OSC 0`) and busy progress indicator (`OSC 9;4`) only when
+/// their state actually changed. Never triggers a screen redraw.
+fn sync_terminal_indicators(state: &AppState, last_title: &mut String, last_busy: &mut bool) {
+    let mut out = io::stdout();
+    let mut wrote = false;
+    let title = state.terminal_title();
+    if title != *last_title {
+        let _ = execute!(out, SetTitle(&title));
+        *last_title = title;
+        wrote = true;
+    }
+    if state.streaming != *last_busy {
+        let seq = if state.streaming {
+            OSC_PROGRESS_BUSY
+        } else {
+            OSC_PROGRESS_CLEAR
+        };
+        let _ = io::Write::write_all(&mut out, seq);
+        *last_busy = state.streaming;
+        wrote = true;
+    }
+    if wrote {
+        let _ = io::Write::flush(&mut out);
+    }
 }
 
 /// Validate an agent's `zoe workspace rename|switch` request at once and answer the bridge.
@@ -1658,7 +1696,33 @@ fn handle_term_event(
     match ev {
         // Hover motion (any-event mouse tracking) changes nothing on screen.
         Event::Mouse(m) if m.kind == MouseEventKind::Moved => return false,
-        Event::FocusGained | Event::FocusLost => return false,
+        Event::FocusGained => {
+            state.tab_focused = true;
+            state.unseen_completion = false;
+            return false;
+        }
+        Event::FocusLost => {
+            state.tab_focused = false;
+            return false;
+        }
+        _ => {
+            // Any direct input proves the operator is looking at this tab, even on terminals
+            // that omit FocusGained.
+            if matches!(
+                ev,
+                Event::Key(_)
+                    | Event::Paste(_)
+                    | Event::Mouse(crossterm::event::MouseEvent {
+                        kind: MouseEventKind::Down(_),
+                        ..
+                    })
+            ) {
+                state.tab_focused = true;
+                state.unseen_completion = false;
+            }
+        }
+    }
+    match ev {
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => {
                 state.clear_selection();

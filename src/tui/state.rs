@@ -506,6 +506,12 @@ pub struct AppState {
 
     pub overlay: Overlay,
     pub custom_title: Option<String>,
+    /// Whether this terminal tab/window currently has focus (via `EnableFocusChange`).
+    pub tab_focused: bool,
+    /// Set when a turn completes while the tab is unfocused; cleared on focus or user input.
+    pub unseen_completion: bool,
+    /// Braille spinner frame index for the animated tab title while `streaming`.
+    pub title_spinner: usize,
     pub new_build_available: bool,
     /// Set when the worker is ready to `exec` into a fresh process (`/reload`, `/mv`, `/cd`).
     pub reload_exit: Option<super::TuiExit>,
@@ -584,6 +590,9 @@ impl AppState {
             status_notice: None,
             overlay: Overlay::None,
             custom_title: None,
+            tab_focused: true,
+            unseen_completion: false,
+            title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
             workspace_move_in_flight: false,
@@ -799,8 +808,12 @@ impl AppState {
 
     /// The in-flight turn/command ended (finished, failed, or cancelled).
     pub fn stop_streaming(&mut self) {
+        if self.streaming && !self.tab_focused && !self.cancelling {
+            self.unseen_completion = true;
+        }
         self.streaming = false;
         self.cancelling = false;
+        self.title_spinner = 0;
     }
 
     /// Request cancellation of the in-flight turn. Returns `false` (no-op) when nothing is
@@ -824,14 +837,25 @@ impl AppState {
         let anchor_block = self.blocks.len();
         self.blocks.push(Block::User { text: prompt });
         self.streaming = true;
+        self.unseen_completion = false;
+        self.title_spinner = 0;
         // Anchor viewport at the start of this turn so streaming NEVER drags user to the bottom.
         self.scroll_mode = ScrollMode::AnchorTurn { anchor_block };
     }
 
-    /// Format the terminal tab/window title: `<workspace>[: <custom>] · zoe`, prefixed with `● `
-    /// while streaming so active tabs stand out at a glance. Control characters are stripped so
-    /// OSC title sequences can never be broken.
+    /// Advance the tab-title spinner by one frame while streaming.
+    pub fn tick_title_spinner(&mut self) {
+        if self.streaming {
+            self.title_spinner = self.title_spinner.wrapping_add(1);
+        }
+    }
+
+    /// Format the terminal tab/window title: `<workspace>[: <custom>] · zoe`, prefixed with an
+    /// animated Braille spinner while streaming, or `● ` when a turn completed while the tab was
+    /// unfocused (awaiting attention). Control characters are stripped so OSC title sequences can
+    /// never be broken.
     pub fn terminal_title(&self) -> String {
+        const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let raw_ws = std::path::Path::new(&self.workdir)
             .file_name()
             .and_then(|s| s.to_str())
@@ -849,6 +873,9 @@ impl AppState {
             None => format!("{ws} · zoe"),
         };
         if self.streaming {
+            let frame = SPINNER[self.title_spinner % SPINNER.len()];
+            format!("{frame} {base}")
+        } else if self.unseen_completion {
             format!("● {base}")
         } else {
             base
@@ -2355,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_title_shows_workspace_streaming_and_custom_title() {
+    fn terminal_title_shows_workspace_spinner_unseen_and_custom_title() {
         let mut s = AppState::new(
             "gemini-4-neon".into(),
             "sess".into(),
@@ -2366,16 +2393,38 @@ mod tests {
         );
         assert_eq!(s.terminal_title(), "demo · zoe");
 
+        // Active streaming shows an animated Braille spinner.
         s.streaming = true;
-        assert_eq!(s.terminal_title(), "● demo · zoe");
+        assert_eq!(s.terminal_title(), "⠋ demo · zoe");
+        s.tick_title_spinner();
+        assert_eq!(s.terminal_title(), "⠙ demo · zoe");
 
         s.custom_title = Some("auth\x1b]0;refactor\n".into());
-        assert_eq!(s.terminal_title(), "● demo: auth ]0;refactor · zoe");
+        assert_eq!(s.terminal_title(), "⠙ demo: auth ]0;refactor · zoe");
 
-        s.streaming = false;
+        // Finishing while focused clears the indicator without leaving an unseen dot.
+        s.tab_focused = true;
+        s.stop_streaming();
         assert_eq!(s.terminal_title(), "demo: auth ]0;refactor · zoe");
 
+        // Finishing while unfocused switches to a static `●` awaiting-attention dot.
+        s.streaming = true;
+        s.tab_focused = false;
+        s.stop_streaming();
+        assert!(s.unseen_completion);
+        assert_eq!(s.terminal_title(), "● demo: auth ]0;refactor · zoe");
+
+        // Regaining focus or starting a new turn clears the unseen dot.
+        s.unseen_completion = false;
         s.custom_title = None;
+        assert_eq!(s.terminal_title(), "demo · zoe");
+
+        // Explicit cancel while unfocused does not leave an unseen-completion dot.
+        s.streaming = true;
+        s.tab_focused = false;
+        s.cancelling = true;
+        s.stop_streaming();
+        assert!(!s.unseen_completion);
         assert_eq!(s.terminal_title(), "demo · zoe");
     }
 
