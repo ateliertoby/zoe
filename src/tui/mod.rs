@@ -13,7 +13,9 @@ use crate::config::{
 };
 use crate::provider::{Usage, build_provider};
 use crate::session::BoundaryKind;
+use crate::physics::proxy::{WorkspaceBridgeCall, WorkspaceBridgeResponse};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
+use crate::workspace::{self, WorkspaceAction};
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -36,11 +38,17 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
-/// Outcome of a TUI session: normal exit or in-place reload into a fresh binary.
+/// Outcome of a TUI session: normal exit or in-place reload into a fresh binary, possibly in a
+/// different workspace directory (`/mv`, `/cd`, `zoe workspace ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiExit {
     Quit,
-    Reload { session_id: String },
+    Reload {
+        workdir: PathBuf,
+        session_id: String,
+        /// Prompt auto-submitted as the first turn after the reload.
+        continue_prompt: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +166,19 @@ enum WorkerCmd {
         session_only: bool,
     },
     Reload,
+    /// Rename the workspace or move the session elsewhere, then reload in the new directory.
+    WorkspaceMove {
+        action: WorkspaceAction,
+        target: String,
+        continue_prompt: Option<String>,
+    },
+}
+
+/// An accepted agent-initiated workspace move waiting for the in-flight turn to wind down.
+struct PendingWorkspaceMove {
+    action: WorkspaceAction,
+    target: String,
+    new_workdir: PathBuf,
 }
 
 enum WorkerEvent {
@@ -204,8 +225,14 @@ enum WorkerEvent {
         detail: Option<String>,
         is_error: bool,
     },
-    ReloadReady(String),
+    ReloadReady {
+        workdir: PathBuf,
+        session_id: String,
+        continue_prompt: Option<String>,
+    },
     ReloadFailed(String),
+    /// A `/mv` / `/cd` / bridge workspace move failed; the session keeps running in place.
+    WorkspaceFailed(String),
     /// Local estimate of the baseline context the next turn would send.
     ContextEstimate(u64),
     /// `/clear` (manual or automatic) rolled the log over into a new chained session file.
@@ -674,6 +701,7 @@ pub async fn run_tui(
     keepwarm_secs: u64,
     brief_cfg: BriefConfig,
     binary_watch: Option<BinaryWatch>,
+    initial_prompt: Option<String>,
 ) -> Result<TuiExit> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
@@ -702,6 +730,10 @@ pub async fn run_tui(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerEvent>();
     // `true` asks the in-flight turn to stop; reset to `false` before every new turn.
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    // Sandboxed `zoe workspace rename|switch` calls arrive here via the proxy's local bridge.
+    let (ws_bridge_tx, mut ws_bridge_rx) = mpsc::channel::<WorkspaceBridgeCall>(4);
+    agent.physics().set_workspace_handler(ws_bridge_tx);
+    let live_workdir = agent.workdir().to_path_buf();
 
     // Dedicated background worker owns `Agent` so the TUI stays 100% responsive during turns.
     let worker_binary_watch = binary_watch.clone();
@@ -1141,12 +1173,65 @@ pub async fn run_tui(
                     };
                     match watch.preflight().await {
                         Ok(()) => {
-                            let sid = agent.session().id().to_string();
-                            let _ = ev_tx.send(WorkerEvent::ReloadReady(sid));
+                            let _ = ev_tx.send(WorkerEvent::ReloadReady {
+                                workdir: agent.workdir().to_path_buf(),
+                                session_id: agent.session().id().to_string(),
+                                continue_prompt: None,
+                            });
                             break;
                         }
                         Err(e) => {
                             let _ = ev_tx.send(WorkerEvent::ReloadFailed(format!("{e:#}")));
+                        }
+                    }
+                }
+                WorkerCmd::WorkspaceMove {
+                    action,
+                    target,
+                    continue_prompt,
+                } => {
+                    // Everything that can fail cheaply runs before the filesystem is touched.
+                    let Some(watch) = worker_binary_watch.as_ref() else {
+                        let _ = ev_tx.send(WorkerEvent::WorkspaceFailed(
+                            "cannot determine executable path for reload".into(),
+                        ));
+                        continue;
+                    };
+                    if let Err(e) = watch.preflight().await {
+                        let _ = ev_tx.send(WorkerEvent::WorkspaceFailed(format!("{e:#}")));
+                        continue;
+                    }
+                    let sid = agent.session().id().to_string();
+                    let wd = agent.workdir().to_path_buf();
+                    let checked = match action {
+                        WorkspaceAction::Rename => workspace::validate_rename(&wd, &target, &sid),
+                        WorkspaceAction::Switch => workspace::validate_switch(&wd, &target),
+                    };
+                    if let Err(e) = checked {
+                        let _ = ev_tx.send(WorkerEvent::WorkspaceFailed(format!("{e:#}")));
+                        continue;
+                    }
+                    // Quiesce any background brief write before touching the workspace directory.
+                    if let Some(t) = brief_task.take() {
+                        t.abort();
+                        let _ = t.await;
+                    }
+                    agent.drop_external_sessions();
+                    let res = match action {
+                        WorkspaceAction::Rename => workspace::rename_workspace(&wd, &target, &sid),
+                        WorkspaceAction::Switch => workspace::switch_workspace(&wd, &target, &sid),
+                    };
+                    match res {
+                        Ok(res) => {
+                            let _ = ev_tx.send(WorkerEvent::ReloadReady {
+                                workdir: res.new_workdir,
+                                session_id: res.session_id,
+                                continue_prompt,
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::WorkspaceFailed(format!("{e:#}")));
                         }
                     }
                 }
@@ -1182,6 +1267,15 @@ pub async fn run_tui(
     let mut pending_frame: Option<Instant> = None;
     let mut ev_open = true;
     let mut term_open = true;
+    let mut ws_bridge_open = true;
+    let mut pending_move: Option<PendingWorkspaceMove> = None;
+
+    // An agent-initiated workspace move continues seamlessly in the new directory.
+    if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
+        state.push_user_turn(p.clone());
+        let _ = cancel_tx.send(false);
+        let _ = cmd_tx.send(WorkerCmd::SendTurn(p));
+    }
     loop {
         if dirty {
             let title = state.terminal_title();
@@ -1215,11 +1309,32 @@ pub async fn run_tui(
                     urgent |= !more.is_stream_delta();
                     handle_worker_event(&mut state, more, &cmd_tx);
                 }
+                // The turn (or command) that requested a workspace move has wound down.
+                if pending_move.is_some() && !state.streaming && !state.should_quit {
+                    dispatch_pending_move(&mut state, &mut pending_move, &cmd_tx);
+                    urgent = true;
+                }
                 if urgent || last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
                     dirty = true;
                 } else {
                     pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
                 }
+            }
+            maybe_call = ws_bridge_rx.recv(), if ws_bridge_open => {
+                let Some(call) = maybe_call else {
+                    ws_bridge_open = false;
+                    continue;
+                };
+                handle_workspace_bridge_call(
+                    &mut state,
+                    call,
+                    &live_workdir,
+                    binary_watch.is_some(),
+                    &mut pending_move,
+                    &cmd_tx,
+                    &cancel_tx,
+                );
+                dirty = true;
             }
             maybe_tev = term_events.next(), if term_open => {
                 match maybe_tev {
@@ -1253,10 +1368,108 @@ pub async fn run_tui(
     let _ = worker_handle.await;
     drop(_guard);
 
-    Ok(match state.reload_session_id {
-        Some(session_id) => TuiExit::Reload { session_id },
-        None => TuiExit::Quit,
-    })
+    Ok(state.reload_exit.take().unwrap_or(TuiExit::Quit))
+}
+
+/// Validate an agent's `zoe workspace rename|switch` request at once and answer the bridge.
+/// An accepted move is deferred until the in-flight turn ends (it is cancelled so the agent
+/// stops promptly), keeping the worker - which owns the `Agent` - free of any lock-step wait.
+fn handle_workspace_bridge_call(
+    state: &mut AppState,
+    call: WorkspaceBridgeCall,
+    workdir: &Path,
+    can_reload: bool,
+    pending_move: &mut Option<PendingWorkspaceMove>,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) {
+    let WorkspaceBridgeCall { req, reply } = call;
+    if reply.is_closed() {
+        return;
+    }
+    let checked = if !can_reload {
+        Err("cannot determine zoe's executable path for an in-place reload".to_string())
+    } else if pending_move.is_some()
+        || state.workspace_move_in_flight
+        || state.reload_exit.is_some()
+    {
+        Err("a workspace move or reload is already in progress".to_string())
+    } else {
+        match req.action {
+            WorkspaceAction::Rename => {
+                workspace::validate_rename(workdir, &req.target, &state.session_id)
+            }
+            WorkspaceAction::Switch => workspace::validate_switch(workdir, &req.target),
+        }
+        .map_err(|e| format!("{e:#}"))
+    };
+    let new_workdir = match checked {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = reply.send(Err(msg));
+            return;
+        }
+    };
+    let verb = req.action.past_tense();
+    let message = format!(
+        "[zoe] workspace move accepted ({verb} -> {}). This turn ends now; zoe will perform the \
+         move and reload there automatically. Do not run further commands.",
+        new_workdir.display()
+    );
+    // If the bridge caller already timed out and dropped `reply`, discard the request rather
+    // than performing an unacknowledged move.
+    if reply
+        .send(Ok(WorkspaceBridgeResponse {
+            ok: true,
+            new_workdir: new_workdir.display().to_string(),
+            message,
+        }))
+        .is_err()
+    {
+        return;
+    }
+    state.push_notice(
+        format!(
+            "[workspace] agent requested: {verb} to {} (reloading after this turn)",
+            new_workdir.display()
+        ),
+        false,
+    );
+    *pending_move = Some(PendingWorkspaceMove {
+        action: req.action,
+        target: req.target,
+        new_workdir,
+    });
+    if state.streaming {
+        if state.begin_cancel() {
+            let _ = cancel_tx.send(true);
+        }
+    } else {
+        dispatch_pending_move(state, pending_move, cmd_tx);
+    }
+}
+
+/// Hand an accepted workspace move to the worker once nothing else is in flight.
+fn dispatch_pending_move(
+    state: &mut AppState,
+    pending_move: &mut Option<PendingWorkspaceMove>,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+) {
+    let Some(mv) = pending_move.take() else {
+        return;
+    };
+    state.workspace_move_in_flight = true;
+    let verb = mv.action.past_tense();
+    state.streaming = true;
+    state.set_status_notice(format!("moving workspace to {}...", mv.new_workdir.display()));
+    let _ = cmd_tx.send(WorkerCmd::WorkspaceMove {
+        action: mv.action,
+        target: mv.target,
+        continue_prompt: Some(format!(
+            "[harness] Workspace {verb} to {}. Continue completing the operator's request.",
+            mv.new_workdir.display()
+        )),
+    });
 }
 
 fn handle_worker_event(
@@ -1409,10 +1622,23 @@ fn handle_worker_event(
                 state.push_notice(msg, is_error);
             }
         }
-        WorkerEvent::ReloadReady(session_id) => {
+        WorkerEvent::ReloadReady {
+            workdir,
+            session_id,
+            continue_prompt,
+        } => {
             state.stop_streaming();
-            state.reload_session_id = Some(session_id);
+            state.reload_exit = Some(TuiExit::Reload {
+                workdir,
+                session_id,
+                continue_prompt,
+            });
             state.should_quit = true;
+        }
+        WorkerEvent::WorkspaceFailed(err) => {
+            state.workspace_move_in_flight = false;
+            state.stop_streaming();
+            state.push_notice(format!("[workspace error] {err}"), true);
         }
         WorkerEvent::ReloadFailed(err) => {
             state.stop_streaming();
@@ -1729,6 +1955,34 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
+                    "/help" => state.push_notice(state::HELP_TEXT, false),
+                    _ if slash_arg(trimmed, "/mv").is_some()
+                        || slash_arg(trimmed, "/cd").is_some() =>
+                    {
+                        let (action, arg) = match slash_arg(trimmed, "/mv") {
+                            Some(arg) => (WorkspaceAction::Rename, arg),
+                            None => (WorkspaceAction::Switch, slash_arg(trimmed, "/cd").flatten()),
+                        };
+                        match arg {
+                            Some(target) => {
+                                state.workspace_move_in_flight = true;
+                                state.streaming = true;
+                                state.set_status_notice(format!(
+                                    "{} workspace -> {target}...",
+                                    match action {
+                                        WorkspaceAction::Rename => "renaming",
+                                        WorkspaceAction::Switch => "switching",
+                                    }
+                                ));
+                                let _ = cmd_tx.send(WorkerCmd::WorkspaceMove {
+                                    action,
+                                    target: target.to_string(),
+                                    continue_prompt: None,
+                                });
+                            }
+                            None => state.push_notice("usage: /mv <new-name|path>  ·  /cd <dir>", true),
+                        }
+                    }
                     "/reload" | "/restart" => {
                         state.streaming = true;
                         state.set_status_notice("checking binary for in-place reload...");

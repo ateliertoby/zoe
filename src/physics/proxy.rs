@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Law 3 guard policy: which hosts may receive irreversible (mutating) outbound requests.
@@ -305,6 +305,36 @@ pub const BRIDGE_TOKEN_HEADER: &str = "x-zoe-token";
 /// Hard cap on `/__zoe/review` JSON request body size (256 KiB).
 const MAX_REVIEW_BRIDGE_BODY: usize = 256 * 1024;
 
+/// Origin-form localhost bridge path letting sandboxed agents ask the attached interactive zoe
+/// session to rename the workspace or move the session into another directory.
+pub const WORKSPACE_BRIDGE_PATH: &str = "/__zoe/workspace";
+/// How long `/__zoe/workspace` waits for the interactive session to accept or refuse a move.
+const WORKSPACE_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceBridgeRequest {
+    pub action: crate::workspace::WorkspaceAction,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceBridgeResponse {
+    pub ok: bool,
+    pub new_workdir: String,
+    pub message: String,
+}
+
+/// A workspace move request forwarded to the interactive session; `reply` carries the verdict.
+pub struct WorkspaceBridgeCall {
+    pub req: WorkspaceBridgeRequest,
+    pub reply: oneshot::Sender<Result<WorkspaceBridgeResponse, String>>,
+}
+
+/// How long `/__zoe/*` waits to read a JSON request body.
+const BRIDGE_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type WorkspaceHandler = Arc<Mutex<Option<mpsc::Sender<WorkspaceBridgeCall>>>>;
+
 #[derive(serde::Deserialize)]
 struct ReviewBridgeRequest {
     profile: Option<String>,
@@ -345,6 +375,7 @@ struct ProxyState {
     upstream_tls: Arc<ClientConfig>,
     policy: Arc<GuardPolicy>,
     bridge_token: String,
+    workspace_handler: WorkspaceHandler,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
@@ -353,6 +384,7 @@ pub struct MitmProxy {
     ca_cert_path: PathBuf,
     policy: Arc<GuardPolicy>,
     bridge_token: String,
+    workspace_handler: WorkspaceHandler,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -405,11 +437,13 @@ impl MitmProxy {
 
         let policy = Arc::new(policy);
         let bridge_token = generate_bridge_token();
+        let workspace_handler: WorkspaceHandler = Arc::new(Mutex::new(None));
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
             policy: Arc::clone(&policy),
             bridge_token: bridge_token.clone(),
+            workspace_handler: Arc::clone(&workspace_handler),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -446,8 +480,17 @@ impl MitmProxy {
             ca_cert_path,
             policy,
             bridge_token,
+            workspace_handler,
             shutdown_tx: Some(shutdown_tx),
         })
+    }
+
+    /// Attach the interactive session that services `POST /__zoe/workspace` requests.
+    pub fn set_workspace_handler(&self, tx: mpsc::Sender<WorkspaceBridgeCall>) {
+        *self
+            .workspace_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     pub fn port(&self) -> u16 {
@@ -565,6 +608,9 @@ async fn handle_proxy_request(
     if req.uri().authority().is_none() && req.uri().path() == REVIEW_BRIDGE_PATH {
         return Ok(handle_review_bridge(state, req).await);
     }
+    if req.uri().authority().is_none() && req.uri().path() == WORKSPACE_BRIDGE_PATH {
+        return Ok(handle_workspace_bridge(state, req).await);
+    }
 
     // Plain HTTP proxy request: http://host[:port]/path
     let uri = req.uri().clone();
@@ -581,15 +627,17 @@ async fn handle_proxy_request(
     Ok(guard_and_forward(state, "http", host, port, path, req).await)
 }
 
-async fn handle_review_bridge(
-    state: Arc<ProxyState>,
+/// Shared `/__zoe/*` bridge gate: POST only, valid `X-Zoe-Token`, body <= 256 KiB.
+async fn read_bridge_body(
+    state: &ProxyState,
     req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+    tag: &str,
+) -> std::result::Result<Vec<u8>, Response<Full<Bytes>>> {
     if req.method() != Method::POST {
-        return text_response(
+        return Err(text_response(
             StatusCode::METHOD_NOT_ALLOWED,
-            "[zoe-review] expected POST\n",
-        );
+            format!("[{tag}] expected POST\n"),
+        ));
     }
     let provided = req
         .headers()
@@ -597,31 +645,122 @@ async fn handle_review_bridge(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if provided.is_empty() || provided != state.bridge_token {
-        return text_response(
+        return Err(text_response(
             StatusCode::FORBIDDEN,
-            "[zoe-review] invalid or missing X-Zoe-Token\n",
-        );
+            format!("[{tag}] invalid or missing X-Zoe-Token\n"),
+        ));
     }
 
     let mut body_bytes = Vec::new();
     let mut incoming = req.into_body();
-    while let Some(frame_res) = incoming.frame().await {
-        let Ok(frame) = frame_res else {
+    let read_res = tokio::time::timeout(BRIDGE_BODY_TIMEOUT, async {
+        while let Some(frame_res) = incoming.frame().await {
+            let Ok(frame) = frame_res else {
+                return Err(text_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("[{tag}] failed to read request body\n"),
+                ));
+            };
+            if let Some(data) = frame.data_ref() {
+                if body_bytes.len().saturating_add(data.len()) > MAX_REVIEW_BRIDGE_BODY {
+                    return Err(text_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!("[{tag}] request body exceeds 256 KiB limit\n"),
+                    ));
+                }
+                body_bytes.extend_from_slice(data);
+            }
+        }
+        Ok(body_bytes)
+    })
+    .await;
+    match read_res {
+        Ok(res) => res,
+        Err(_) => Err(text_response(
+            StatusCode::REQUEST_TIMEOUT,
+            format!("[{tag}] timed out reading request body\n"),
+        )),
+    }
+}
+
+fn json_response<T: serde::Serialize>(value: &T) -> Response<Full<Bytes>> {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(json)))
+        .unwrap()
+}
+
+async fn handle_workspace_bridge(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let body_bytes = match read_bridge_body(&state, req, "zoe-workspace").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let parsed: WorkspaceBridgeRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
             return text_response(
                 StatusCode::BAD_REQUEST,
-                "[zoe-review] failed to read request body\n",
+                format!("[zoe-workspace] invalid JSON body: {e}\n"),
             );
-        };
-        if let Some(data) = frame.data_ref() {
-            if body_bytes.len().saturating_add(data.len()) > MAX_REVIEW_BRIDGE_BODY {
-                return text_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "[zoe-review] request body exceeds 256 KiB limit\n",
-                );
-            }
-            body_bytes.extend_from_slice(data);
+        }
+    };
+    let handler = state
+        .workspace_handler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(handler) = handler else {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "[zoe-workspace] no interactive zoe session attached to handle workspace move\n",
+        );
+    };
+    let (reply, reply_rx) = oneshot::channel();
+    match handler.try_send(WorkspaceBridgeCall { req: parsed, reply }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            return text_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "[zoe-workspace] another workspace request is already queued\n",
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "[zoe-workspace] no interactive zoe session attached to handle workspace move\n",
+            );
         }
     }
+    match tokio::time::timeout(WORKSPACE_BRIDGE_TIMEOUT, reply_rx).await {
+        Ok(Ok(Ok(resp))) => json_response(&resp),
+        Ok(Ok(Err(msg))) => text_response(
+            StatusCode::BAD_REQUEST,
+            format!("[zoe-workspace] {}\n", msg.trim_end()),
+        ),
+        Ok(Err(_)) => text_response(
+            StatusCode::BAD_REQUEST,
+            "[zoe-workspace] interactive zoe session dropped the request\n",
+        ),
+        Err(_) => text_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "[zoe-workspace] timed out waiting for the interactive zoe session\n",
+        ),
+    }
+}
+
+async fn handle_review_bridge(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let body_bytes = match read_bridge_body(&state, req, "zoe-review").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
 
     let parsed: ReviewBridgeRequest = match serde_json::from_slice(&body_bytes) {
         Ok(r) => r,
@@ -647,13 +786,7 @@ async fn handle_review_bridge(
     .await
     {
         Ok((reviewer, review)) => {
-            let resp = ReviewBridgeResponse { reviewer, review };
-            let json = serde_json::to_vec(&resp).unwrap_or_default();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(json)))
-                .unwrap()
+            json_response(&ReviewBridgeResponse { reviewer, review })
         }
         Err(e) => text_response(StatusCode::BAD_GATEWAY, format!("[zoe-review] {e}\n")),
     }
@@ -1099,6 +1232,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn workspace_bridge_enforces_token_and_forwards_to_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = MitmProxy::start(dir.path().join("ca.pem"), &[], None).await.unwrap();
+        let url = format!("http://127.0.0.1:{}{WORKSPACE_BRIDGE_PATH}", proxy.port());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = r#"{"action":"switch","target":"../other"}"#;
+
+        // Missing / wrong token -> 403.
+        let r = client.post(&url).body(body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, "wrong-token")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // Valid token, no handler attached -> 400.
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, proxy.bridge_token())
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(r.text().await.unwrap().contains("no interactive zoe session"));
+
+        // Attached handler: accept a switch, refuse a rename.
+        let (tx, mut rx) = mpsc::channel::<WorkspaceBridgeCall>(4);
+        proxy.set_workspace_handler(tx);
+        tokio::spawn(async move {
+            while let Some(call) = rx.recv().await {
+                let res = match call.req.action {
+                    crate::workspace::WorkspaceAction::Switch => Ok(WorkspaceBridgeResponse {
+                        ok: true,
+                        new_workdir: format!("/resolved/{}", call.req.target),
+                        message: "switching".into(),
+                    }),
+                    crate::workspace::WorkspaceAction::Rename => Err("nope".to_string()),
+                };
+                let _ = call.reply.send(res);
+            }
+        });
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, proxy.bridge_token())
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let resp: WorkspaceBridgeResponse = r.json().await.unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.new_workdir, "/resolved/../other");
+        assert_eq!(resp.message, "switching");
+
+        let r = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, proxy.bridge_token())
+            .body(r#"{"action":"rename","target":"x"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.text().await.unwrap(), "[zoe-workspace] nope\n");
     }
 
     #[test]

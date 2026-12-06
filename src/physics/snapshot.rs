@@ -242,6 +242,8 @@ impl SnapshotEngine {
         let legacy_path = store_dir.join("timeline.json");
         if jsonl_path.exists() {
             let (mut timeline, current_entries) = load_timeline_jsonl(&jsonl_path)?;
+            // A renamed workspace keeps its store; reflect the live path, not the recorded one.
+            timeline.workdir = workdir.clone();
             merge_ignore_rules(&mut timeline.ignore_dirs, load_zoeignore(&workdir));
             return Ok(Self {
                 workdir,

@@ -90,6 +90,14 @@ impl PhysicsRuntime {
         self.proxy.ca_cert_path()
     }
 
+    /// Attach the interactive session that services `zoe workspace rename|switch` bridge calls.
+    pub fn set_workspace_handler(
+        &self,
+        tx: tokio::sync::mpsc::Sender<proxy::WorkspaceBridgeCall>,
+    ) {
+        self.proxy.set_workspace_handler(tx);
+    }
+
     /// Allow `host` for the remainder of this process without modifying `config.toml`.
     pub fn allow_host_session(&self, host: &str) -> bool {
         self.proxy.allow_session(host)

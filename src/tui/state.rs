@@ -175,6 +175,24 @@ impl Block {
     }
 }
 
+/// `/help` command reference.
+pub const HELP_TEXT: &str = "commands:\n\
+  /model [profile [effort]]   switch model (no arg: picker)\n\
+  /effort <level>             change reasoning effort\n\
+  /review [profile]           independent tool-free review of the diff\n\
+  /compact [focus]            summarize the context\n\
+  /clear [--blank]            fresh context (handoff from .zoe/brief.md)\n\
+  /brief                      show .zoe/brief.md\n\
+  /rewind | /timeline         browse snapshots and rewind the disk\n\
+  /allow [--session] [--tcp] <host> ...   allow mutating requests\n\
+  /mv <name|path>             rename this workspace and reload in place\n\
+  /cd <dir>                   move this session into another directory and reload there\n\
+  /quota                      plan quota\n\
+  /title [text]               set the tab title\n\
+  /expand | /collapse         expand/collapse all blocks\n\
+  /reload                     exec the freshly built binary, keeping the session\n\
+  /quit                       exit";
+
 /// Number of trailing timeline entries hydrated into `blocks` on startup / `--resume` / `/reload`.
 pub const INITIAL_HYDRATE_ENTRIES: usize = 120;
 /// Number of timeline entries hydrated per `Load earlier history` click.
@@ -489,7 +507,10 @@ pub struct AppState {
     pub overlay: Overlay,
     pub custom_title: Option<String>,
     pub new_build_available: bool,
-    pub reload_session_id: Option<String>,
+    /// Set when the worker is ready to `exec` into a fresh process (`/reload`, `/mv`, `/cd`).
+    pub reload_exit: Option<super::TuiExit>,
+    /// True while a `/mv`, `/cd`, or bridge workspace move is executing in the worker.
+    pub workspace_move_in_flight: bool,
     pub should_quit: bool,
 
     /// Directory holding the session `.jsonl` / `.blobs` files (`None` for ephemeral sessions).
@@ -564,7 +585,8 @@ impl AppState {
             overlay: Overlay::None,
             custom_title: None,
             new_build_available: false,
-            reload_session_id: None,
+            reload_exit: None,
+            workspace_move_in_flight: false,
             should_quit: false,
             sessions_dir: None,
             deferred_timeline: timeline[..window_start].to_vec(),

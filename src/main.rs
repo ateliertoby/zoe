@@ -92,6 +92,12 @@ struct AgentFlags {
     /// Disable OS process sandbox (for debugging / nested sandboxes)
     #[arg(long)]
     no_sandbox: bool,
+    /// Internal: prompt auto-submitted as the first turn after a workspace-move reload
+    #[arg(long, hide = true)]
+    continue_prompt: Option<String>,
+    /// Internal: directory the operator originally launched zoe from (before any workspace move)
+    #[arg(long, hide = true)]
+    initial_workdir: Option<PathBuf>,
 }
 
 impl AgentFlags {
@@ -105,6 +111,8 @@ impl AgentFlags {
             show_thinking: self.show_thinking || fallback.show_thinking,
             plain: self.plain || fallback.plain,
             no_sandbox: self.no_sandbox || fallback.no_sandbox,
+            continue_prompt: self.continue_prompt.or(fallback.continue_prompt),
+            initial_workdir: self.initial_workdir.or(fallback.initial_workdir),
         }
     }
 }
@@ -129,6 +137,20 @@ enum AuthAction {
 enum LoginTarget {
     /// Authenticate with your ChatGPT Codex subscription via OpenAI device-code OAuth
     Codex,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceSubcommand {
+    /// Rename the current workspace directory (a bare name stays next to it) and reload there
+    Rename {
+        /// New name or path
+        target: String,
+    },
+    /// Move the active session into another directory (created if missing) and reload there
+    Switch {
+        /// Target directory
+        target: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,6 +226,11 @@ enum Commands {
         effort: Option<String>,
         /// Task prompt (read from stdin when omitted and stdin is piped)
         prompt: Vec<String>,
+    },
+    /// Rename the workspace or move this session elsewhere (via the attached interactive zoe)
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceSubcommand,
     },
     /// Run live verification of all 3 physics laws on this machine
     Verify,
@@ -530,6 +557,13 @@ async fn run_chat_plain(
     );
     eprintln!("\x1b[2mcommands: /timeline  /diff [--bytes]  /rewind <step>  /reload  /quit\x1b[0m");
 
+    if let Some(p) = flags.continue_prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+        eprintln!("\n\x1b[1;32m>\x1b[0m {p}");
+        if let Err(e) = run_turn_cli(&mut agent, p, flags.show_thinking).await {
+            eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
+        }
+    }
+
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
 
@@ -554,8 +588,13 @@ async fn run_chat_plain(
             match watch.preflight().await {
                 Ok(()) => {
                     let sid = agent.session().id().to_string();
+                    let workdir = agent.workdir().to_path_buf();
                     drop(agent);
-                    return Ok(zoe::tui::TuiExit::Reload { session_id: sid });
+                    return Ok(zoe::tui::TuiExit::Reload {
+                        workdir,
+                        session_id: sid,
+                        continue_prompt: None,
+                    });
                 }
                 Err(e) => {
                     eprintln!("[zoe] reload error: {e:#}");
@@ -607,6 +646,8 @@ fn build_reload_args(
     explicit_store: Option<&Path>,
     flags: &AgentFlags,
     session_id: &str,
+    continue_prompt: Option<&str>,
+    initial_workdir: Option<&Path>,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "-C".into(),
@@ -627,27 +668,61 @@ fn build_reload_args(
     if flags.show_thinking {
         args.push("--show-thinking".into());
     }
+    if let Some(p) = continue_prompt {
+        args.push("--continue-prompt".into());
+        args.push(p.into());
+    }
+    if let Some(orig) = initial_workdir {
+        args.push("--initial-workdir".into());
+        args.push(orig.as_os_str().to_os_string());
+    }
     args
 }
 
 fn exec_reload(
     binary_watch: Option<&zoe::tui::BinaryWatch>,
+    old_workdir: &Path,
     workdir: &Path,
     explicit_store: Option<&Path>,
     flags: &AgentFlags,
     session_id: &str,
+    continue_prompt: Option<&str>,
+    initial_workdir: Option<&Path>,
 ) -> Result<()> {
     let watch = binary_watch.context("cannot determine executable path for reload")?;
-    let args = build_reload_args(workdir, explicit_store, flags, session_id);
+    // If zoe's own executable lived inside a renamed workspace, rebase its path into the new dir.
+    let exe_path = if workdir != old_workdir
+        && let Ok(rel) = watch.path().strip_prefix(old_workdir)
+        && !watch.path().exists()
+    {
+        workdir.join(rel)
+    } else {
+        watch.path().to_path_buf()
+    };
+    let args = build_reload_args(
+        workdir,
+        explicit_store,
+        flags,
+        session_id,
+        continue_prompt,
+        initial_workdir,
+    );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(watch.path()).args(&args).exec();
-        bail!("failed to exec {}: {err}", watch.path().display());
+        // The old cwd may have been renamed away; children should start in the live workspace.
+        std::env::set_current_dir(workdir)
+            .with_context(|| format!("cd into {}", workdir.display()))?;
+        let err = std::process::Command::new(&exe_path).args(&args).exec();
+        bail!(
+            "failed to exec {}: {err}\nResume manually with:\n  cd {} && zoe --resume {session_id}",
+            exe_path.display(),
+            zoe::workspace::shell_quote(workdir),
+        );
     }
     #[cfg(not(unix))]
     {
-        let _ = (watch, args);
+        let _ = (exe_path, args);
         bail!("/reload is only supported on Unix (macOS/Linux)");
     }
 }
@@ -679,17 +754,57 @@ async fn main() -> Result<()> {
                     file_cfg.cache.keepwarm_secs,
                     file_cfg.brief.clone(),
                     binary_watch.clone(),
+                    flags.continue_prompt.clone(),
                 )
                 .await?
             };
-            if let zoe::tui::TuiExit::Reload { session_id } = exit {
-                exec_reload(
-                    binary_watch.as_ref(),
-                    &wd,
-                    explicit_store.as_deref(),
-                    &flags,
-                    &session_id,
-                )?;
+            match exit {
+                zoe::tui::TuiExit::Reload {
+                    workdir: new_wd,
+                    session_id,
+                    continue_prompt,
+                } => {
+                    let orig_wd = flags.initial_workdir.clone().or_else(|| {
+                        if new_wd != wd {
+                            Some(wd.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    // A custom store outside the old workspace stays as-is; one inside a moved
+                    // workspace uses the new workspace's default store (or its rebased path if it
+                    // moved along with a rename).
+                    let rebased_store = explicit_store.as_deref().and_then(|s| {
+                        if new_wd == wd {
+                            Some(s.to_path_buf())
+                        } else if let Ok(rel) = s.strip_prefix(&wd) {
+                            let moved = new_wd.join(rel);
+                            moved.exists().then_some(moved)
+                        } else {
+                            None
+                        }
+                    });
+                    exec_reload(
+                        binary_watch.as_ref(),
+                        &wd,
+                        &new_wd,
+                        rebased_store.as_deref(),
+                        &flags,
+                        &session_id,
+                        continue_prompt.as_deref(),
+                        orig_wd.as_deref(),
+                    )?;
+                }
+                zoe::tui::TuiExit::Quit => {
+                    if let Some(orig) = flags.initial_workdir.as_ref()
+                        && *orig != wd
+                    {
+                        eprintln!(
+                            "[zoe] workspace moved during session — run: cd {}",
+                            zoe::workspace::shell_quote(&wd)
+                        );
+                    }
+                }
             }
         }
         Commands::Ask { flags, prompt } => {
@@ -826,11 +941,67 @@ async fn main() -> Result<()> {
             };
             run_delegate_cli(&wd, profile.as_deref(), model, effort, prompt).await?;
         }
+        Commands::Workspace { action } => {
+            run_workspace_cli(action).await?;
+        }
         Commands::Verify => {
             run_live_verify().await?;
         }
     }
 
+    Ok(())
+}
+
+/// `zoe workspace rename|switch`: ask the attached interactive zoe (via the authenticated local
+/// bridge) to move the workspace; it reloads itself in the new directory once this turn ends.
+async fn run_workspace_cli(action: WorkspaceSubcommand) -> Result<()> {
+    use zoe::physics::proxy::{BRIDGE_TOKEN_HEADER, WORKSPACE_BRIDGE_PATH, WorkspaceBridgeRequest};
+    use zoe::workspace::WorkspaceAction;
+
+    let (action, target) = match action {
+        WorkspaceSubcommand::Rename { target } => (WorkspaceAction::Rename, target),
+        WorkspaceSubcommand::Switch { target } => (WorkspaceAction::Switch, target),
+    };
+    let (port, token) = match (
+        std::env::var("ZOE_PROXY_PORT").ok().filter(|v| !v.is_empty()),
+        std::env::var("ZOE_BRIDGE_TOKEN").ok().filter(|v| !v.is_empty()),
+    ) {
+        (Some(p), Some(t)) => (p, t),
+        _ => {
+            let verb = match action {
+                WorkspaceAction::Rename => "/mv",
+                WorkspaceAction::Switch => "/cd",
+            };
+            eprintln!(
+                "[zoe-workspace] not running inside an interactive zoe session (ZOE_PROXY_PORT / \
+                 ZOE_BRIDGE_TOKEN unset). Use `{verb} <target>` inside zoe, or `mv` / `cd` in your \
+                 terminal."
+            );
+            std::process::exit(2);
+        }
+    };
+    let url = format!("http://127.0.0.1:{port}{WORKSPACE_BRIDGE_PATH}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let resp = client
+        .post(&url)
+        .header(BRIDGE_TOKEN_HEADER, token)
+        .json(&WorkspaceBridgeRequest { action, target })
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        eprintln!("{}", text.trim_end());
+        std::process::exit(1);
+    }
+    let message = serde_json::from_str::<zoe::physics::proxy::WorkspaceBridgeResponse>(&text)
+        .map(|r| r.message)
+        .unwrap_or(text);
+    println!("{}", message.trim_end());
     Ok(())
 }
 
@@ -1434,12 +1605,16 @@ model = "gpt-6.2-sol"
             show_thinking: true,
             plain: true,
             no_sandbox: true,
+            continue_prompt: Some("stale".into()),
+            initial_workdir: Some("/tmp/stale".into()),
         };
         let args: Vec<String> = build_reload_args(
             Path::new("/tmp/proj"),
             Some(Path::new("/tmp/store")),
             &flags,
             "sess-123",
+            None,
+            None,
         )
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -1456,6 +1631,34 @@ model = "gpt-6.2-sol"
                 "--no-sandbox",
                 "--plain",
                 "--show-thinking",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_reload_args_forwards_continue_prompt_and_initial_workdir() {
+        let args: Vec<String> = build_reload_args(
+            Path::new("/tmp/new"),
+            None,
+            &AgentFlags::default(),
+            "sess-9",
+            Some("[harness] Workspace switched to /tmp/new. Continue."),
+            Some(Path::new("/tmp/orig")),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-C",
+                "/tmp/new",
+                "--resume",
+                "sess-9",
+                "--continue-prompt",
+                "[harness] Workspace switched to /tmp/new. Continue.",
+                "--initial-workdir",
+                "/tmp/orig",
             ]
         );
     }

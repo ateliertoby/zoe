@@ -333,6 +333,16 @@ impl Agent {
         &self.workdir
     }
 
+    /// Kill external agent subprocesses (ACP / Claude Code) so they release open handles and
+    /// their cwd before the workspace is renamed or the session moves elsewhere.
+    pub fn drop_external_sessions(&mut self) {
+        match &mut self.backend {
+            Backend::Llm(_) => {}
+            Backend::Acp(a) => a.shutdown(),
+            Backend::Claude(c) => c.shutdown(),
+        }
+    }
+
     pub fn resolved_model(&self) -> Option<&ResolvedModel> {
         self.resolved.as_ref()
     }
@@ -1370,7 +1380,10 @@ fn build_acp_instructions(workdir: &Path, user_agents_path: Option<&Path>) -> St
         "[zoe harness] You run inside zoe (working directory: {}). Every turn is snapshotted on \
          disk (CoW), so local changes are reversible. Outbound GET requests pass freely; \
          mutating requests (POST/PUT/PATCH/DELETE, git push) fail fast with 403 unless the host \
-         is in the operator's `[guard].allow_hosts` — report a block instead of working around it.",
+         is in the operator's `[guard].allow_hosts` — report a block instead of working around it. \
+         To rename the current workspace or move this session into \
+         another directory, run `zoe workspace rename <new-path>` or \
+         `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root).",
         workdir.display()
     );
     if let Some(text) = user_agents_path.and_then(read_nonempty_agents) {
@@ -1555,6 +1568,7 @@ fn build_system_prompt(
          Safety net:\n\
          - Every Bash command and Edit is automatically snapshotted on disk (CoW) so local changes are always reversible.\n\
          - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) fail fast with 403 unless the host is in the operator's `[guard].allow_hosts`; if one is blocked, report it to the operator instead of retrying or working around it.\n\
+         - To rename the current workspace or move this session into another directory, run `zoe workspace rename <new-path>` or `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root).\n\
          - Work naturally, verify your changes with real builds/tests, and be concise.",
         workdir.display()
     );
