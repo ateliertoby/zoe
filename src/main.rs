@@ -1135,22 +1135,46 @@ fn compact_tokens(n: u64) -> String {
     }
 }
 
-/// Exclusive per-user file lock preventing concurrent `zoe delegate` runs.
+/// Exclusive per-workspace file lock preventing concurrent `zoe delegate` runs
+/// in the same working directory while allowing parallel runs across different repos.
 /// The OS releases the `flock` automatically when this guard drops or the process exits.
 struct DelegateLock {
     #[cfg(unix)]
     _file: std::fs::File,
 }
 
-fn default_delegate_lock_path() -> PathBuf {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn workspace_lock_key(workdir: &Path) -> u64 {
+    let canonical = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     #[cfg(unix)]
     {
-        let uid = unsafe { libc::geteuid() };
-        PathBuf::from(format!("/tmp/zoe-delegate-{uid}.lock"))
+        use std::os::unix::ffi::OsStrExt;
+        fnv1a_64(canonical.as_os_str().as_bytes())
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join("zoe-delegate.lock")
+        fnv1a_64(canonical.to_string_lossy().as_bytes())
+    }
+}
+
+fn default_delegate_lock_path(workdir: &Path) -> PathBuf {
+    let key = workspace_lock_key(workdir);
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/zoe-delegate-{uid}-{key:016x}.lock"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("zoe-delegate-{key:016x}.lock"))
     }
 }
 
@@ -1177,10 +1201,12 @@ fn acquire_delegate_lock_at(path: &Path, workdir: &Path) -> Result<DelegateLock>
                 let _ = file.read_to_string(&mut holder);
                 let holder = holder.trim();
                 if holder.is_empty() {
-                    bail!("another `zoe delegate` is already running; wait for it to finish");
+                    bail!(
+                        "another `zoe delegate` is already running in this workspace; wait for it to finish"
+                    );
                 }
                 bail!(
-                    "another `zoe delegate` is already running ({holder}); wait for it to finish"
+                    "another `zoe delegate` is already running in this workspace ({holder}); wait for it to finish"
                 );
             }
             return Err(err).with_context(|| format!("lock {}", path.display()));
@@ -1218,7 +1244,7 @@ async fn run_delegate_cli(
 
     let cfg = load_file_config(None)?;
     let resolved = resolve_delegate_model(&cfg, profile, model, effort)?;
-    let _lock = acquire_delegate_lock_at(&default_delegate_lock_path(), workdir)?;
+    let _lock = acquire_delegate_lock_at(&default_delegate_lock_path(workdir), workdir)?;
     let tag = format!("[delegate:{}]", resolved.model);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -1592,6 +1618,36 @@ model = "gpt-6.2-sol"
 
         let guard2 = super::acquire_delegate_lock_at(&lock_path, Path::new("/tmp/other")).unwrap();
         drop(guard2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_lock_is_scoped_per_canonical_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("repo-a");
+        let ws_b = dir.path().join("repo-b");
+        let ws_a_link = dir.path().join("repo-a-link");
+        std::fs::create_dir(&ws_a).unwrap();
+        std::fs::create_dir(&ws_b).unwrap();
+        std::os::unix::fs::symlink(&ws_a, &ws_a_link).unwrap();
+
+        let lock_a = super::default_delegate_lock_path(&ws_a);
+        let lock_a_link = super::default_delegate_lock_path(&ws_a_link);
+        let lock_b = super::default_delegate_lock_path(&ws_b);
+
+        assert_eq!(lock_a, lock_a_link, "symlink should resolve to same workspace lock");
+        assert_ne!(lock_a, lock_b, "distinct workspaces should use distinct lock files");
+
+        let guard_a = super::acquire_delegate_lock_at(&lock_a, &ws_a).unwrap();
+        let guard_b = super::acquire_delegate_lock_at(&lock_b, &ws_b).unwrap();
+        assert!(
+            super::acquire_delegate_lock_at(&lock_a_link, &ws_a_link).is_err(),
+            "same workspace via symlink should fail fast"
+        );
+        drop(guard_a);
+        drop(guard_b);
+        let _ = std::fs::remove_file(&lock_a);
+        let _ = std::fs::remove_file(&lock_b);
     }
 
     #[test]
