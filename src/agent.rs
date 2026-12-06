@@ -467,7 +467,12 @@ impl Agent {
     /// the new context starts from it as a user message; without, it is truly empty. The
     /// system prompt is never touched.
     pub fn clear_context(&mut self, handoff: Option<String>) -> Result<()> {
-        self.session.push_boundary(BoundaryKind::Clear, handoff)?;
+        // An oversized log rolls over into a chained child session instead of growing forever.
+        self.session.rollover_if_needed(
+            crate::session::ROLLOVER_THRESHOLD_BYTES,
+            BoundaryKind::Clear,
+            handoff,
+        )?;
         self.last_input_tokens = 0;
         self.reset_acp_session();
         Ok(())
@@ -810,6 +815,8 @@ impl Agent {
                 assistant_blocks.push(ContentBlock::Thinking {
                     text: thinking,
                     signature: thinking_sig,
+                    text_blob: None,
+                    text_chars: None,
                 });
             }
             // Codex encrypted reasoning items must stay ahead of output/function_call items.
@@ -876,6 +883,7 @@ impl Agent {
                                 content: CANCELLED_TOOL_RESULT.to_string(),
                                 is_error: true,
                                 snapshot_step: snap,
+                                content_blob: None,
                             });
                         }
                         self.session.push(Message { role: Role::User, content: result_blocks })?;
@@ -898,6 +906,7 @@ impl Agent {
                     content: exec.content,
                     is_error: exec.is_error,
                     snapshot_step: exec.snapshot_step,
+                    content_blob: None,
                 });
                 result_blocks.extend(exec.extra_blocks);
             }
@@ -2307,7 +2316,7 @@ mod tests {
         assert_eq!(ctx[2].text_summary(), "Hello\nworld");
         let c = &ctx[2].content;
         assert_eq!(c.len(), 5, "{c:?}");
-        assert!(matches!(&c[0], ContentBlock::Thinking { text, signature: None } if text == "hmm"));
+        assert!(matches!(&c[0], ContentBlock::Thinking { text, signature: None, .. } if text == "hmm"));
         assert!(matches!(&c[1], ContentBlock::Text { text } if text == "Hello"));
         assert!(matches!(
             &c[2],

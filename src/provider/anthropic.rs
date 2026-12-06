@@ -238,7 +238,7 @@ fn build_payload(
                 ContentBlock::Text { text } if !text.is_empty() => {
                     blocks.push(json!({ "type": "text", "text": text }));
                 }
-                ContentBlock::Thinking { text, signature } => {
+                ContentBlock::Thinking { text, signature, .. } => {
                     if let Some(sig) = signature {
                         blocks.push(json!({
                             "type": "thinking",

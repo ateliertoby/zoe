@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,24 @@ pub enum Role {
     Assistant,
 }
 
+/// Strings longer than this many bytes are externalized from `.jsonl` into `.blobs`.
+pub const BLOB_INLINE_THRESHOLD: usize = 512;
+/// Hard cap on a single blob payload (head+tail truncated beyond this).
+pub const BLOB_MAX_BYTES: usize = 256 * 1024;
+/// `/clear` rolls over into a fresh chained session file once `.jsonl` reaches this size.
+pub const ROLLOVER_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Location of an externalized string inside a `<session_id>.blobs` sidecar file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub offset: u64,
+    pub len: u64,
+    /// Optional owning session ID when a block originated from a parent session across rollover.
+    /// When `None`, resolves to the current session's `<session_id>.blobs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -19,9 +37,16 @@ pub enum ContentBlock {
         text: String,
     },
     Thinking {
+        /// Empty when externalized and cold; see `text_blob`.
+        #[serde(default)]
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_blob: Option<BlobRef>,
+        /// Character count of the full text (kept so cold blocks can still be sized).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_chars: Option<usize>,
     },
     /// Opaque encrypted reasoning item returned by Codex Responses API; must be echoed back
     /// ahead of the assistant output/function_call items it produced.
@@ -41,12 +66,16 @@ pub enum ContentBlock {
     ToolResult {
         tool_use_id: String,
         name: String,
+        /// Empty when externalized and cold; see `content_blob`.
+        #[serde(default)]
         content: String,
         #[serde(default)]
         is_error: bool,
         /// Linked APFS snapshot step recorded after this tool ran (if any).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot_step: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_blob: Option<BlobRef>,
     },
     Image {
         media_type: String,
@@ -66,7 +95,35 @@ pub enum ContentBlock {
         output: String,
         #[serde(default)]
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_blob: Option<BlobRef>,
     },
+}
+
+impl ContentBlock {
+    /// Every externalizable `(string, blob ref)` pair of this block.
+    fn blob_fields_mut(&mut self) -> Vec<(&mut String, &mut Option<BlobRef>)> {
+        match self {
+            ContentBlock::Thinking {
+                text, text_blob, ..
+            } => vec![(text, text_blob)],
+            ContentBlock::ToolResult {
+                content,
+                content_blob,
+                ..
+            } => vec![(content, content_blob)],
+            ContentBlock::AcpTool {
+                input,
+                output,
+                input_blob,
+                output_blob,
+                ..
+            } => vec![(input, input_blob), (output, output_blob)],
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +208,9 @@ pub enum SessionEntry {
         profile: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        /// Session this one was rolled over from (`/clear` on an oversized log).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
         created_unix_ms: u64,
     },
     ModelChange {
@@ -190,6 +250,8 @@ pub struct SessionSummary {
     pub created_unix_ms: u64,
     pub updated_unix_ms: u64,
     pub first_prompt: String,
+    /// Rolled over from a parent session (selected by `--resume latest` even with 0 messages).
+    pub has_parent: bool,
 }
 
 /// Append-only JSONL conversation log. History is never rewritten; rewinds append a marker.
@@ -199,6 +261,8 @@ pub struct Session {
     messages: Vec<Message>,
     boundaries: Vec<Boundary>,
     last_model: Option<SessionModelState>,
+    workdir: PathBuf,
+    parent_session_id: Option<String>,
 }
 
 impl Session {
@@ -228,6 +292,8 @@ impl Session {
             messages: Vec::new(),
             boundaries: Vec::new(),
             last_model,
+            workdir: workdir.to_path_buf(),
+            parent_session_id: None,
         };
         session.append_entry(&SessionEntry::Meta {
             id,
@@ -235,6 +301,7 @@ impl Session {
             model: model.to_string(),
             profile,
             reasoning_effort,
+            parent_session_id: None,
             created_unix_ms: now,
         })?;
         Ok(session)
@@ -254,6 +321,8 @@ impl Session {
                 model: model.to_string(),
                 reasoning_effort: None,
             }),
+            workdir: PathBuf::new(),
+            parent_session_id: None,
         }
     }
 
@@ -270,6 +339,8 @@ impl Session {
         let mut messages = Vec::new();
         let mut boundaries = Vec::new();
         let mut last_model = None;
+        let mut workdir = PathBuf::new();
+        let mut parent_session_id = None;
 
         for line in reader.lines() {
             let line = line?;
@@ -281,12 +352,18 @@ impl Session {
             match entry {
                 SessionEntry::Meta {
                     id: meta_id,
+                    workdir: meta_workdir,
                     model,
                     profile,
                     reasoning_effort,
+                    parent_session_id: parent,
                     ..
                 } => {
-                    id = meta_id;
+                    if is_safe_session_id(&meta_id) {
+                        id = meta_id;
+                    }
+                    workdir = meta_workdir;
+                    parent_session_id = parent;
                     if !model.is_empty() || profile.is_some() {
                         last_model = Some(SessionModelState {
                             profile,
@@ -322,12 +399,28 @@ impl Session {
             }
         }
 
+        // Make every loaded blob ref self-describing so it still resolves after being
+        // carried across a rollover into a child session. Externalized strings stay cold.
+        for m in &mut messages {
+            for b in &mut m.content {
+                for (_, blob) in b.blob_fields_mut() {
+                    if let Some(r) = blob
+                        && r.session_id.is_none()
+                    {
+                        r.session_id = Some(id.clone());
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             id,
             path,
             messages,
             boundaries,
             last_model,
+            workdir,
+            parent_session_id,
         })
     }
 
@@ -365,7 +458,7 @@ impl Session {
         // open-and-quit never hijacks `--resume latest`.
         let chosen = list
             .iter()
-            .find(|s| s.message_count > 0)
+            .find(|s| s.message_count > 0 || s.has_parent)
             .unwrap_or(&list[0]);
         Ok(Some(Self::open(&chosen.path)?))
     }
@@ -397,6 +490,7 @@ impl Session {
                 .into_owned();
             let mut model = String::new();
             let mut created_unix_ms = 0u64;
+            let mut has_parent = false;
             let mut msgs: Vec<Message> = Vec::new();
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Ok(ev) = serde_json::from_str::<SessionEntry>(&line) {
@@ -405,9 +499,11 @@ impl Session {
                             id: mid,
                             model: m,
                             created_unix_ms: ts,
+                            parent_session_id,
                             ..
                         } => {
                             id = mid;
+                            has_parent = parent_session_id.is_some();
                             model = m;
                             created_unix_ms = ts;
                         }
@@ -431,6 +527,7 @@ impl Session {
                 created_unix_ms,
                 updated_unix_ms: mtime_ms.unwrap_or(created_unix_ms),
                 first_prompt,
+                has_parent,
             });
         }
         out.sort_by(|a, b| {
@@ -449,6 +546,77 @@ impl Session {
 
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// Directory holding this session's `.jsonl` / `.blobs` (`None` for ephemeral sessions).
+    pub fn sessions_dir(&self) -> Option<&Path> {
+        if self.path.as_os_str().is_empty() {
+            None
+        } else {
+            self.path.parent()
+        }
+    }
+
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.parent_session_id.as_deref()
+    }
+
+    /// Read an externalized string from this (or, via `bref.session_id`, a parent) session.
+    pub fn resolve_blob(&self, bref: &BlobRef) -> Result<String> {
+        let dir = self
+            .sessions_dir()
+            .context("ephemeral session has no blob storage")?;
+        read_blob(dir, &self.id, bref)
+    }
+
+    /// Open the session this one was rolled over from, if it still exists.
+    pub fn open_parent(&self) -> Result<Option<Session>> {
+        let (Some(parent), Some(dir)) = (self.parent_session_id.as_deref(), self.sessions_dir())
+        else {
+            return Ok(None);
+        };
+        if !is_safe_session_id(parent) {
+            bail!("invalid parent session id {parent:?}");
+        }
+        if has_symlink_in_session_dir(dir) {
+            bail!("refusing parent session open: {} is a symlink", dir.display());
+        }
+        let path = dir.join(format!("{parent}.jsonl"));
+        if is_symlink(&path) || !path.exists() {
+            return Ok(None);
+        }
+        Session::open(path).map(Some)
+    }
+
+    /// Restore cold externalized strings the model needs to see (tool results and thinking,
+    /// including unsigned `reasoning_content` for OpenAI-compatible providers).
+    fn hydrate(&self, message: &mut Message) {
+        for block in &mut message.content {
+            match block {
+                ContentBlock::ToolResult {
+                    content,
+                    content_blob: Some(r),
+                    ..
+                } if content.is_empty() => {
+                    *content = self
+                        .resolve_blob(r)
+                        .unwrap_or_else(|e| format!("[blob unavailable: {e:#}]"));
+                }
+                ContentBlock::Thinking {
+                    text,
+                    signature,
+                    text_blob: Some(r),
+                    ..
+                } if text.is_empty() => match self.resolve_blob(r) {
+                    Ok(s) => *text = s,
+                    Err(e) => {
+                        *text = format!("[blob unavailable: {e:#}]");
+                        *signature = None;
+                    }
+                },
+                _ => {}
+            }
+        }
     }
 
     /// Full active timeline (messages interleaved with context boundaries) for UI hydration.
@@ -478,7 +646,9 @@ impl Session {
     /// A `Clear` without a brief is a truly empty context.
     pub fn context_messages(&self) -> Vec<Message> {
         let Some(b) = self.boundaries.last() else {
-            return self.messages.clone();
+            let mut out = self.messages.clone();
+            out.iter_mut().for_each(|m| self.hydrate(m));
+            return out;
         };
         let tail = &self.messages[b.at.min(self.messages.len())..];
         let mut out = Vec::with_capacity(tail.len() + 1);
@@ -492,7 +662,11 @@ impl Session {
             ))),
             (BoundaryKind::Clear, None) => {}
         }
-        out.extend_from_slice(tail);
+        out.extend(tail.iter().map(|m| {
+            let mut m = m.clone();
+            self.hydrate(&mut m);
+            m
+        }));
         out
     }
 
@@ -502,18 +676,158 @@ impl Session {
             boundary: kind,
             summary: summary.clone(),
         })?;
-        self.boundaries.push(Boundary {
-            at: self.messages.len(),
-            kind,
-            summary,
-        });
+        let at = self.messages.len();
+        self.boundaries.push(Boundary { at, kind, summary });
+        // Pre-boundary turns are out of the model's view: drop their in-memory copies of
+        // externalized strings (still resolvable from `.blobs` on demand).
+        for m in &mut self.messages[..at] {
+            for b in &mut m.content {
+                for (text, blob) in b.blob_fields_mut() {
+                    if blob.is_some() {
+                        *text = String::new();
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    pub fn push(&mut self, message: Message) -> Result<()> {
+    /// `/clear` entry point: append a boundary in place, or — once the `.jsonl` has grown to
+    /// `threshold_bytes` — continue in a fresh child session chained via `parent_session_id`
+    /// so a long-lived session never replays an unbounded log on resume.
+    /// Returns the new session ID when a rollover happened.
+    pub fn rollover_if_needed(
+        &mut self,
+        threshold_bytes: u64,
+        kind: BoundaryKind,
+        summary: Option<String>,
+    ) -> Result<Option<String>> {
+        let size = if self.path.as_os_str().is_empty() {
+            0
+        } else {
+            fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        };
+        let dir = match self.sessions_dir() {
+            Some(dir) if size >= threshold_bytes => dir.to_path_buf(),
+            _ => {
+                self.push_boundary(kind, summary)?;
+                return Ok(None);
+            }
+        };
+
+        let now = now_unix_ms();
+        let base = format!("s-{now}-{}", std::process::id());
+        let mut new_id = base.clone();
+        let mut n = 0u32;
+        while dir.join(format!("{new_id}.jsonl")).exists()
+            || fs::symlink_metadata(blobs_path_for(&dir, &new_id)).is_ok()
+        {
+            n += 1;
+            new_id = format!("{base}-{n}");
+        }
+        let new_path = dir.join(format!("{new_id}.jsonl"));
+        let model = self.last_model.clone();
+        let entries = [
+            SessionEntry::Meta {
+                id: new_id.clone(),
+                workdir: self.workdir.clone(),
+                model: model.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
+                profile: model.as_ref().and_then(|m| m.profile.clone()),
+                reasoning_effort: model.as_ref().and_then(|m| m.reasoning_effort.clone()),
+                parent_session_id: Some(self.id.clone()),
+                created_unix_ms: now,
+            },
+            SessionEntry::ContextBoundary {
+                ts_unix_ms: now,
+                boundary: kind,
+                summary: summary.clone(),
+            },
+        ];
+        let mut body = String::new();
+        for e in &entries {
+            body.push_str(&serde_json::to_string(e)?);
+            body.push('\n');
+        }
+        let tmp_path = dir.join(format!("{new_id}.jsonl.tmp"));
+        let _ = fs::remove_file(&tmp_path);
+        let write_res = (|| -> Result<()> {
+            let mut f = nofollow(OpenOptions::new().write(true).create_new(true))
+                .open(&tmp_path)
+                .with_context(|| format!("create {}", tmp_path.display()))?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp_path, &new_path)
+                .with_context(|| format!("rename {} -> {}", tmp_path.display(), new_path.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let old_id = std::mem::replace(&mut self.id, new_id);
+        self.path = new_path;
+        self.parent_session_id = Some(old_id);
+        self.messages.clear();
+        self.boundaries = vec![Boundary { at: 0, kind, summary }];
+        Ok(Some(self.id.clone()))
+    }
+
+    /// Append `message`. Long thinking / tool strings are externalized into the `.blobs`
+    /// sidecar so `.jsonl` stays small; the in-memory copy stays hot until a boundary.
+    pub fn push(&mut self, mut message: Message) -> Result<()> {
+        let Some(dir) = self.sessions_dir() else {
+            self.messages.push(message);
+            return Ok(());
+        };
+        let blobs = is_safe_session_id(&self.id).then(|| blobs_path_for(dir, &self.id));
+        let mut disk = message.clone();
+        for (mem, dsk) in message.content.iter_mut().zip(disk.content.iter_mut()) {
+            // Keep cryptographically signed thinking inline and verbatim so provider
+            // signature verification never breaks on resume or truncation.
+            if matches!(mem, ContentBlock::Thinking { signature: Some(_), .. }) {
+                continue;
+            }
+            let Some(ref blobs) = blobs else {
+                continue;
+            };
+            let total_chars = match mem {
+                ContentBlock::Thinking { text, .. } if text.len() > BLOB_INLINE_THRESHOLD => {
+                    Some(text.chars().count())
+                }
+                _ => None,
+            };
+            let mut externalized = false;
+            for ((mem_text, mem_blob), (disk_text, disk_blob)) in
+                mem.blob_fields_mut().into_iter().zip(dsk.blob_fields_mut())
+            {
+                if mem_text.len() <= BLOB_INLINE_THRESHOLD {
+                    continue;
+                }
+                // On failure the string simply stays inline: never lose data.
+                let Ok(bref) = append_blob(&blobs, mem_text) else {
+                    continue;
+                };
+                *mem_blob = Some(BlobRef {
+                    session_id: Some(self.id.clone()),
+                    ..bref.clone()
+                });
+                *disk_blob = Some(bref);
+                disk_text.clear();
+                externalized = true;
+            }
+            if externalized && let Some(n) = total_chars {
+                for b in [&mut *mem, &mut *dsk] {
+                    if let ContentBlock::Thinking { text_chars, .. } = b {
+                        *text_chars = Some(n);
+                    }
+                }
+            }
+        }
         self.append_entry(&SessionEntry::Message {
             ts_unix_ms: now_unix_ms(),
-            message: message.clone(),
+            message: disk,
         })?;
         self.messages.push(message);
         Ok(())
@@ -551,6 +865,127 @@ fn truncate_boundaries(boundaries: &mut Vec<Boundary>, keep: usize) {
     boundaries.retain(|b| b.at <= keep);
 }
 
+/// A session ID that can be safely joined onto `sessions_dir` (no traversal / separators).
+pub fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains(['/', '\\', '\0'])
+        && !id.contains("..")
+}
+
+pub fn blobs_path_for(sessions_dir: &Path, session_id: &str) -> PathBuf {
+    sessions_dir.join(format!("{session_id}.blobs"))
+}
+
+/// `true` if `p` exists and is a symlink. `.zoe/` sits in the agent-writable workdir, so the
+/// unconfined main process must never follow a link there.
+fn is_symlink(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn has_symlink_in_session_dir(sessions_dir: &Path) -> bool {
+    is_symlink(sessions_dir) || sessions_dir.parent().is_some_and(is_symlink)
+}
+
+fn nofollow(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts
+}
+
+/// Head+tail truncate `text` to at most `BLOB_MAX_BYTES` bytes on UTF-8 boundaries.
+fn cap_blob_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= BLOB_MAX_BYTES {
+        return text.into();
+    }
+    // Reserve room for the marker so the result never exceeds the cap.
+    let half = (BLOB_MAX_BYTES - 64) / 2;
+    let mut head = half;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - half;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n… [truncated {} bytes] …\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+    .into()
+}
+
+/// Append `text` (capped at `BLOB_MAX_BYTES`) to the blob sidecar and return its location.
+pub fn append_blob(blobs_path: &Path, text: &str) -> Result<BlobRef> {
+    let parent = blobs_path.parent().unwrap_or(Path::new("."));
+    if has_symlink_in_session_dir(parent) {
+        bail!("refusing blob write: {} is a symlink", parent.display());
+    }
+    if is_symlink(blobs_path) {
+        bail!("refusing blob write: {} is a symlink", blobs_path.display());
+    }
+    let capped = cap_blob_text(text);
+    let bytes = capped.as_bytes();
+    let mut f = nofollow(OpenOptions::new().create(true).write(true).append(false))
+        .open(blobs_path)
+        .with_context(|| format!("open {}", blobs_path.display()))?;
+    if !f.metadata()?.is_file() {
+        bail!("refusing blob write: {} is not a regular file", blobs_path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Serialize EOF offset allocation + write across concurrent processes resuming the
+        // same session; released automatically when `f` closes.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("lock {}", blobs_path.display()));
+        }
+    }
+    let offset = f.seek(SeekFrom::End(0))?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    Ok(BlobRef {
+        offset,
+        len: bytes.len() as u64,
+        session_id: None,
+    })
+}
+
+/// Read an externalized string; `bref.session_id` (if any) selects a parent session's sidecar.
+pub fn read_blob(sessions_dir: &Path, default_session_id: &str, bref: &BlobRef) -> Result<String> {
+    let sid = bref.session_id.as_deref().unwrap_or(default_session_id);
+    if !is_safe_session_id(sid) {
+        bail!("invalid blob session id {sid:?}");
+    }
+    if has_symlink_in_session_dir(sessions_dir) {
+        bail!("refusing blob read: {} is a symlink", sessions_dir.display());
+    }
+    let path = blobs_path_for(sessions_dir, sid);
+    let meta = fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing blob read: {} is not a regular file", path.display());
+    }
+    if bref.len > BLOB_MAX_BYTES as u64 + 1024 {
+        bail!("blob ref too large ({} bytes): corrupt session?", bref.len);
+    }
+    let mut f = nofollow(OpenOptions::new().read(true))
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if !f.metadata()?.is_file() {
+        bail!("refusing blob read: {} is not a regular file", path.display());
+    }
+    f.seek(SeekFrom::Start(bref.offset))?;
+    let mut buf = vec![0u8; bref.len as usize];
+    f.read_exact(&mut buf)
+        .with_context(|| format!("read blob @{}+{} from {}", bref.offset, bref.len, path.display()))?;
+    String::from_utf8(buf).context("blob is not valid UTF-8")
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -575,6 +1010,8 @@ mod tests {
                 ContentBlock::Thinking {
                     text: "let me think".into(),
                     signature: None,
+                    text_blob: None,
+                    text_chars: None,
                 },
                 ContentBlock::Text {
                     text: "hello!".into(),
@@ -804,5 +1241,357 @@ mod tests {
                 reasoning_effort: None,
             })
         );
+    }
+
+    fn big(tag: &str) -> String {
+        format!("{tag}:{}", "x".repeat(BLOB_INLINE_THRESHOLD + 100))
+    }
+
+    fn thinking(text: &str, signature: Option<&str>) -> ContentBlock {
+        ContentBlock::Thinking {
+            text: text.into(),
+            signature: signature.map(Into::into),
+            text_blob: None,
+            text_chars: None,
+        }
+    }
+
+    fn tool_result(id: &str, content: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            name: "Bash".into(),
+            content: content.into(),
+            is_error: false,
+            snapshot_step: None,
+            content_blob: None,
+        }
+    }
+
+    fn acp_tool(input: &str, output: &str) -> ContentBlock {
+        ContentBlock::AcpTool {
+            id: "a1".into(),
+            name: "execute".into(),
+            summary: "run".into(),
+            input: input.into(),
+            output: output.into(),
+            is_error: false,
+            input_blob: None,
+            output_blob: None,
+        }
+    }
+
+    /// Push one assistant turn (unsigned thinking + ACP tool) and one tool-result turn.
+    fn push_big_turn(s: &mut Session, tag: &str) {
+        s.push(Message {
+            role: Role::Assistant,
+            content: vec![
+                thinking(&big(&format!("{tag}-think")), None),
+                acp_tool(&big(&format!("{tag}-in")), &big(&format!("{tag}-out"))),
+                thinking("short", None),
+            ],
+        })
+        .unwrap();
+        s.push(Message {
+            role: Role::User,
+            content: vec![tool_result("t1", &big(&format!("{tag}-result"))), tool_result("t2", "ok")],
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn push_externalizes_long_strings_into_blobs_and_keeps_short_inline() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = Session::create(&dir, tmp.path(), "m").unwrap();
+        push_big_turn(&mut s, "a");
+
+        let jsonl = fs::read_to_string(s.path()).unwrap();
+        assert!(!jsonl.contains("xxxxxxxxxx"), "long strings must not be inlined in .jsonl");
+        assert!(jsonl.contains("\"text\":\"short\""));
+        assert!(jsonl.contains("\"content\":\"ok\""));
+        assert!(jsonl.contains("text_blob") && jsonl.contains("content_blob"));
+        assert!(jsonl.contains("input_blob") && jsonl.contains("output_blob"));
+        assert!(jsonl.len() < 2 * 1024, "jsonl stays small: {}", jsonl.len());
+        let blobs = fs::read(blobs_path_for(&dir, s.id())).unwrap();
+        assert_eq!(blobs.len(), big("a-think").len() + big("a-in").len() + big("a-out").len() + big("a-result").len());
+
+        // In memory: hot strings retained, blob refs self-describing.
+        let m = &s.messages()[0];
+        match &m.content[0] {
+            ContentBlock::Thinking { text, text_blob: Some(r), text_chars, .. } => {
+                assert_eq!(text, &big("a-think"));
+                assert_eq!(r.session_id.as_deref(), Some(s.id()));
+                assert_eq!(*text_chars, Some(big("a-think").chars().count()));
+                assert_eq!(s.resolve_blob(r).unwrap(), big("a-think"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&m.content[2], ContentBlock::Thinking { text_blob: None, text_chars: None, .. }));
+        assert!(matches!(
+            &s.messages()[1].content[1],
+            ContentBlock::ToolResult { content, content_blob: None, .. } if content == "ok"
+        ));
+
+        // Signed thinking stays inline verbatim (never truncated or externalized).
+        s.push(Message {
+            role: Role::Assistant,
+            content: vec![thinking(&big("signed-think"), Some("sig-123"))],
+        })
+        .unwrap();
+        let reopened = Session::open(s.path()).unwrap();
+        assert!(matches!(
+            &reopened.messages().last().unwrap().content[0],
+            ContentBlock::Thinking { text, signature: Some(sig), text_blob: None, .. }
+            if *text == big("signed-think") && sig == "sig-123"
+        ));
+
+        // Ephemeral sessions never touch disk.
+        let mut e = Session::create_ephemeral("m");
+        push_big_turn(&mut e, "e");
+        assert!(matches!(&e.messages()[1].content[0], ContentBlock::ToolResult { content_blob: None, .. }));
+    }
+
+    #[test]
+    fn reopen_keeps_blobs_cold_and_context_hydrates_active_window() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        push_big_turn(&mut s, "a");
+        let hot_ctx = s.context_messages();
+
+        let r = Session::open(s.path()).unwrap();
+        let m = &r.messages()[0];
+        let ContentBlock::Thinking { text, text_blob: Some(tb), text_chars, .. } = &m.content[0] else {
+            panic!()
+        };
+        assert!(text.is_empty());
+        assert_eq!(tb.session_id.as_deref(), Some(r.id()));
+        assert_eq!(*text_chars, Some(big("a-think").chars().count()));
+        let ContentBlock::AcpTool { input, output, input_blob: Some(ib), output_blob: Some(ob), .. } =
+            &m.content[1]
+        else {
+            panic!()
+        };
+        assert!(input.is_empty() && output.is_empty());
+        assert_eq!(r.resolve_blob(ib).unwrap(), big("a-in"));
+        assert_eq!(r.resolve_blob(ob).unwrap(), big("a-out"));
+        let ContentBlock::ToolResult { content, content_blob: Some(cb), .. } = &r.messages()[1].content[0]
+        else {
+            panic!()
+        };
+        assert!(content.is_empty());
+        assert_eq!(r.resolve_blob(cb).unwrap(), big("a-result"));
+
+        // The model sees exactly what it saw before the reopen for results and signed thinking.
+        let ctx = r.context_messages();
+        assert!(matches!(&ctx[0].content[0], ContentBlock::Thinking { text, .. } if *text == big("a-think")));
+        assert!(matches!(&ctx[1].content[0], ContentBlock::ToolResult { content, .. } if *content == big("a-result")));
+        assert_eq!(text_of(&ctx[1].content[0]), text_of(&hot_ctx[1].content[0]));
+        // ACP tool I/O is display-only and stays cold.
+        assert!(matches!(&ctx[0].content[1], ContentBlock::AcpTool { output, .. } if output.is_empty()));
+
+        // A missing sidecar degrades to a placeholder instead of failing.
+        fs::remove_file(blobs_path_for(r.sessions_dir().unwrap(), r.id())).unwrap();
+        let ctx = r.context_messages();
+        assert!(matches!(&ctx[1].content[0], ContentBlock::ToolResult { content, .. } if content.starts_with("[blob unavailable:")));
+    }
+
+    fn text_of(b: &ContentBlock) -> &str {
+        match b {
+            ContentBlock::ToolResult { content, .. } => content,
+            ContentBlock::Thinking { text, .. } => text,
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn push_boundary_evicts_pre_boundary_hot_strings() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        push_big_turn(&mut s, "a");
+        s.push_boundary(BoundaryKind::Compact, Some("sum".into())).unwrap();
+        push_big_turn(&mut s, "b");
+
+        let ContentBlock::ToolResult { content, content_blob: Some(cb), .. } = &s.messages()[1].content[0]
+        else {
+            panic!()
+        };
+        assert!(content.is_empty(), "pre-boundary string evicted");
+        assert_eq!(s.resolve_blob(cb).unwrap(), big("a-result"));
+        assert!(matches!(&s.messages()[0].content[1], ContentBlock::AcpTool { input, .. } if input.is_empty()));
+        // Short inline strings without blobs are never evicted.
+        assert!(matches!(&s.messages()[1].content[1], ContentBlock::ToolResult { content, .. } if content == "ok"));
+        assert!(matches!(&s.messages()[0].content[2], ContentBlock::Thinking { text, .. } if text == "short"));
+        // Post-boundary turns stay hot.
+        assert!(matches!(&s.messages()[3].content[0], ContentBlock::ToolResult { content, .. } if *content == big("b-result")));
+
+        // Rewinding behind the boundary rehydrates the restored context from disk.
+        s.rewind(1, 0).unwrap();
+        let ctx = s.context_messages();
+        assert_eq!(ctx.len(), 1);
+        assert!(matches!(&ctx[0].content[0], ContentBlock::Thinking { text, .. } if *text == big("a-think")));
+    }
+
+    #[test]
+    fn legacy_jsonl_without_blob_fields_parses_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let legacy = tmp.path().join("legacy.jsonl");
+        fs::write(
+            &legacy,
+            "{\"kind\":\"meta\",\"id\":\"legacy\",\"workdir\":\"/tmp\",\"model\":\"m\",\"created_unix_ms\":1}\n\
+             {\"kind\":\"message\",\"ts_unix_ms\":2,\"message\":{\"role\":\"assistant\",\"content\":[\
+               {\"type\":\"thinking\",\"text\":\"hm\",\"signature\":\"s\"},\
+               {\"type\":\"acp_tool\",\"id\":\"a\",\"name\":\"n\",\"summary\":\"x\",\"output\":\"o\"}]}}\n\
+             {\"kind\":\"message\",\"ts_unix_ms\":3,\"message\":{\"role\":\"user\",\"content\":[\
+               {\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"name\":\"Bash\",\"content\":\"done\"}]}}\n",
+        )
+        .unwrap();
+        let s = Session::open(&legacy).unwrap();
+        assert_eq!(s.parent_session_id(), None);
+        assert_eq!(
+            s.messages()[0].content,
+            vec![
+                thinking("hm", Some("s")),
+                ContentBlock::AcpTool {
+                    id: "a".into(),
+                    name: "n".into(),
+                    summary: "x".into(),
+                    input: String::new(),
+                    output: "o".into(),
+                    is_error: false,
+                    input_blob: None,
+                    output_blob: None,
+                },
+            ]
+        );
+        assert_eq!(s.messages()[1].content, vec![tool_result("t", "done")]);
+        assert_eq!(s.context_messages(), s.messages());
+        // Inline blocks still serialize without any of the new fields.
+        let json = serde_json::to_string(&s.messages()[1]).unwrap();
+        assert!(!json.contains("blob") && !json.contains("text_chars"));
+        assert!(!Session::list(tmp.path()).unwrap()[0].has_parent);
+    }
+
+    #[test]
+    fn blob_cap_truncates_head_and_tail_on_char_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let path = blobs_path_for(tmp.path(), "s1");
+        let text = format!("HEAD{}TAIL", "é".repeat(BLOB_MAX_BYTES));
+        let r = append_blob(&path, &text).unwrap();
+        assert!(r.len as usize <= BLOB_MAX_BYTES);
+        let back = read_blob(tmp.path(), "s1", &r).unwrap();
+        assert!(back.starts_with("HEADé") && back.ends_with("éTAIL"));
+        assert!(back.contains("… [truncated "));
+        // A second append lands after the first.
+        let r2 = append_blob(&path, "second").unwrap();
+        assert_eq!(r2.offset, r.len);
+        assert_eq!(read_blob(tmp.path(), "s1", &r2).unwrap(), "second");
+        // Oversized / out-of-range refs are rejected.
+        let huge = BlobRef { offset: 0, len: BLOB_MAX_BYTES as u64 + 2048, session_id: None };
+        assert!(read_blob(tmp.path(), "s1", &huge).is_err());
+        let past_end = BlobRef { offset: r2.offset + 1, len: 100, session_id: None };
+        assert!(read_blob(tmp.path(), "s1", &past_end).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blob_io_rejects_symlinks_and_path_traversal() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, "TOPSECRET").unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id("../secret"));
+        assert!(!is_safe_session_id("a/b"));
+        assert!(!is_safe_session_id("a\\b"));
+        assert!(!is_safe_session_id("a\0b"));
+        assert!(is_safe_session_id("s-1-2"));
+        let r = BlobRef { offset: 0, len: 3, session_id: Some("../secret".into()) };
+        assert!(read_blob(&dir, "s", &r).is_err());
+
+        // Symlinked blob file: no read, no write through it.
+        symlink(&secret, blobs_path_for(&dir, "evil")).unwrap();
+        let r = BlobRef { offset: 0, len: 3, session_id: None };
+        assert!(read_blob(&dir, "evil", &r).is_err());
+        assert!(append_blob(&blobs_path_for(&dir, "evil"), "pwn").is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "TOPSECRET");
+
+        // Symlinked sessions dir.
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let r = append_blob(&blobs_path_for(&real, "ok"), "data").unwrap();
+        let link = tmp.path().join("link");
+        symlink(&real, &link).unwrap();
+        assert!(read_blob(&link, "ok", &r).is_err());
+        assert!(append_blob(&blobs_path_for(&link, "ok"), "x").is_err());
+        assert_eq!(read_blob(&real, "ok", &r).unwrap(), "data");
+    }
+
+    #[test]
+    fn rollover_chains_child_session_and_keeps_parent_blobs_readable() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = Session::create_with_model(&dir, tmp.path(), Some("p".into()), "m", Some("high".into()))
+            .unwrap();
+        push_big_turn(&mut s, "a");
+        let first_id = s.id().to_string();
+
+        // Below threshold: plain boundary in the same file.
+        assert_eq!(s.rollover_if_needed(u64::MAX, BoundaryKind::Clear, None).unwrap(), None);
+        assert_eq!(s.id(), first_id);
+        assert_eq!(s.messages().len(), 2);
+        assert!(s.context_messages().is_empty());
+        let carried = s.messages()[1].content[0].clone();
+
+        // At threshold: chained child session.
+        let size = fs::metadata(s.path()).unwrap().len();
+        let new_id = s
+            .rollover_if_needed(size, BoundaryKind::Clear, Some("brief".into()))
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_id, first_id);
+        assert_eq!(s.id(), new_id);
+        assert_eq!(s.parent_session_id(), Some(first_id.as_str()));
+        assert!(s.messages().is_empty());
+        assert_eq!(s.context_messages(), vec![Message::user_text(format!("{CLEAR_BRIEF_HEADER}\nbrief"))]);
+        assert_eq!(s.last_model().unwrap().reasoning_effort.as_deref(), Some("high"));
+
+        // Immediate second rollover in the same millisecond must not collide.
+        let mut twin = Session::open(s.path()).unwrap();
+        let twin_id = twin.rollover_if_needed(0, BoundaryKind::Clear, None).unwrap().unwrap();
+        assert_ne!(twin_id, new_id);
+        fs::remove_file(twin.path()).unwrap();
+
+        // Reopen the child: parent chain, model, and brief survive.
+        let child = Session::open(s.path()).unwrap();
+        assert_eq!(child.parent_session_id(), Some(first_id.as_str()));
+        assert_eq!(child.context_messages(), s.context_messages());
+        assert_eq!(child.last_model(), s.last_model());
+        let parent = child.open_parent().unwrap().unwrap();
+        assert_eq!(parent.id(), first_id);
+        assert_eq!(parent.messages().len(), 2);
+        assert!(parent.open_parent().unwrap().is_none());
+
+        // `--resume latest` picks the freshly rolled-over (0-message) child.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::OpenOptions::new().append(true).open(s.path()).unwrap();
+        let summaries = Session::list(&dir).unwrap();
+        assert!(summaries.iter().any(|x| x.id == new_id && x.has_parent && x.message_count == 0));
+        let latest = Session::open_latest(&dir).unwrap().unwrap();
+        assert_eq!(latest.id(), new_id);
+
+        // Parent blobs resolve from the child via the self-describing BlobRef.
+        let ContentBlock::ToolResult { content_blob: Some(r), .. } = &carried else { panic!() };
+        assert_eq!(r.session_id.as_deref(), Some(first_id.as_str()));
+        assert_eq!(child.resolve_blob(r).unwrap(), big("a-result"));
+
+        // A block carried into the child (cold, parent-owned ref) round-trips through push.
+        s.push(Message { role: Role::User, content: vec![carried] }).unwrap();
+        let again = Session::open(s.path()).unwrap();
+        let ctx = again.context_messages();
+        assert!(matches!(ctx.last().unwrap().content[0], ContentBlock::ToolResult { ref content, .. } if *content == big("a-result")));
+        assert!(!blobs_path_for(&dir, &new_id).exists(), "cold parent ref re-used, not copied");
     }
 }

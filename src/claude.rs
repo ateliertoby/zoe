@@ -736,7 +736,7 @@ pub(crate) mod tests {
         assert_eq!(
             turn.into_content_blocks(),
             vec![
-                ContentBlock::Thinking { text: "think".into(), signature: None },
+                ContentBlock::Thinking { text: "think".into(), signature: None, text_blob: None, text_chars: None },
                 ContentBlock::Text { text: "Checking.".into() },
                 ContentBlock::AcpTool {
                     id: "t1".into(),
@@ -745,6 +745,8 @@ pub(crate) mod tests {
                     input: format_tool_input(&json!({"command": "ls"})),
                     output: "a.rs".into(),
                     is_error: true,
+                    input_blob: None,
+                    output_blob: None,
                 },
                 ContentBlock::Text { text: "All good.".into() },
             ]
@@ -760,7 +762,7 @@ pub(crate) mod tests {
         assert_eq!(
             turn.into_content_blocks(),
             vec![
-                ContentBlock::Thinking { text: "hmm".into(), signature: None },
+                ContentBlock::Thinking { text: "hmm".into(), signature: None, text_blob: None, text_chars: None },
                 ContentBlock::Text { text: "final".into() },
             ]
         );

@@ -1464,6 +1464,7 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                         input,
                         output,
                         is_error,
+                        ..
                     } => {
                         blocks.push(Block::Tool {
                             id: id.clone(),
@@ -1903,11 +1904,13 @@ mod tests {
             input: String::new(),
             output: "out".into(),
             is_error,
+            input_blob: None,
+            output_blob: None,
         };
         let msg = Message {
             role: Role::Assistant,
             content: vec![
-                ContentBlock::Thinking { text: "plan".into(), signature: None },
+                ContentBlock::Thinking { text: "plan".into(), signature: None, text_blob: None, text_chars: None },
                 tool("t1", false),
                 ContentBlock::Text { text: "first".into() },
                 tool("t2", true),
@@ -1938,6 +1941,8 @@ mod tests {
                     input: "{\"command\":\"git commit\"}".into(),
                     output: "ok".into(),
                     is_error: false,
+                    input_blob: None,
+                    output_blob: None,
                 },
                 ContentBlock::Text { text: "Done.".into() },
             ],

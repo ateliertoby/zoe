@@ -506,6 +506,8 @@ mod tests {
                 ContentBlock::Thinking {
                     text: "secret thought".into(),
                     signature: None,
+                    text_blob: None,
+                    text_chars: None,
                 },
                 ContentBlock::ToolUse {
                     id: "c1".into(),

@@ -622,7 +622,7 @@ mod tests {
             Message {
                 role: Role::Assistant,
                 content: vec![
-                    ContentBlock::Thinking { text: "secret thoughts".into(), signature: None },
+                    ContentBlock::Thinking { text: "secret thoughts".into(), signature: None, text_blob: None, text_chars: None },
                     ContentBlock::Text { text: "Looking.".into() },
                     ContentBlock::ToolUse {
                         id: "t1".into(),
@@ -640,6 +640,7 @@ mod tests {
                     content: "test result: ok\nlots\nof\nlog".into(),
                     is_error: false,
                     snapshot_step: None,
+                    content_blob: None,
                 }],
             },
         ];
@@ -674,6 +675,7 @@ mod tests {
                 content: content.into(),
                 is_error: false,
                 snapshot_step: None,
+                content_blob: None,
             }],
         }
     }
@@ -687,7 +689,7 @@ mod tests {
     }
 
     fn thinking(t: &str) -> ContentBlock {
-        ContentBlock::Thinking { text: t.into(), signature: None }
+        ContentBlock::Thinking { text: t.into(), signature: None, text_blob: None, text_chars: None }
     }
 
     #[test]
@@ -748,6 +750,8 @@ mod tests {
                     input: serde_json::json!({ "CommandLine": acp_cmd }).to_string(),
                     output: "v0.3.0".into(),
                     is_error: false,
+                    input_blob: None,
+                    output_blob: None,
                 },
             ])),
         ];

@@ -75,6 +75,8 @@ pub(crate) fn push_thinking_block(content: &mut Vec<ContentBlock>, t: &str) {
         _ => content.push(ContentBlock::Thinking {
             text: t.to_string(),
             signature: None,
+            text_blob: None,
+            text_chars: None,
         }),
     }
 }
@@ -96,6 +98,8 @@ pub(crate) fn push_tool_block(content: &mut Vec<ContentBlock>, call: &AcpToolCal
         input: call.input.clone(),
         output: String::new(),
         is_error: false,
+        input_blob: None,
+        output_blob: None,
     });
 }
 
@@ -126,7 +130,7 @@ pub(crate) fn finalize_content_blocks(content: Vec<ContentBlock>) -> Vec<Content
     let mut out: Vec<ContentBlock> = Vec::with_capacity(content.len());
     for b in content {
         match b {
-            ContentBlock::Thinking { text, signature } => {
+            ContentBlock::Thinking { text, signature, .. } => {
                 let t = text.trim();
                 if t.is_empty() {
                     continue;
@@ -138,6 +142,8 @@ pub(crate) fn finalize_content_blocks(content: Vec<ContentBlock>) -> Vec<Content
                     out.push(ContentBlock::Thinking {
                         text: t.to_string(),
                         signature,
+                        text_blob: None,
+                        text_chars: None,
                     });
                 }
             }
@@ -968,16 +974,18 @@ pub(crate) mod tests {
                 input: input.into(),
                 output: output.into(),
                 is_error,
+                input_blob: None,
+                output_blob: None,
             }
         };
         assert_eq!(
             blocks,
             vec![
-                ContentBlock::Thinking { text: "plan it".into(), signature: None },
+                ContentBlock::Thinking { text: "plan it".into(), signature: None, text_blob: None, text_chars: None },
                 tool("a", "execute", "ls -la src", &format_tool_input(&json!({"cmd": "ls"})), "a.rs", false),
                 ContentBlock::Text { text: "Listed.".into() },
                 tool("b", "edit", "edit x", "", "denied", true),
-                ContentBlock::Thinking { text: "retry?".into(), signature: None },
+                ContentBlock::Thinking { text: "retry?".into(), signature: None, text_blob: None, text_chars: None },
                 ContentBlock::Text { text: "Done.".into() },
             ]
         );
@@ -987,7 +995,7 @@ pub(crate) mod tests {
     fn finalize_drops_blank_blocks_and_merges_exposed_neighbours() {
         let blocks = finalize_content_blocks(vec![
             ContentBlock::Text { text: " a ".into() },
-            ContentBlock::Thinking { text: " \n".into(), signature: None },
+            ContentBlock::Thinking { text: " \n".into(), signature: None, text_blob: None, text_chars: None },
             ContentBlock::Text { text: "b".into() },
             ContentBlock::Text { text: "\t".into() },
         ]);
