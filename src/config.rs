@@ -74,6 +74,10 @@ pub struct ModelProfile {
     /// extra `claude` arguments appended after zoe's protocol flags.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Effort levels offered by `/effort` and the `/model` picker for this profile
+    /// (empty: provider defaults, or the live list an ACP agent reports).
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -228,6 +232,35 @@ pub struct ResolvedModel {
     pub command: Option<String>,
     /// ACP agent arguments, or extra `claude` arguments (`ProviderKind::ClaudeCode`).
     pub args: Vec<String>,
+    /// Effort levels configured for this profile (`config.toml` `efforts`; empty if unset).
+    pub efforts: Vec<String>,
+}
+
+/// Fallback effort levels per provider when neither the live agent nor `config.toml` list any.
+pub fn default_efforts_for_provider(provider: ProviderKind) -> &'static [&'static str] {
+    match provider {
+        ProviderKind::ClaudeCode => &["low", "medium", "high", "max"],
+        ProviderKind::Codex | ProviderKind::OpenAi => &["low", "medium", "high", "xhigh"],
+        ProviderKind::Acp | ProviderKind::Gemini => &["low", "medium", "high"],
+        ProviderKind::Anthropic | ProviderKind::OpenRouter | ProviderKind::OpenCodeGo => &[],
+    }
+}
+
+/// Configured efforts (trimmed, non-empty, deduped in order) or the provider defaults.
+pub fn effective_efforts(configured: &[String], provider: ProviderKind) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in configured.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        if !out.iter().any(|o| o == e) {
+            out.push(e.to_string());
+        }
+    }
+    if out.is_empty() {
+        out = default_efforts_for_provider(provider)
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+    }
+    out
 }
 
 /// Built-in ACP agent (Google Antigravity) launched by the `agy` preset.
@@ -596,6 +629,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
                 cache_style,
                 command,
                 args,
+                efforts: prof.efforts.clone(),
             });
         }
     }
@@ -700,6 +734,7 @@ pub fn resolve_model(cfg: &FileConfig, ov: &ModelOverrides) -> Result<ResolvedMo
         cache_style,
         command,
         args,
+        efforts: Vec::new(),
     })
 }
 
@@ -984,6 +1019,44 @@ fn is_local_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_efforts_parse_and_resolve() {
+        let toml_str = r#"
+[models.ds]
+provider = "openai"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-reasoner"
+api_key = "sk-test"
+efforts = ["low", "high"]
+
+[models.plain]
+provider = "openai"
+base_url = "https://api.deepseek.com/v1"
+model = "m"
+api_key = "sk-test"
+"#;
+        let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+        let ov = |m: &str| ModelOverrides { model: Some(m.into()), ..Default::default() };
+        let r = resolve_model(&cfg, &ov("ds")).unwrap();
+        assert_eq!(r.efforts, ["low", "high"]);
+        let r = resolve_model(&cfg, &ov("plain")).unwrap();
+        assert!(r.efforts.is_empty());
+        assert_eq!(effective_efforts(&r.efforts, r.provider), ["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn effective_efforts_prefers_configured_then_provider_defaults() {
+        let cfg = vec![" high ".to_string(), "".into(), "low".into(), "high".into(), "max".into()];
+        assert_eq!(effective_efforts(&cfg, ProviderKind::Anthropic), ["high", "low", "max"]);
+        assert_eq!(effective_efforts(&["  ".into()], ProviderKind::ClaudeCode), ["low", "medium", "high", "max"]);
+        assert_eq!(effective_efforts(&[], ProviderKind::Codex), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(effective_efforts(&[], ProviderKind::Acp), ["low", "medium", "high"]);
+        assert_eq!(effective_efforts(&[], ProviderKind::Gemini), ["low", "medium", "high"]);
+        for p in [ProviderKind::Anthropic, ProviderKind::OpenRouter, ProviderKind::OpenCodeGo] {
+            assert!(effective_efforts(&[], p).is_empty());
+        }
+    }
 
     #[test]
     fn parses_toml_profile_and_resolves() {

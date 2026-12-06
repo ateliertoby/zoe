@@ -375,6 +375,32 @@ pub struct AcpClient {
     /// Stderr tail of the last subprocess that exited, for error reports.
     last_stderr: Option<Arc<Mutex<String>>>,
     next_id: u64,
+    /// `thought_level` options last reported by the agent (`configOptions`); empty if unknown.
+    available_efforts: Vec<String>,
+}
+
+/// Extract the `thought_level` option values from an ACP `configOptions` array, in order and
+/// deduplicated. Entries may be `{"value": ..}`, `{"id": ..}` or plain strings.
+pub fn parse_thought_level_options(config_options: &Value) -> Option<Vec<String>> {
+    let opt = config_options
+        .as_array()?
+        .iter()
+        .find(|o| o["id"] == "thought_level")?;
+    let mut out: Vec<String> = Vec::new();
+    for entry in opt["options"].as_array().into_iter().flatten() {
+        let v = entry
+            .as_str()
+            .or_else(|| entry["value"].as_str())
+            .or_else(|| entry["id"].as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(v) = v
+            && !out.iter().any(|o| o == v)
+        {
+            out.push(v.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl AcpClient {
@@ -390,6 +416,7 @@ impl AcpClient {
             conn: None,
             last_stderr: None,
             next_id: 1,
+            available_efforts: Vec::new(),
         }
     }
 
@@ -404,6 +431,11 @@ impl AcpClient {
 
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.reasoning_effort.as_deref()
+    }
+
+    /// Live `thought_level` options reported by the agent (empty until a session reports them).
+    pub fn available_efforts(&self) -> &[String] {
+        &self.available_efforts
     }
 
     /// Whether `other` launches the same agent binary (so a switch can reuse the session).
@@ -500,6 +532,9 @@ impl AcpClient {
         let fresh = !self.is_session_live();
         if fresh {
             self.open_session(physics).await?;
+            if !self.available_efforts.is_empty() {
+                let _ = events.send(AgentEvent::AvailableEfforts(self.available_efforts.clone()));
+            }
         }
         if *cancel.borrow() {
             return Err(TurnCancelled::new().into());
@@ -571,6 +606,9 @@ impl AcpClient {
             .as_str()
             .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?;
         self.session_id = Some(sid.to_string());
+        if let Some(efforts) = parse_thought_level_options(&res["configOptions"]) {
+            self.available_efforts = efforts;
+        }
         let current = |id: &str| {
             res["configOptions"]
                 .as_array()
@@ -592,9 +630,13 @@ impl AcpClient {
     /// Best effort: a server rejecting the option must not fail the turn.
     async fn set_config_option(&mut self, config_id: &str, value: &str) {
         let params = json!({ "sessionId": self.session_id, "configId": config_id, "value": value });
-        let _ = self
+        if let Ok(res) = self
             .call("session/set_config_option", params, Some(SETUP_TIMEOUT), |_| {})
-            .await;
+            .await
+            && let Some(efforts) = parse_thought_level_options(&res["configOptions"])
+        {
+            self.available_efforts = efforts;
+        }
     }
 
     fn spawn(&mut self, physics: &PhysicsRuntime) -> Result<()> {
@@ -836,6 +878,10 @@ while True:
     elif m == "session/set_config_option":
         if p.get("value") == "max":
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32602, "message": "bad value"}})
+        elif p.get("configId") == "thought_level" and p.get("value") == "high":
+            send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": [
+                {"id": "thought_level", "currentValue": "high",
+                 "options": [{"value": "low"}, {"id": "high"}, "xhigh", {"value": "low"}]}]}})
         else:
             send({"jsonrpc": "2.0", "id": i, "result": {}})
     elif m == "session/prompt":
@@ -1189,9 +1235,12 @@ pub(crate) mod tests {
 
         // Same session: no handoff or instructions; effort change is pushed live and an
         // unsupported value is tolerated.
+        assert!(acp.available_efforts().is_empty(), "session/new listed no thought levels");
         acp.set_effort(Some("high".into())).await.unwrap();
+        assert_eq!(acp.available_efforts(), ["low", "high", "xhigh"], "learned from set_config_option");
         acp.set_effort(Some("max".into())).await.unwrap();
         assert_eq!(acp.reasoning_effort(), Some("max"));
+        assert_eq!(acp.available_efforts(), ["low", "high", "xhigh"], "a rejected option keeps the list");
         acp.prompt(&physics, "second", &tx).await.unwrap();
         let msgs = logged(&log);
         let n = msgs.len();
@@ -1210,6 +1259,8 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(prompts[2], (json!("s2"), json!("RULES\n\n---\n\nBRIEF\n\n---\n\nthird")));
         assert_eq!(prompts[3], (json!("s2"), json!("fourth")));
+        // The fresh session re-announces the known efforts to the TUI.
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::AvailableEfforts(l) if l.len() == 3)));
         assert_eq!(logged(&log).iter().filter(|m| m["method"] == "initialize").count(), 1);
 
         // A crash surfaces stderr and the next prompt respawns a clean process + session.
@@ -1226,5 +1277,21 @@ pub(crate) mod tests {
         assert_eq!(last_prompt["params"]["prompt"][0]["text"], "RULES\n\n---\n\nRESUMED\n\n---\n\nafter");
         acp.shutdown();
         assert!(!acp.is_session_live());
+    }
+
+    #[test]
+    fn parse_thought_level_options_supports_all_entry_shapes() {
+        let opts = json!([
+            {"id": "model", "options": [{"value": "m1"}]},
+            {"id": "thought_level", "currentValue": "low",
+             "options": [{"value": "low", "name": "Low"}, {"id": "medium"}, "high", " ", {"value": "low"}, 7]}
+        ]);
+        assert_eq!(
+            parse_thought_level_options(&opts),
+            Some(vec!["low".to_string(), "medium".into(), "high".into()])
+        );
+        assert_eq!(parse_thought_level_options(&json!([{"id": "thought_level", "options": []}])), None);
+        assert_eq!(parse_thought_level_options(&json!([{"id": "model", "options": ["a"]}])), None);
+        assert_eq!(parse_thought_level_options(&Value::Null), None);
     }
 }

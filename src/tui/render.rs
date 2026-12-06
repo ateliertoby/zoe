@@ -1,7 +1,7 @@
 use super::markdown;
 use super::state::{
     AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, RowCopyMeta,
-    WrapJoin, compute_input_layout,
+    SlashMenu, WrapJoin, compute_input_layout,
 };
 use super::tool_view;
 use ratatui::Frame;
@@ -10,6 +10,92 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as RBlock, Borders, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Max item rows of the inline slash palette.
+const SLASH_MENU_MAX_ROWS: usize = 8;
+
+/// Borderless inline slash palette drawn directly above the prompt's top rule, between the
+/// header and the input. Covered rows are re-registered for drag-copy as the palette text.
+fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut AppState, menu: &SlashMenu) {
+    let top = header.y + header.height;
+    let avail = input.y.saturating_sub(top) as usize;
+    let rows = menu.items.len().min(SLASH_MENU_MAX_ROWS).min(avail.saturating_sub(1));
+    if rows == 0 {
+        return;
+    }
+    let height = rows + 1;
+    let rect = Rect {
+        x: input.x,
+        y: input.y - height as u16,
+        width: input.width,
+        height: height as u16,
+    };
+    let width = rect.width as usize;
+    let dim = Style::default().fg(Color::DarkGray);
+    let accent = Style::default().fg(Color::Cyan);
+
+    let sel = state.slash_menu_selected.min(menu.items.len() - 1);
+    let start = (sel + 1).saturating_sub(rows);
+    let shown = &menu.items[start..start + rows];
+    let label_w = shown
+        .iter()
+        .map(|it| {
+            let hint = if it.hint.is_empty() { 0 } else { it.hint.width() + 1 };
+            it.display.width() + hint
+        })
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(8) / 2);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
+    let mut texts: Vec<String> = Vec::with_capacity(height);
+    let head = format!("  ─ {} · ↑/↓ Tab Enter Esc ", menu.title);
+    let head_text = format!("{head}{}", "─".repeat(width.saturating_sub(head.width())));
+    lines.push(Line::from(Span::styled(head_text.clone(), dim)));
+    texts.push(head_text);
+    for (i, it) in shown.iter().enumerate() {
+        let selected = start + i == sel;
+        let used = it.display.width() + if it.hint.is_empty() { 0 } else { it.hint.width() + 1 };
+        let pad = " ".repeat(label_w.saturating_sub(used) + 2);
+        let mut spans = vec![if selected {
+            Span::styled("  ▸ ", accent)
+        } else {
+            Span::raw("    ")
+        }];
+        spans.push(if selected {
+            Span::styled(it.display.clone(), accent.add_modifier(Modifier::BOLD))
+        } else {
+            Span::raw(it.display.clone())
+        });
+        let mut text = format!("    {}", it.display);
+        if !it.hint.is_empty() {
+            spans.push(Span::styled(format!(" {}", it.hint), dim));
+            text.push(' ');
+            text.push_str(&it.hint);
+        }
+        if !it.description.is_empty() {
+            spans.push(Span::styled(format!("{pad}{}", it.description), dim));
+            text.push_str(&pad);
+            text.push_str(&it.description);
+        }
+        lines.push(Line::from(spans));
+        texts.push(text);
+    }
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines), rect);
+    for (i, text) in texts.into_iter().enumerate() {
+        let row = rect.y as usize + i;
+        if row < state.visible_row_texts.len() {
+            state.visible_row_texts[row] = text;
+            state.visible_row_meta[row] = RowCopyMeta::default();
+            state.visible_row_blocks[row] = None;
+        }
+    }
+    if state.visible_seam.is_some_and(|(r, _)| r >= rect.y as usize && r < input.y as usize) {
+        state.visible_seam = None;
+    }
+}
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
@@ -45,6 +131,9 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     draw_conversation(frame, chunks[1], state);
     draw_status_bar(frame, chunks[2], state);
     draw_input(frame, chunks[3], state, &input_layout);
+    if let Some(menu) = state.active_slash_menu() {
+        draw_slash_menu(frame, chunks[0], chunks[3], state, &menu);
+    }
 
     // Highlight active mouse drag selection across the full screen (header, output, status, prompt).
     if matches!(state.overlay, Overlay::None)
@@ -1169,7 +1258,7 @@ fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &ModelPickerModal
         Span::styled("←/→ ", Style::default().fg(Color::Cyan)),
         Span::raw("effort: "),
         Span::styled(
-            m.selected_effort(),
+            m.selected_effort().unwrap_or("(default)").to_string(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),

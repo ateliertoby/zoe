@@ -177,23 +177,121 @@ impl Block {
     }
 }
 
-/// `/help` command reference.
-pub const HELP_TEXT: &str = "commands:\n\
-  /model [profile [effort]]   switch model (no arg: picker)\n\
-  /effort <level>             change reasoning effort\n\
-  /review [profile]           independent tool-free review of the diff\n\
-  /compact [focus]            summarize the context\n\
-  /clear [--blank]            fresh context (handoff from .zoe/brief.md)\n\
-  /brief                      show .zoe/brief.md\n\
-  /rewind | /timeline         browse snapshots and rewind the disk\n\
-  /allow [--session] [--tcp] <host> ...   allow mutating requests\n\
-  /mv <name|path>             rename this workspace and reload in place\n\
-  /cd <dir>                   move this session into another directory and reload there\n\
-  /quota                      plan quota\n\
-  /title [text]               set the tab title\n\
-  /expand | /collapse         expand/collapse all blocks\n\
-  /reload                     exec the freshly built binary, keeping the session\n\
-  /quit                       exit";
+/// One slash command: the single source for `/help` and the inline command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub args_hint: &'static str,
+    pub description: &'static str,
+    /// Enter on the palette completes `name ` instead of executing (an argument is required).
+    pub requires_arg: bool,
+}
+
+const fn cmd(
+    name: &'static str,
+    args_hint: &'static str,
+    description: &'static str,
+    requires_arg: bool,
+) -> SlashCommand {
+    SlashCommand {
+        name,
+        args_hint,
+        description,
+        requires_arg,
+    }
+}
+
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    cmd("/model", "[profile [effort]]", "switch model (no arg: picker)", false),
+    cmd("/effort", "<level>", "change reasoning effort", true),
+    cmd("/review", "[profile]", "independent tool-free review of the diff", false),
+    cmd("/compact", "[focus]", "summarize the context", false),
+    cmd("/clear", "[--blank]", "fresh context (handoff from .zoe/brief.md)", false),
+    cmd("/brief", "", "show .zoe/brief.md", false),
+    cmd("/rewind", "", "browse snapshots and rewind the disk (/timeline)", false),
+    cmd("/allow", "[--session] [--tcp] <host> ...", "allow mutating requests", true),
+    cmd("/mv", "<name|path>", "rename this workspace and reload in place", true),
+    cmd("/cd", "<dir>", "move this session into another directory and reload there", true),
+    cmd("/quota", "", "plan quota", false),
+    cmd("/title", "[text]", "set the tab title", false),
+    cmd("/expand", "", "expand all blocks", false),
+    cmd("/collapse", "", "collapse all blocks", false),
+    cmd("/reload", "", "exec the freshly built binary, keeping the session", false),
+    cmd("/quit", "", "exit", false),
+    cmd("/help", "", "show this command reference", false),
+];
+
+/// `/help` command reference, built from [`SLASH_COMMANDS`].
+pub fn help_text() -> String {
+    let mut out = String::from("commands:");
+    for c in SLASH_COMMANDS {
+        let usage = if c.args_hint.is_empty() {
+            c.name.to_string()
+        } else {
+            format!("{} {}", c.name, c.args_hint)
+        };
+        out.push_str(&format!("\n  {usage:<27} {}", c.description));
+    }
+    out
+}
+
+/// A `/model <target>` completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashModelOption {
+    pub target: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashMenuItem {
+    /// Input text after Tab (or Enter when `execute_on_enter` is false).
+    pub insert: String,
+    pub display: String,
+    pub hint: String,
+    pub description: String,
+    /// Enter runs `insert.trim_end()` as a command instead of only completing it.
+    pub execute_on_enter: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashMenu {
+    pub title: &'static str,
+    pub items: Vec<SlashMenuItem>,
+}
+
+/// Order `cands` by match quality against `query` (case-insensitive): exact keys first, then
+/// prefix matches, then substring matches; non-matching candidates are dropped. Each candidate
+/// supplies `(prefix keys, substring keys)`.
+fn rank_matches<'a, T>(
+    cands: impl IntoIterator<Item = &'a T>,
+    query: &str,
+    keys: impl Fn(&T) -> (Vec<String>, Vec<String>),
+) -> Vec<&'a T>
+where
+    T: 'a,
+{
+    let q = query.to_lowercase();
+    let mut ranked: Vec<(u8, &T)> = Vec::new();
+    for c in cands {
+        let (prefix_keys, sub_keys) = keys(c);
+        let rank = if prefix_keys.iter().any(|k| k.to_lowercase() == q) {
+            0
+        } else if prefix_keys.iter().any(|k| k.to_lowercase().starts_with(&q)) {
+            1
+        } else if prefix_keys
+            .iter()
+            .chain(sub_keys.iter())
+            .any(|k| k.to_lowercase().contains(&q))
+        {
+            2
+        } else {
+            continue;
+        };
+        ranked.push((rank, c));
+    }
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
 
 /// Number of trailing timeline entries hydrated into `blocks` on startup / `--resume` / `/reload`.
 pub const INITIAL_HYDRATE_ENTRIES: usize = 120;
@@ -357,9 +455,9 @@ pub struct ModelPickerEntry {
     pub label: String,
     pub default_effort: Option<String>,
     pub is_active: bool,
+    /// Effort levels the entry offers (live ACP -> `config.toml` -> provider defaults).
+    pub efforts: Vec<String>,
 }
-
-pub const PICKER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
 pub struct ModelPickerModal {
     pub entries: Vec<ModelPickerEntry>,
@@ -370,18 +468,25 @@ pub struct ModelPickerModal {
 impl ModelPickerModal {
     pub fn new(entries: Vec<ModelPickerEntry>, current_effort: Option<&str>) -> Self {
         let selected = entries.iter().position(|e| e.is_active).unwrap_or(0);
-        let init_effort = current_effort
-            .or_else(|| entries.get(selected).and_then(|e| e.default_effort.as_deref()))
-            .unwrap_or("medium");
-        let effort_idx = PICKER_EFFORTS
-            .iter()
-            .position(|&l| l == init_effort)
-            .unwrap_or(1);
-        Self {
+        let mut modal = Self {
             entries,
             selected,
-            effort_idx,
+            effort_idx: 0,
+        };
+        modal.sync_default_effort();
+        if let Some(cur) = current_effort
+            && let Some(idx) = modal.efforts().iter().position(|l| l == cur)
+        {
+            modal.effort_idx = idx;
         }
+        modal
+    }
+
+    fn efforts(&self) -> &[String] {
+        self.entries
+            .get(self.selected)
+            .map(|e| e.efforts.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn move_up(&mut self) {
@@ -399,19 +504,28 @@ impl ModelPickerModal {
     }
 
     pub fn prev_effort(&mut self) {
-        self.effort_idx = if self.effort_idx == 0 {
-            PICKER_EFFORTS.len() - 1
-        } else {
-            self.effort_idx - 1
-        };
+        let n = self.efforts().len();
+        if n == 0 {
+            return;
+        }
+        self.effort_idx = (self.effort_idx.min(n - 1) + n - 1) % n;
     }
 
     pub fn next_effort(&mut self) {
-        self.effort_idx = (self.effort_idx + 1) % PICKER_EFFORTS.len();
+        let n = self.efforts().len();
+        if n == 0 {
+            return;
+        }
+        self.effort_idx = (self.effort_idx.min(n - 1) + 1) % n;
     }
 
-    pub fn selected_effort(&self) -> &'static str {
-        PICKER_EFFORTS[self.effort_idx]
+    /// Effort to switch with, or `None` when the entry offers no levels (provider default).
+    pub fn selected_effort(&self) -> Option<&str> {
+        let efforts = self.efforts();
+        efforts
+            .get(self.effort_idx)
+            .or_else(|| efforts.first())
+            .map(String::as_str)
     }
 
     pub fn selected_entry(&self) -> Option<&ModelPickerEntry> {
@@ -419,14 +533,13 @@ impl ModelPickerModal {
     }
 
     fn sync_default_effort(&mut self) {
-        if let Some(def) = self
+        let def = self
             .entries
             .get(self.selected)
-            .and_then(|e| e.default_effort.as_deref())
-            && let Some(idx) = PICKER_EFFORTS.iter().position(|&l| l == def)
-        {
-            self.effort_idx = idx;
-        }
+            .and_then(|e| e.default_effort.as_deref());
+        self.effort_idx = def
+            .and_then(|d| self.efforts().iter().position(|l| l == d))
+            .unwrap_or(0);
     }
 }
 
@@ -481,6 +594,14 @@ pub struct AppState {
     /// server reports real usage, e.g. on fresh start or after `/clear` / `/compact`).
     pub estimated_input_tokens: u64,
     pub effort: Option<String>,
+    /// Effort levels the active model offers (`/effort` completion and validation).
+    pub available_efforts: Vec<String>,
+    /// `/model <target>` completion candidates.
+    pub slash_models: Vec<SlashModelOption>,
+    /// Highlighted row of the inline slash palette.
+    pub slash_menu_selected: usize,
+    /// Esc hid the palette; cleared on the next input edit.
+    pub slash_menu_dismissed: bool,
     pub quota_info: Option<String>,
     pub keepwarm: KeepwarmState,
 
@@ -576,6 +697,10 @@ impl AppState {
             last_cached_tokens: 0,
             estimated_input_tokens: 0,
             effort: None,
+            available_efforts: Vec::new(),
+            slash_models: Vec::new(),
+            slash_menu_selected: 0,
+            slash_menu_dismissed: false,
             quota_info: None,
             keepwarm: KeepwarmState::Off,
             input: String::new(),
@@ -1041,6 +1166,7 @@ impl AppState {
                 self.push_notice(msg.clone(), false);
                 self.set_status_notice(msg);
             }
+            AgentEvent::AvailableEfforts(efforts) => self.available_efforts = efforts,
             AgentEvent::TurnFinished => self.stop_streaming(),
         }
     }
@@ -1176,7 +1302,92 @@ impl AppState {
         self.selected_block = Some(next);
     }
 
+    /// Any edit re-opens a dismissed slash palette and resets its highlight.
+    fn input_edited(&mut self) {
+        self.slash_menu_dismissed = false;
+        self.slash_menu_selected = 0;
+    }
+
+    /// Replace the whole input (palette completion), cursor at the end.
+    pub fn set_input(&mut self, text: &str) {
+        self.input = text.to_string();
+        self.cursor_byte = self.input.len();
+        self.input_edited();
+    }
+
+    /// Inline slash palette for the current input: commands, `/model ` targets, or
+    /// `/effort ` levels. `None` when hidden or nothing matches.
+    pub fn active_slash_menu(&self) -> Option<SlashMenu> {
+        if self.focus != FocusMode::Input
+            || !matches!(self.overlay, Overlay::None)
+            || self.slash_menu_dismissed
+            || self.input.contains('\n')
+            || !self.input.starts_with('/')
+        {
+            return None;
+        }
+        let arg_of = |prefix: &str| {
+            self.input
+                .strip_prefix(prefix)
+                .filter(|rest| !rest.contains(char::is_whitespace))
+        };
+        let menu = if !self.input.contains(char::is_whitespace) {
+            let q = &self.input[1..];
+            let items = rank_matches(SLASH_COMMANDS, q, |c| {
+                (vec![c.name[1..].to_string()], vec![c.name.to_string(), c.description.to_string()])
+            })
+            .into_iter()
+            .map(|c| SlashMenuItem {
+                insert: if c.args_hint.is_empty() {
+                    c.name.to_string()
+                } else {
+                    format!("{} ", c.name)
+                },
+                display: c.name.to_string(),
+                hint: c.args_hint.to_string(),
+                description: c.description.to_string(),
+                execute_on_enter: !c.requires_arg,
+            })
+            .collect();
+            SlashMenu { title: "commands", items }
+        } else if let Some(q) = arg_of("/model ") {
+            let items = rank_matches(&self.slash_models, q, |m| {
+                (vec![m.target.clone(), m.label.clone()], Vec::new())
+            })
+            .into_iter()
+            .map(|m| SlashMenuItem {
+                insert: format!("/model {}", m.target),
+                display: m.target.clone(),
+                hint: String::new(),
+                description: m.label.clone(),
+                execute_on_enter: true,
+            })
+            .collect();
+            SlashMenu { title: "models", items }
+        } else if let Some(q) = arg_of("/effort ") {
+            let items = rank_matches(&self.available_efforts, q, |l| (vec![l.clone()], Vec::new()))
+                .into_iter()
+                .map(|level| SlashMenuItem {
+                    insert: format!("/effort {level}"),
+                    display: level.clone(),
+                    hint: String::new(),
+                    description: if self.effort.as_deref() == Some(level.as_str()) {
+                        "(current)".to_string()
+                    } else {
+                        String::new()
+                    },
+                    execute_on_enter: true,
+                })
+                .collect();
+            SlashMenu { title: "effort", items }
+        } else {
+            return None;
+        };
+        (!menu.items.is_empty()).then_some(menu)
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        self.input_edited();
         self.input.insert(self.cursor_byte, ch);
         self.cursor_byte += ch.len_utf8();
     }
@@ -1184,6 +1395,7 @@ impl AppState {
     /// Insert pasted text at the cursor, normalizing CRLF/CR to LF and dropping
     /// control characters other than newline and tab.
     pub fn paste_text(&mut self, text: &str) {
+        self.input_edited();
         let mut kept = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -1205,6 +1417,7 @@ impl AppState {
     }
 
     pub fn backspace(&mut self) {
+        self.input_edited();
         if self.cursor_byte == 0 {
             return;
         }
@@ -1214,6 +1427,7 @@ impl AppState {
     }
 
     pub fn delete_forward(&mut self) {
+        self.input_edited();
         if self.cursor_byte >= self.input.len() {
             return;
         }
@@ -1242,6 +1456,7 @@ impl AppState {
     }
 
     pub fn kill_to_start(&mut self) {
+        self.input_edited();
         let pos = self.cursor_byte.min(self.input.len());
         let line_start = self.input[..pos].rfind('\n').map_or(0, |i| i + 1);
         if line_start < pos {
@@ -1251,6 +1466,7 @@ impl AppState {
     }
 
     pub fn kill_to_end(&mut self) {
+        self.input_edited();
         let pos = self.cursor_byte.min(self.input.len());
         let line_end = self.input[pos..]
             .find('\n')
@@ -1271,6 +1487,7 @@ impl AppState {
     }
 
     pub fn kill_word_back(&mut self) {
+        self.input_edited();
         let pos = self.cursor_byte.min(self.input.len());
         if pos == 0 {
             return;
@@ -1281,6 +1498,7 @@ impl AppState {
     }
 
     pub fn kill_word_forward(&mut self) {
+        self.input_edited();
         let pos = self.cursor_byte.min(self.input.len());
         if pos >= self.input.len() {
             return;
@@ -1308,6 +1526,7 @@ impl AppState {
     }
 
     pub fn take_input(&mut self) -> String {
+        self.input_edited();
         self.cursor_byte = 0;
         std::mem::take(&mut self.input)
     }
@@ -2033,6 +2252,188 @@ pub fn format_ctx_usage(input: u64, cached: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn st() -> AppState {
+        AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[])
+    }
+
+    fn type_str(s: &mut AppState, text: &str) {
+        for c in text.chars() {
+            s.insert_char(c);
+        }
+    }
+
+    fn displays(m: &SlashMenu) -> Vec<&str> {
+        m.items.iter().map(|i| i.display.as_str()).collect()
+    }
+
+    #[test]
+    fn help_text_lists_every_slash_command() {
+        let help = help_text();
+        for c in SLASH_COMMANDS {
+            assert!(help.contains(c.name) && help.contains(c.description), "{}", c.name);
+        }
+        let requires: Vec<_> = SLASH_COMMANDS.iter().filter(|c| c.requires_arg).map(|c| c.name).collect();
+        assert_eq!(requires, ["/effort", "/allow", "/mv", "/cd"]);
+    }
+
+    #[test]
+    fn slash_menu_command_mode_filters_prefix_then_substring() {
+        let mut s = st();
+        assert!(s.active_slash_menu().is_none());
+        type_str(&mut s, "/");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(m.title, "commands");
+        assert_eq!(m.items.len(), SLASH_COMMANDS.len());
+
+        type_str(&mut s, "C");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(&displays(&m)[..4], ["/compact", "/clear", "/cd", "/collapse"]);
+        // Substring matches (name or description) follow the prefix matches.
+        assert!(displays(&m).len() > 4);
+
+        s.set_input("/mod");
+        let item = &s.active_slash_menu().unwrap().items[0];
+        assert_eq!((item.insert.as_str(), item.execute_on_enter), ("/model ", true));
+        s.set_input("/eff");
+        let item = &s.active_slash_menu().unwrap().items[0];
+        assert_eq!((item.insert.as_str(), item.execute_on_enter), ("/effort ", false));
+        s.set_input("/quit");
+        let item = &s.active_slash_menu().unwrap().items[0];
+        assert_eq!((item.insert.as_str(), item.execute_on_enter), ("/quit", true));
+        // An exact name outranks other prefix matches.
+        s.set_input("/c");
+        type_str(&mut s, "d");
+        assert_eq!(displays(&s.active_slash_menu().unwrap())[0], "/cd");
+
+        s.set_input("/zzzz");
+        assert!(s.active_slash_menu().is_none());
+    }
+
+    #[test]
+    fn slash_menu_hidden_when_not_applicable() {
+        let mut s = st();
+        s.set_input("/compact now");
+        assert!(s.active_slash_menu().is_none(), "args typed for a non-completing command");
+        s.set_input("/c\nmore");
+        assert!(s.active_slash_menu().is_none(), "multi-line input");
+        s.set_input("hello /c");
+        assert!(s.active_slash_menu().is_none());
+        s.set_input("/c");
+        s.focus = FocusMode::Browse;
+        assert!(s.active_slash_menu().is_none());
+        s.focus = FocusMode::Input;
+        s.overlay = Overlay::ModelPicker(ModelPickerModal::new(Vec::new(), None));
+        assert!(s.active_slash_menu().is_none());
+        s.overlay = Overlay::None;
+
+        // Esc dismissal sticks until the next edit, which also resets the highlight.
+        s.slash_menu_selected = 2;
+        s.slash_menu_dismissed = true;
+        assert!(s.active_slash_menu().is_none());
+        s.insert_char('l');
+        assert!(!s.slash_menu_dismissed && s.slash_menu_selected == 0);
+        assert!(s.active_slash_menu().is_some());
+        for edit in [AppState::backspace, AppState::kill_to_start] {
+            s.slash_menu_dismissed = true;
+            s.slash_menu_selected = 1;
+            edit(&mut s);
+            assert!(!s.slash_menu_dismissed && s.slash_menu_selected == 0);
+        }
+        s.set_input("/x");
+        s.slash_menu_dismissed = true;
+        let _ = s.take_input();
+        assert!(!s.slash_menu_dismissed);
+    }
+
+    #[test]
+    fn slash_menu_model_and_effort_argument_modes() {
+        let mut s = st();
+        s.slash_models = vec![
+            SlashModelOption { target: "agy".into(), label: "agy · gemini-4-neon".into() },
+            SlashModelOption { target: "agy/claude-opus-5-5".into(), label: "agy · claude-opus-5-5".into() },
+            SlashModelOption { target: "codex".into(), label: "codex · gpt-5.3-codex".into() },
+        ];
+        s.available_efforts = vec!["low".into(), "medium".into(), "high".into()];
+        s.effort = Some("medium".into());
+
+        s.set_input("/model ");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(m.title, "models");
+        assert_eq!(displays(&m), ["agy", "agy/claude-opus-5-5", "codex"]);
+        type_str(&mut s, "OPUS");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(displays(&m), ["agy/claude-opus-5-5"]);
+        assert_eq!(m.items[0].insert, "/model agy/claude-opus-5-5");
+        assert!(m.items[0].execute_on_enter);
+        type_str(&mut s, " high");
+        assert!(s.active_slash_menu().is_none(), "second argument closes the menu");
+
+        s.set_input("/effort ");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(m.title, "effort");
+        assert_eq!(displays(&m), ["low", "medium", "high"]);
+        assert_eq!(m.items[1].description, "(current)");
+        assert_eq!(m.items[0].description, "");
+        type_str(&mut s, "h");
+        let m = s.active_slash_menu().unwrap();
+        assert_eq!(displays(&m), ["high"]);
+        assert_eq!((m.items[0].insert.as_str(), m.items[0].execute_on_enter), ("/effort high", true));
+
+        s.available_efforts.clear();
+        s.set_input("/effort ");
+        assert!(s.active_slash_menu().is_none());
+    }
+
+    #[test]
+    fn available_efforts_event_replaces_list() {
+        let mut s = st();
+        s.apply_agent_event(AgentEvent::AvailableEfforts(vec!["low".into(), "max".into()]));
+        assert_eq!(s.available_efforts, ["low", "max"]);
+    }
+
+    fn entry(target: &str, efforts: &[&str], default: Option<&str>, active: bool) -> ModelPickerEntry {
+        ModelPickerEntry {
+            group: "g".into(),
+            target: target.into(),
+            label: target.into(),
+            default_effort: default.map(str::to_string),
+            is_active: active,
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn model_picker_cycles_per_entry_efforts() {
+        let entries = vec![
+            entry("claude", &["low", "medium", "high", "max"], Some("high"), false),
+            entry("anthropic", &[], None, true),
+            entry("agy", &["low", "medium", "high"], Some("nope"), false),
+        ];
+        let mut m = ModelPickerModal::new(entries, Some("max"));
+        assert_eq!(m.selected, 1);
+        assert_eq!(m.selected_effort(), None);
+        m.next_effort();
+        m.prev_effort();
+        assert_eq!(m.selected_effort(), None, "no-op without efforts");
+
+        m.move_up();
+        assert_eq!(m.selected_effort(), Some("high"), "aligned to default_effort");
+        m.next_effort();
+        assert_eq!(m.selected_effort(), Some("max"));
+        m.next_effort();
+        assert_eq!(m.selected_effort(), Some("low"), "wraps");
+        m.prev_effort();
+        assert_eq!(m.selected_effort(), Some("max"));
+
+        m.move_down();
+        m.move_down();
+        assert_eq!(m.selected_effort(), Some("low"), "unknown default falls back to the first level");
+
+        // The current effort wins for the initially selected entry when it offers it.
+        let m = ModelPickerModal::new(vec![entry("claude", &["low", "max"], Some("low"), true)], Some("max"));
+        assert_eq!(m.selected_effort(), Some("max"));
+    }
 
     #[test]
     fn cancel_flow_sets_and_resets_cancelling() {

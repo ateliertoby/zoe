@@ -447,6 +447,7 @@ mod tests {
             cache_style,
             command: None,
             args: Vec::new(),
+            efforts: Vec::new(),
         }
     }
 

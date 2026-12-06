@@ -8,8 +8,8 @@ use crate::agent::{Agent, AgentEvent, run_review};
 use crate::brief;
 use crate::config::{
     BriefConfig, FileConfig, ProviderKind, ResolvedModel, available_profile_names,
-    default_config_path, load_file_config, overrides_for_profile, provider_group_label,
-    resolve_model, resolve_model_target,
+    default_config_path, effective_efforts, load_file_config, overrides_for_profile,
+    provider_group_label, resolve_model, resolve_model_target,
 };
 use crate::provider::{Usage, build_provider};
 use crate::session::BoundaryKind;
@@ -32,6 +32,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
     AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, Overlay, RewindModal,
+    SlashModelOption,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -392,7 +393,35 @@ impl Keepwarm {
     }
 }
 
-const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Effort levels accepted by `/effort` / `/model <target> <effort>` in addition to whatever
+/// the active model reports (`AppState::available_efforts`).
+const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn is_known_effort(state: &AppState, level: &str) -> bool {
+    EFFORT_LEVELS.contains(&level) || state.available_efforts.iter().any(|e| e == level)
+}
+
+/// Effort levels of the active model: live ACP `thought_level` options, else the profile's
+/// `config.toml` `efforts`, else the provider defaults.
+fn active_efforts(agent: &Agent) -> Vec<String> {
+    if !agent.available_efforts().is_empty() {
+        return agent.available_efforts().to_vec();
+    }
+    agent
+        .resolved_model()
+        .map(|r| effective_efforts(&r.efforts, r.provider))
+        .unwrap_or_default()
+}
+
+fn slash_model_options(entries: &[ModelPickerEntry]) -> Vec<SlashModelOption> {
+    entries
+        .iter()
+        .map(|e| SlashModelOption {
+            target: e.target.clone(),
+            label: e.label.clone(),
+        })
+        .collect()
+}
 
 fn reload_config() -> Result<FileConfig> {
     load_file_config(default_config_path().as_deref())
@@ -417,6 +446,7 @@ fn build_model_picker_entries(
     cfg: &FileConfig,
     active_profile: Option<&str>,
     active_model: &str,
+    live_efforts: &[String],
 ) -> Vec<ModelPickerEntry> {
     let active_track = active_profile
         .map(|p| p.split('/').next().unwrap_or(p))
@@ -434,11 +464,12 @@ fn build_model_picker_entries(
 
     let mut items: Vec<(u8, String, ModelPickerEntry)> = Vec::new();
     for name in available_profile_names(cfg) {
-        let (kind, model_id, default_effort) = if let Some(prof) = cfg.models.get(&name) {
+        let (kind, model_id, default_effort, configured) = if let Some(prof) = cfg.models.get(&name) {
             (
                 prof.provider,
                 prof.model.clone(),
                 prof.reasoning_effort.clone(),
+                prof.efforts.clone(),
             )
         } else {
             let ov = overrides_for_profile(cfg, Some(&name), None);
@@ -455,9 +486,10 @@ fn build_model_picker_entries(
             };
             let def_e = matches!(kind, ProviderKind::Acp | ProviderKind::ClaudeCode | ProviderKind::Gemini)
                 .then(|| "medium".to_string());
-            (kind, default_m.to_string(), def_e)
+            (kind, default_m.to_string(), def_e, Vec::new())
         };
         let is_active = active_track == Some(name.as_str()) && active_model == model_id;
+        let efforts = entry_efforts(is_active, live_efforts, &configured, kind);
         items.push((
             group_rank(kind),
             name.clone(),
@@ -467,6 +499,7 @@ fn build_model_picker_entries(
                 label: format!("{name} · {model_id}"),
                 default_effort,
                 is_active,
+                efforts,
             },
         ));
     }
@@ -488,12 +521,28 @@ fn build_model_picker_entries(
                 label: format!("agy · {sub_model}"),
                 default_effort: Some(def_eff.to_string()),
                 is_active,
+                efforts: entry_efforts(is_active, live_efforts, &[], ProviderKind::Acp),
             },
         ));
     }
 
     items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     items.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Picker efforts for one entry: the live ACP list for the active entry, else configured /
+/// provider defaults.
+fn entry_efforts(
+    is_active: bool,
+    live_efforts: &[String],
+    configured: &[String],
+    kind: ProviderKind,
+) -> Vec<String> {
+    if is_active && !live_efforts.is_empty() {
+        live_efforts.to_vec()
+    } else {
+        effective_efforts(configured, kind)
+    }
 }
 
 /// Verbatim recent exchanges carried by a seamless `/clear`, and their character budget.
@@ -726,6 +775,15 @@ pub async fn run_tui(
     );
     state.estimated_input_tokens = agent.estimated_context_tokens();
     state.effort = agent.reasoning_effort().map(str::to_string);
+    state.available_efforts = active_efforts(&agent);
+    if let Ok(cfg) = reload_config() {
+        state.slash_models = slash_model_options(&build_model_picker_entries(
+            &cfg,
+            profile.as_deref(),
+            agent.model_name(),
+            agent.available_efforts(),
+        ));
+    }
     state.profile = profile
         .as_deref()
         .map(|p| p.split('/').next().unwrap_or(p).to_string())
@@ -896,6 +954,7 @@ pub async fn run_tui(
                             &cfg,
                             profile.as_deref(),
                             agent.model_name(),
+                            agent.available_efforts(),
                         )),
                         Err(e) => WorkerEvent::Notice {
                             text: format!("[model error] {e:#}"),
@@ -951,6 +1010,9 @@ pub async fn run_tui(
                                 spawn_quota_refresh(r, ev_tx.clone(), false);
                                 last_quota_refresh = Some(Instant::now());
                             }
+                            let _ = ev_tx.send(WorkerEvent::Agent(AgentEvent::AvailableEfforts(
+                                active_efforts(&agent),
+                            )));
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
@@ -984,6 +1046,9 @@ pub async fn run_tui(
                         Ok(track_name) => {
                             emit_context_estimate(&agent, &ev_tx);
                             keepwarm_change = keepwarm.pause();
+                            let _ = ev_tx.send(WorkerEvent::Agent(AgentEvent::AvailableEfforts(
+                                active_efforts(&agent),
+                            )));
                             let model = agent.model_name().to_string();
                             let effort = agent.reasoning_effort().map(str::to_string);
                             WorkerEvent::ModelSwitched {
@@ -1562,6 +1627,7 @@ fn handle_worker_event(
             if entries.is_empty() {
                 state.push_notice("[model] no profiles configured", true);
             } else {
+                state.slash_models = slash_model_options(&entries);
                 state.overlay =
                     Overlay::ModelPicker(ModelPickerModal::new(entries, state.effort.as_deref()));
             }
@@ -1905,7 +1971,7 @@ fn handle_key(
             KeyCode::Enter => {
                 if let Some(entry) = modal.selected_entry() {
                     let target = entry.target.clone();
-                    let effort = Some(modal.selected_effort().to_string());
+                    let effort = modal.selected_effort().map(str::to_string);
                     state.overlay = Overlay::None;
                     let _ = cmd_tx.send(WorkerCmd::SwitchModel { target, effort });
                 } else {
@@ -1949,7 +2015,51 @@ fn handle_key(
         _ => {}
     }
 
-    // 3. Mode-specific keys
+    // 3. Inline slash palette (Smart Enter): navigation, completion, and execution.
+    if state.focus == FocusMode::Input
+        && let Some(menu) = state.active_slash_menu()
+    {
+        let n = menu.items.len();
+        let sel = state.slash_menu_selected.min(n - 1);
+        let item = &menu.items[sel];
+        let mods = key.modifiers;
+        let plain = !mods.intersects(
+            KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SUPER,
+        );
+        match key.code {
+            KeyCode::Up if plain => {
+                state.slash_menu_selected = (sel + n - 1) % n;
+                return;
+            }
+            KeyCode::Down if plain => {
+                state.slash_menu_selected = (sel + 1) % n;
+                return;
+            }
+            KeyCode::Esc if !state.streaming => {
+                state.slash_menu_dismissed = true;
+                return;
+            }
+            KeyCode::Tab => {
+                state.set_input(&item.insert);
+                return;
+            }
+            KeyCode::Enter
+                if !state.streaming
+                    && !mods.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                if !item.execute_on_enter {
+                    state.set_input(&item.insert);
+                    return;
+                }
+                // Run the selected command through the normal Enter path below.
+                let cmd = item.insert.trim_end().to_string();
+                state.set_input(&cmd);
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Mode-specific keys
     match state.focus {
         FocusMode::Browse => match key.code {
             KeyCode::Esc | KeyCode::Char('i') => {
@@ -2024,7 +2134,7 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
-                    "/help" => state.push_notice(state::HELP_TEXT, false),
+                    "/help" => state.push_notice(state::help_text(), false),
                     _ if slash_arg(trimmed, "/mv").is_some()
                         || slash_arg(trimmed, "/cd").is_some() =>
                     {
@@ -2125,7 +2235,7 @@ fn handle_key(
                                 let target = parts.next().unwrap_or("").to_string();
                                 let effort = parts
                                     .next()
-                                    .filter(|e| EFFORT_LEVELS.contains(e))
+                                    .filter(|e| is_known_effort(state, e))
                                     .map(str::to_string);
                                 let _ = cmd_tx.send(WorkerCmd::SwitchModel { target, effort });
                             }
@@ -2133,13 +2243,17 @@ fn handle_key(
                     }
                     _ if slash_arg(trimmed, "/effort").is_some() => {
                         match slash_arg(trimmed, "/effort").flatten() {
-                            Some(level) if EFFORT_LEVELS.contains(&level) => {
+                            Some(level) if is_known_effort(state, level) => {
                                 let _ = cmd_tx.send(WorkerCmd::SetEffort(level.to_string()));
                             }
-                            _ => state.push_notice(
-                                format!("usage: /effort <{}>", EFFORT_LEVELS.join("|")),
-                                true,
-                            ),
+                            _ => {
+                                let levels = if state.available_efforts.is_empty() {
+                                    EFFORT_LEVELS.join("|")
+                                } else {
+                                    state.available_efforts.join("|")
+                                };
+                                state.push_notice(format!("usage: /effort <{levels}>"), true);
+                            }
                         }
                     }
                     _ if slash_arg(trimmed, "/allow").is_some() => {

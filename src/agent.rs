@@ -106,6 +106,8 @@ pub enum AgentEvent {
     },
     /// Transient harness status message (e.g. automatic retry countdown).
     Notice(String),
+    /// Effort levels the live backend offers (e.g. ACP `thought_level` options).
+    AvailableEfforts(Vec<String>),
     TurnFinished,
 }
 
@@ -326,6 +328,14 @@ impl Agent {
             Backend::Llm(p) => p.reasoning_effort(),
             Backend::Acp(a) => a.reasoning_effort(),
             Backend::Claude(c) => c.reasoning_effort(),
+        }
+    }
+
+    /// Live effort levels reported by the backend (ACP `thought_level`); empty otherwise.
+    pub fn available_efforts(&self) -> &[String] {
+        match &self.backend {
+            Backend::Acp(a) => a.available_efforts(),
+            _ => &[],
         }
     }
 
@@ -2231,6 +2241,7 @@ mod tests {
             cache_style: Default::default(),
             command: Some(command),
             args,
+            efforts: Vec::new(),
         }
     }
 
