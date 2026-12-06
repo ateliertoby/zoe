@@ -97,14 +97,31 @@ fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut App
     }
 }
 
+/// Max visible prompt rows for a terminal of `terminal_height` rows: grows to ~1/3 of the
+/// screen (6..=12) while always reserving 8 rows for header, a minimal conversation
+/// viewport, status bar and the input's top rule.
+pub(super) fn max_input_rows(terminal_height: u16) -> usize {
+    let avail = (terminal_height as usize).saturating_sub(8).max(1);
+    ((terminal_height as usize) / 3).clamp(6, 12).min(avail)
+}
+
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     // `❯ ` marker + 2-col right margin: identical to `Block::User` wrap width, so a sent
     // prompt looks like the input row pushed straight up.
     let input_inner_width = area.width.saturating_sub((LEFT + INDENT + RIGHT) as u16).max(1);
     state.last_input_width = input_inner_width;
-    let input_layout = compute_input_layout(&state.input, state.cursor_byte, input_inner_width, 6);
-    let input_lines = input_layout.visible_rows.len().clamp(1, 6) as u16;
+    let max_rows = max_input_rows(area.height);
+    state.last_input_max_rows = max_rows;
+    let input_layout = compute_input_layout(
+        &state.input,
+        state.cursor_byte,
+        input_inner_width,
+        max_rows,
+        state.input_scroll_row,
+    );
+    state.input_scroll_row = input_layout.scroll_row;
+    let input_lines = input_layout.visible_rows.len().clamp(1, max_rows) as u16;
     let input_height = input_lines + 1;
 
     let chunks = Layout::default()
@@ -1078,14 +1095,42 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
     let rule_color = if focused { Color::Cyan } else { Color::DarkGray };
     let full_w = area.width as usize;
 
-    // Top rule (borderless input area), with a right-aligned one-click `[copy]`.
+    let hidden_above = layout.scroll_row;
+    let hidden_below = layout
+        .all_rows
+        .len()
+        .saturating_sub(layout.scroll_row + layout.visible_rows.len());
+
+    // Top rule (borderless input area), with a right-aligned one-click `[copy]` preceded by
+    // a compact overflow indicator (`↑2 ↓3 · 6/11`) when the prompt is taller than the box.
     let copy_label = " [copy] ";
+    let copy_w = copy_label.width();
     let mut rule_spans: Vec<Span> = Vec::new();
-    if !state.input.is_empty() && full_w > copy_label.len() + 2 {
+    if !state.input.is_empty() && full_w > copy_w + 2 {
+        let mut indicator: Option<(String, String)> = None;
+        if hidden_above > 0 || hidden_below > 0 {
+            let mut arrows: Vec<String> = Vec::new();
+            if hidden_above > 0 {
+                arrows.push(format!("↑{hidden_above}"));
+            }
+            if hidden_below > 0 {
+                arrows.push(format!("↓{hidden_below}"));
+            }
+            let arrows = format!(" {}", arrows.join(" "));
+            let pos = format!(" · {}/{}", layout.abs_cursor_row + 1, layout.all_rows.len());
+            if full_w >= arrows.width() + pos.width() + copy_w + 2 {
+                indicator = Some((arrows, pos));
+            }
+        }
+        let ind_w = indicator.as_ref().map_or(0, |(a, p)| a.width() + p.width());
         rule_spans.push(Span::styled(
-            "─".repeat(full_w - copy_label.len()),
+            "─".repeat(full_w - copy_w - ind_w),
             Style::default().fg(rule_color),
         ));
+        if let Some((arrows, pos)) = indicator {
+            rule_spans.push(Span::styled(arrows, Style::default().fg(Color::Yellow)));
+            rule_spans.push(Span::styled(pos, Style::default().fg(Color::DarkGray)));
+        }
         rule_spans.push(Span::styled(copy_label, Style::default().fg(Color::DarkGray)));
     } else {
         rule_spans.push(Span::styled("─".repeat(full_w), Style::default().fg(rule_color)));
@@ -1099,10 +1144,24 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
 
     let marker_color = if focused { Color::Green } else { Color::DarkGray };
     let mut lines: Vec<Line> = vec![Line::from(rule_spans)];
+    let n_vis = layout.visible_rows.len();
     for (idx, row) in layout.visible_rows.iter().enumerate() {
         let screen_y = area.y as usize + 1 + idx;
-        let is_first = idx == 0;
-        let prefix = if is_first { "❯ " } else { "  " };
+        // Gutter doubles as an overflow cue: `↑`/`↓` mark rows hidden above/below the box.
+        let dim = Style::default().fg(Color::DarkGray);
+        let (prefix, prefix_style) = if n_vis == 1 && hidden_above > 0 && hidden_below > 0 {
+            ("↕ ", dim)
+        } else if idx == 0 {
+            if hidden_above == 0 {
+                ("❯ ", Style::default().fg(marker_color))
+            } else {
+                ("↑ ", dim)
+            }
+        } else if idx + 1 == n_vis && hidden_below > 0 {
+            ("↓ ", dim)
+        } else {
+            ("  ", Style::default())
+        };
         if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
             *slot = format!("{prefix}{}", row.text);
         }
@@ -1119,11 +1178,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
                 ..RowCopyMeta::default()
             };
         }
-        let marker = if is_first {
-            Span::styled("❯ ", Style::default().fg(marker_color))
-        } else {
-            Span::raw("  ")
-        };
+        let marker = Span::styled(prefix, prefix_style);
         lines.push(Line::from(vec![
             margin_span(LEFT),
             marker,
@@ -1506,6 +1561,85 @@ fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_row(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf.cell((x, y)).map_or(" ", |c| c.symbol())).collect()
+    }
+
+    #[test]
+    fn max_input_rows_scales_with_terminal_height() {
+        assert_eq!(max_input_rows(45), 12);
+        assert_eq!(max_input_rows(60), 12);
+        assert_eq!(max_input_rows(24), 8);
+        assert_eq!(max_input_rows(18), 6);
+        assert_eq!(max_input_rows(12), 4);
+        assert_eq!(max_input_rows(5), 1);
+    }
+
+    #[test]
+    fn overflowing_input_shows_scroll_cues_on_rule_and_gutter() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        // 11 logical rows; height 18 -> max 6 visible input rows.
+        st.input = (0..11).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        // Cursor on row 5 with viewport scrolled to 2: rows 2..=7 visible, 2 above, 3 below.
+        st.cursor_byte = 5 * 5;
+        st.input_scroll_row = 2;
+        let mut terminal = Terminal::new(TestBackend::new(50, 18)).unwrap();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        assert_eq!(st.last_input_max_rows, 6);
+        assert_eq!(st.input_scroll_row, 2);
+
+        let buf = terminal.backend().buffer().clone();
+        let top = st.last_input_top_row as u16;
+        let rule = screen_row(&buf, top);
+        assert!(rule.trim_end().ends_with("─ ↑2 ↓3 · 6/11 [copy]"), "{rule}");
+        assert_eq!(UnicodeWidthStr::width(rule.as_str()), 50);
+        assert!(screen_row(&buf, top + 1).starts_with("↑ row2"));
+        assert!(screen_row(&buf, top + 2).starts_with("  row3"));
+        assert!(screen_row(&buf, top + 6).starts_with("↓ row7"));
+        // Drag-copy strips the gutter arrows.
+        assert_eq!(st.visible_row_meta[top as usize + 1].gutter_cols, LEFT + INDENT);
+        st.selection_anchor = Some((top as usize + 1, 0));
+        st.selection_head = Some((top as usize + 1, 10));
+        assert_eq!(st.extract_selected_text().as_deref(), Some("row2"));
+
+        // Viewport at top: row 0 keeps the `❯ ` marker, only `↓` shown.
+        st.cursor_byte = 0;
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        assert_eq!(st.input_scroll_row, 0);
+        let buf = terminal.backend().buffer().clone();
+        let rule = screen_row(&buf, top);
+        assert!(rule.trim_end().ends_with("─ ↓5 · 1/11 [copy]"), "{rule}");
+        assert!(screen_row(&buf, top + 1).starts_with("❯ row0"));
+        assert!(screen_row(&buf, top + 6).starts_with("↓ row5"));
+
+        // Too narrow for the indicator: rule degrades to plain `─…[copy]`.
+        let mut narrow = Terminal::new(TestBackend::new(14, 18)).unwrap();
+        narrow.draw(|f| draw(f, &mut st)).unwrap();
+        let buf = narrow.backend().buffer().clone();
+        let rule = screen_row(&buf, st.last_input_top_row as u16);
+        assert_eq!(rule, "────── [copy] ");
+    }
+
+    #[test]
+    fn single_visible_input_row_with_hidden_both_ways_shows_updown_gutter() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.input = "a\nb\nc".into();
+        st.cursor_byte = 2; // row 1
+        // Height 9 -> max_input_rows = 1.
+        let mut terminal = Terminal::new(TestBackend::new(40, 9)).unwrap();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        assert_eq!(st.last_input_max_rows, 1);
+        assert_eq!(st.input_scroll_row, 1);
+        let buf = terminal.backend().buffer().clone();
+        assert!(screen_row(&buf, st.last_input_top_row as u16 + 1).starts_with("↕ b"));
+    }
 
     #[test]
     fn wrap_text_preserves_embedded_newlines() {

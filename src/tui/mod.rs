@@ -1890,7 +1890,14 @@ fn handle_term_event(
                         m.move_by(&state.subprocesses, -1);
                         state.procs_rescan |= m.log_open;
                     }
-                    _ => state.scroll_by(-3),
+                    _ => {
+                        let over_input = matches!(state.overlay, Overlay::None)
+                            && state.last_input_top_row > 0
+                            && (m.row as usize) >= state.last_input_top_row;
+                        if !(over_input && state.scroll_input_by(-1)) {
+                            state.scroll_by(-3);
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -1904,7 +1911,14 @@ fn handle_term_event(
                         m.move_by(&state.subprocesses, 1);
                         state.procs_rescan |= m.log_open;
                     }
-                    _ => state.scroll_by(3),
+                    _ => {
+                        let over_input = matches!(state.overlay, Overlay::None)
+                            && state.last_input_top_row > 0
+                            && (m.row as usize) >= state.last_input_top_row;
+                        if !(over_input && state.scroll_input_by(1)) {
+                            state.scroll_by(3);
+                        }
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Left)

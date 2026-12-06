@@ -694,6 +694,10 @@ pub struct AppState {
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
     pub last_input_width: u16,
+    /// First visible prompt row (sticky viewport) when the input overflows its max height.
+    pub input_scroll_row: usize,
+    /// Max visible prompt rows from the most recent draw (dynamic with terminal height).
+    pub last_input_max_rows: usize,
     /// Screen row (0-based) of the prompt box's top border from the most recent draw.
     pub last_input_top_row: usize,
     /// For mouse click-to-toggle: maps screen row (0..screen_height) -> block index.
@@ -806,6 +810,8 @@ impl AppState {
             last_total_lines: 0,
             last_viewport_height: 20,
             last_input_width: 78,
+            input_scroll_row: 0,
+            last_input_max_rows: 6,
             last_input_top_row: 0,
             visible_row_blocks: Vec::new(),
             visible_row_texts: Vec::new(),
@@ -1726,7 +1732,7 @@ impl AppState {
     }
 
     pub fn move_cursor_up(&mut self) {
-        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX);
+        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX, 0);
         if layout.abs_cursor_row == 0 {
             return;
         }
@@ -1735,7 +1741,7 @@ impl AppState {
     }
 
     pub fn move_cursor_down(&mut self) {
-        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX);
+        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX, 0);
         if layout.abs_cursor_row + 1 >= layout.all_rows.len() {
             return;
         }
@@ -1746,6 +1752,7 @@ impl AppState {
     pub fn take_input(&mut self) -> String {
         self.input_edited();
         self.cursor_byte = 0;
+        self.input_scroll_row = 0;
         std::mem::take(&mut self.input)
     }
 
@@ -1755,7 +1762,13 @@ impl AppState {
             return false;
         }
         let rel_row = screen_row - self.last_input_top_row - 1;
-        let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, 6);
+        let layout = compute_input_layout(
+            &self.input,
+            self.cursor_byte,
+            self.last_input_width,
+            self.last_input_max_rows.max(1),
+            self.input_scroll_row,
+        );
         let Some(row) = layout.visible_rows.get(rel_row) else {
             return false;
         };
@@ -1763,6 +1776,38 @@ impl AppState {
         let inner_col = col.saturating_sub((super::render::LEFT + super::render::INDENT) as u16);
         self.cursor_byte = byte_offset_for_col(&self.input, row, inner_col);
         self.focus = FocusMode::Input;
+        true
+    }
+
+    /// Scroll the prompt viewport by `delta` rows (mouse wheel over the input box), dragging
+    /// the cursor along just enough to stay visible. Returns `false` when the input fits
+    /// entirely, so the caller can fall back to scrolling the conversation.
+    pub fn scroll_input_by(&mut self, delta: isize) -> bool {
+        let max_vis = self.last_input_max_rows.max(1);
+        let layout = compute_input_layout(
+            &self.input,
+            self.cursor_byte,
+            self.last_input_width,
+            max_vis,
+            self.input_scroll_row,
+        );
+        if layout.all_rows.len() <= max_vis {
+            return false;
+        }
+        let max_scroll = layout.all_rows.len() - max_vis;
+        let new_scroll =
+            (layout.scroll_row as isize + delta).clamp(0, max_scroll as isize) as usize;
+        self.input_scroll_row = new_scroll;
+        let target = if layout.abs_cursor_row < new_scroll {
+            Some(new_scroll)
+        } else if layout.abs_cursor_row >= new_scroll + max_vis {
+            Some(new_scroll + max_vis - 1)
+        } else {
+            None
+        };
+        if let Some(t) = target {
+            self.cursor_byte = byte_offset_for_col(&self.input, &layout.all_rows[t], layout.cursor_col);
+        }
         true
     }
 
@@ -1896,6 +1941,7 @@ pub fn compute_input_layout(
     cursor_byte: usize,
     width: u16,
     max_visible_rows: usize,
+    prev_scroll_row: usize,
 ) -> InputLayout {
     let w_limit = (width as usize).max(1);
     let cursor_byte = cursor_byte.min(text.len());
@@ -1974,13 +2020,16 @@ pub fn compute_input_layout(
     }
 
     let max_vis = max_visible_rows.max(1);
-    let scroll_row = if all_rows.len() <= max_vis {
-        0
-    } else if abs_cursor_row >= max_vis {
-        (abs_cursor_row + 1 - max_vis).min(all_rows.len().saturating_sub(max_vis))
-    } else {
-        0
-    };
+    // Sticky viewport: keep the previous scroll offset and only move it when the cursor
+    // would leave the visible window, so stepping up one row does not hide the row below.
+    let max_scroll = all_rows.len().saturating_sub(max_vis);
+    let mut scroll_row = prev_scroll_row.min(max_scroll);
+    if abs_cursor_row < scroll_row {
+        scroll_row = abs_cursor_row;
+    } else if abs_cursor_row >= scroll_row + max_vis {
+        scroll_row = abs_cursor_row + 1 - max_vis;
+    }
+    let scroll_row = scroll_row.min(max_scroll);
     let end_vis = (scroll_row + max_vis).min(all_rows.len());
     let visible_rows = all_rows[scroll_row..end_vis].to_vec();
     let cursor_row_in_view = abs_cursor_row.saturating_sub(scroll_row) as u16;
@@ -2829,7 +2878,7 @@ mod tests {
     fn cjk_input_layout_tracks_wide_cursor_and_wraps() {
         // Each CJK char is 2 cells wide: "你好世界" = 8 cells.
         let text = "你好世界";
-        let layout = compute_input_layout(text, text.len(), 6, 6);
+        let layout = compute_input_layout(text, text.len(), 6, 6, 0);
         // Width 6 holds 3 CJK chars ("你好世" = 6 cells), wrapping "界" onto row 1.
         assert_eq!(layout.visible_rows.len(), 2);
         assert_eq!(layout.visible_rows[0].text, "你好世");
@@ -2838,9 +2887,76 @@ mod tests {
         assert_eq!(layout.cursor_col, 2);
 
         // Cursor after "你" (3 bytes, 2 display cells).
-        let mid = compute_input_layout(text, "你".len(), 10, 6);
+        let mid = compute_input_layout(text, "你".len(), 10, 6, 0);
         assert_eq!(mid.cursor_row_in_view, 0);
         assert_eq!(mid.cursor_col, 2);
+    }
+
+    #[test]
+    fn input_viewport_is_sticky_when_moving_cursor_up() {
+        let text = "l0\nl1\nl2\nl3\nl4\nl5\nl6";
+        let row_start = |r: usize| r * 3; // every logical line is "lN\n"
+        // Cursor on the last row (6) with max_vis = 6 scrolls one row down.
+        let at6 = compute_input_layout(text, text.len(), 20, 6, 0);
+        assert_eq!(at6.all_rows.len(), 7);
+        assert_eq!(at6.scroll_row, 1);
+        // Moving up to row 5 keeps the viewport: row 6 stays visible at the bottom.
+        let at5 = compute_input_layout(text, row_start(5), 20, 6, at6.scroll_row);
+        assert_eq!(at5.abs_cursor_row, 5);
+        assert_eq!(at5.scroll_row, 1);
+        assert_eq!(at5.visible_rows.last().unwrap().text, "l6");
+        // Rows 1..=4 also stay inside the window.
+        let at1 = compute_input_layout(text, row_start(1), 20, 6, at5.scroll_row);
+        assert_eq!(at1.scroll_row, 1);
+        // Reaching row 0 scrolls the viewport back to the top.
+        let at0 = compute_input_layout(text, 0, 20, 6, at1.scroll_row);
+        assert_eq!(at0.scroll_row, 0);
+        assert_eq!(at0.cursor_row_in_view, 0);
+        // A stale offset beyond the content is clamped.
+        let short = compute_input_layout("a\nb", 0, 20, 6, 9);
+        assert_eq!(short.scroll_row, 0);
+    }
+
+    #[test]
+    fn scroll_input_by_moves_viewport_and_clamps_cursor() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.last_input_width = 20;
+        st.last_input_max_rows = 6;
+        st.input = "a\nb".into();
+        st.cursor_byte = st.input.len();
+        assert!(!st.scroll_input_by(-1));
+        assert_eq!(st.input_scroll_row, 0);
+
+        st.input = (0..10).map(|i| format!("r{i}")).collect::<Vec<_>>().join("\n");
+        st.cursor_byte = st.input.len(); // row 9 -> sticky scroll 4
+        st.input_scroll_row = 4;
+        // Scroll up by one: viewport 3..=8, cursor dragged from row 9 up to row 8.
+        assert!(st.scroll_input_by(-1));
+        assert_eq!(st.input_scroll_row, 3);
+        let l = compute_input_layout(&st.input, st.cursor_byte, 20, 6, st.input_scroll_row);
+        assert_eq!(l.abs_cursor_row, 8);
+        assert_eq!(l.scroll_row, 3);
+        assert_eq!(l.cursor_col, 2);
+        // Scroll far up: clamps at 0 and cursor lands on bottom visible row 5.
+        assert!(st.scroll_input_by(-100));
+        assert_eq!(st.input_scroll_row, 0);
+        let l = compute_input_layout(&st.input, st.cursor_byte, 20, 6, st.input_scroll_row);
+        assert_eq!(l.abs_cursor_row, 5);
+        // Scroll far down: clamps at max_scroll 4; cursor (row 5) is still inside 4..=9.
+        assert!(st.scroll_input_by(100));
+        assert_eq!(st.input_scroll_row, 4);
+        let l = compute_input_layout(&st.input, st.cursor_byte, 20, 6, st.input_scroll_row);
+        assert_eq!(l.abs_cursor_row, 5);
+        // Cursor on row 0, scrolling down 2 drags it to the new top visible row.
+        st.cursor_byte = 0;
+        st.input_scroll_row = 0;
+        assert!(st.scroll_input_by(2));
+        let l = compute_input_layout(&st.input, st.cursor_byte, 20, 6, st.input_scroll_row);
+        assert_eq!(l.abs_cursor_row, 2);
+        assert_eq!(l.scroll_row, 2);
+        // take_input resets the viewport.
+        st.take_input();
+        assert_eq!(st.input_scroll_row, 0);
     }
 
     #[test]
