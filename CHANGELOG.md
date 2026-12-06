@@ -2,6 +2,33 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- **OS subprocess observer (`/ps`), live log tail, & 5-state tab titles (`src/procs.rs`)**:
+  - Scans `zoe`'s live OS descendant process tree from outside the sandbox, folding wrapper shells and surfacing long-running background commands (`zoe delegate`, `zoe review`, `cargo build`, etc.) in a clickable status-bar pill (`⚙ <cmd> · <elapsed>`).
+  - `/ps` modal shows full wrapped command details, per-PID live log tailing (`Enter`) for `zoe delegate` / `zoe review`, mouse click/wheel navigation, drag-to-copy, `c` to copy command, and `k` to send `SIGTERM` after verifying descendant ownership.
+  - 5-state terminal tab titles (`⠋` streaming, `◐ ◓ ◑ ◒` background subprocess running, `!` unseen error, `●` unseen completion, idle) with matching native `OSC 9;4` progress/state sequences.
+- **Inline slash command palette & per-model effort discovery**:
+  - Typing `/` opens a frameless inline command palette anchored above the prompt line with smart `Enter` (executes zero-arg commands immediately, completes commands expecting arguments) and second-level argument completion for `/model ` and `/effort `.
+  - When a rebuilt binary is detected, `/reload` is promoted to the top of the `/` palette (`/` → `Enter` reloads immediately).
+  - 3-tier per-model effort discovery: live ACP `configOptions["thought_level"]` updates, explicit `[models.<name>].efforts` overrides in `config.toml`, and provider defaults — shared by `/effort ` completion and `/model` picker.
+- **Frameless TUI continuity, sticky prompt framing, & sticky input viewport**:
+  - Symmetric 2/2 horizontal content margins with full-width `──── turn N · HH:MM ─` rules, top-pinned sticky prompt framed by its turn rule and a dashed cyan seam (`↑ N rows`), and a sticky input viewport that grows dynamically (6–12 rows) with `↑N ↓M · row/total` overflow cues and mouse-wheel scrolling.
+- **Two-tier session blob storage, windowed history, & rollover (`src/session.rs`)**:
+  - Offloads large tool/thinking payloads to on-disk blobs, hydrates the latest window lazily with on-demand `▸ Load earlier history`, rolls over oversized session logs, and adds render caching with 30fps redraw pacing.
+- **Seamless workspace rename & session switch (`src/workspace.rs`)**:
+  - `zoe workspace rename <new-path>` (`/mv`) and `zoe workspace switch <target-dir>` (`/cd`) migrate active sessions and snapshot stores safely without breaking CoW state.
+- **Design rationale (`MARROW.md`)**: Documented the concrete architectural rejections proven in `zoe` alongside the trade-offs accepted for each.
+
+### Fixed
+- **ACP in-band error recovery**: Detect in-band `⚠ NOT_FOUND (code 404)` / gRPC error banners streamed as text by `agy --acp`, prevent them from polluting `session.jsonl` or `/compact` summaries, and automatically reset the session (escalating to a fresh ACP subprocess on repeated failure).
+- **Per-workspace `zoe delegate` lock**: Scope the non-blocking `flock` to the canonical workspace path so different repositories can delegate concurrently while same-workspace collisions still fail fast.
+- **Reload zombie reaping**: Reap exited children before `/reload` `exec()` (and track inherited children across exec) while filtering `Z` state entries from `/ps`.
+- **Resumed turn timestamps & absolute turn numbering**: Preserve `ts_unix_ms` across `--resume`/`/reload` and offset turn numbers by deferred windowed entries so long sessions no longer cap at `turn 60`.
+- **macOS CJK word motion & Option-key editing**: Use `CFStringTokenizer` for CJK word movement/deletion and handle Option-key shortcuts cleanly without leaking Alt characters.
+- **Chronological block order, partial-reply preservation, & MITM cert extensions**: Preserve block order on ACP resume, keep streamed partial replies on turn cancel, always show baseline context estimate in header, and emit `AKI` + `serverAuth` extensions on MITM certs.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
