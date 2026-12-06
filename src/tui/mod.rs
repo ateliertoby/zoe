@@ -208,7 +208,24 @@ enum WorkerEvent {
     ReloadFailed(String),
     /// Local estimate of the baseline context the next turn would send.
     ContextEstimate(u64),
+    /// `/clear` (manual or automatic) rolled the log over into a new chained session file.
+    SessionChanged { session_id: String },
 }
+
+impl WorkerEvent {
+    /// High-frequency streaming deltas whose redraws are coalesced to `STREAM_FRAME_INTERVAL`.
+    fn is_stream_delta(&self) -> bool {
+        matches!(
+            self,
+            WorkerEvent::Agent(AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_))
+        )
+    }
+}
+
+/// Minimum spacing between redraws driven purely by streaming deltas (~30fps).
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Lifetime of a transient status-bar notice (mirrors `AppState::active_status_notice`).
+const STATUS_NOTICE_TTL: Duration = Duration::from_secs(3);
 
 const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -666,6 +683,10 @@ pub async fn run_tui(
         sandbox_active,
         &agent.session().timeline(),
     );
+    state.attach_session_store(
+        agent.session().sessions_dir().map(Path::to_path_buf),
+        agent.session().parent_session_id().map(str::to_string),
+    );
     state.estimated_input_tokens = agent.estimated_context_tokens();
     state.effort = agent.reasoning_effort().map(str::to_string);
     state.profile = profile
@@ -697,6 +718,7 @@ pub async fn run_tui(
         // Startup / `--resume`: a resumed session gets a complete log from Turn 1 at once.
         refresh_history(&agent, &ev_tx);
         let mut last_quota_refresh: Option<Instant> = None;
+        let mut last_session_id = agent.session().id().to_string();
         if let Some(r) = agent.resolved_model().cloned() {
             spawn_quota_refresh(r, ev_tx.clone(), false);
             last_quota_refresh = Some(Instant::now());
@@ -1129,6 +1151,12 @@ pub async fn run_tui(
                     }
                 }
             }
+            if agent.session().id() != last_session_id {
+                last_session_id = agent.session().id().to_string();
+                let _ = ev_tx.send(WorkerEvent::SessionChanged {
+                    session_id: last_session_id.clone(),
+                });
+            }
             if let Some(ks) = keepwarm_change {
                 let _ = ev_tx.send(WorkerEvent::Keepwarm(ks, None, None));
             }
@@ -1147,32 +1175,76 @@ pub async fn run_tui(
     let mut build_poll = tokio::time::interval(Duration::from_secs(3));
     build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    // Redraw only when something changed: input and discrete state changes draw at once,
+    // streaming-delta bursts are coalesced to at most one frame per `STREAM_FRAME_INTERVAL`.
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
+    let mut pending_frame: Option<Instant> = None;
+    let mut ev_open = true;
+    let mut term_open = true;
     loop {
-        let title = state.terminal_title();
-        if title != last_title {
-            let _ = execute!(io::stdout(), SetTitle(&title));
-            last_title = title;
+        if dirty {
+            let title = state.terminal_title();
+            if title != last_title {
+                let _ = execute!(io::stdout(), SetTitle(&title));
+                last_title = title;
+            }
+            terminal.draw(|f| render::draw(f, &mut state))?;
+            last_draw = Instant::now();
+            dirty = false;
+            pending_frame = None;
         }
-        terminal.draw(|f| render::draw(f, &mut state))?;
-        if state.should_quit {
+        if state.should_quit || (!ev_open && !term_open) {
             break;
         }
+        let notice_expiry = state
+            .status_notice
+            .as_ref()
+            .map(|(_, ts)| Instant::from_std(*ts) + STATUS_NOTICE_TTL);
 
         tokio::select! {
-            maybe_wev = ev_rx.recv() => {
-                if let Some(wev) = maybe_wev {
-                    handle_worker_event(&mut state, wev, &cmd_tx);
+            maybe_wev = ev_rx.recv(), if ev_open => {
+                let Some(wev) = maybe_wev else {
+                    ev_open = false;
+                    continue;
+                };
+                // Drain the queue so a burst of deltas costs one frame, not one per delta.
+                let mut urgent = !wev.is_stream_delta();
+                handle_worker_event(&mut state, wev, &cmd_tx);
+                while let Ok(more) = ev_rx.try_recv() {
+                    urgent |= !more.is_stream_delta();
+                    handle_worker_event(&mut state, more, &cmd_tx);
+                }
+                if urgent || last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
+                    dirty = true;
+                } else {
+                    pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
                 }
             }
-            maybe_tev = term_events.next() => {
-                if let Some(Ok(ev)) = maybe_tev {
-                    handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
+            maybe_tev = term_events.next(), if term_open => {
+                match maybe_tev {
+                    Some(Ok(ev)) => {
+                        dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
+                    }
+                    Some(Err(_)) => {}
+                    None => term_open = false,
                 }
             }
             _ = build_poll.tick(), if binary_watch.is_some() && !state.new_build_available => {
                 if binary_watch.as_ref().is_some_and(BinaryWatch::has_changed) {
                     state.new_build_available = true;
+                    dirty = true;
                 }
+            }
+            _ = tokio::time::sleep_until(pending_frame.unwrap_or(last_draw)), if pending_frame.is_some() => {
+                dirty = true;
+            }
+            _ = tokio::time::sleep_until(notice_expiry.unwrap_or(last_draw)), if notice_expiry.is_some() => {
+                // Drop the expired notice so this timer is not re-armed while idle.
+                if state.active_status_notice().is_none() {
+                    state.status_notice = None;
+                }
+                dirty = true;
             }
         }
     }
@@ -1285,6 +1357,7 @@ fn handle_worker_event(
         }
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
+        WorkerEvent::SessionChanged { session_id } => state.session_id = session_id,
         WorkerEvent::Brief(res) => {
             state.stop_streaming();
             match res {
@@ -1348,14 +1421,18 @@ fn handle_worker_event(
     }
 }
 
+/// Apply a terminal event; returns whether the screen needs a redraw.
 fn handle_term_event(
     state: &mut AppState,
     ev: Event,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
     cancel_tx: &tokio::sync::watch::Sender<bool>,
     all_expanded: &mut bool,
-) {
+) -> bool {
     match ev {
+        // Hover motion (any-event mouse tracking) changes nothing on screen.
+        Event::Mouse(m) if m.kind == MouseEventKind::Moved => return false,
+        Event::FocusGained | Event::FocusLost => return false,
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => {
                 state.clear_selection();
@@ -1422,10 +1499,9 @@ fn handle_term_event(
                     } else if let Some(Some(block_idx)) =
                         state.visible_row_blocks.get(anchor_row).copied()
                     {
-                        // Single click without dragging toggles collapsible thinking/tool blocks.
-                        if let Some(blk) = state.blocks.get_mut(block_idx) {
-                            blk.toggle_expanded();
-                        }
+                        // Single click without dragging toggles collapsible thinking/tool blocks
+                        // (or loads earlier history from the `LoadEarlier` banner).
+                        state.toggle_block_at(block_idx);
                     } else {
                         // Single click inside the prompt box focuses it and positions the cursor.
                         state.click_input_at(anchor_row, anchor_col);
@@ -1448,6 +1524,7 @@ fn handle_term_event(
         }
         _ => {}
     }
+    true
 }
 
 fn handle_key(
@@ -1554,7 +1631,7 @@ fn handle_key(
             }
             KeyCode::Char('t') => {
                 *all_expanded = !*all_expanded;
-                state.set_all_collapsible(*all_expanded);
+                state.set_all_expanded(*all_expanded);
                 return;
             }
             KeyCode::Char('r') if !state.streaming => {
@@ -1586,11 +1663,7 @@ fn handle_key(
             KeyCode::Up | KeyCode::Char('k') => state.select_next_collapsible(true),
             KeyCode::Down | KeyCode::Char('j') => state.select_next_collapsible(false),
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(idx) = state.selected_block {
-                    if let Some(b) = state.blocks.get_mut(idx) {
-                        b.toggle_expanded();
-                    }
-                }
+                state.toggle_selected();
             }
             KeyCode::Char('g') => {
                 state.scroll_top = 0;
@@ -1713,11 +1786,11 @@ fn handle_key(
                     }
                     "/expand" => {
                         *all_expanded = true;
-                        state.set_all_collapsible(true);
+                        state.set_all_expanded(true);
                     }
                     "/collapse" => {
                         *all_expanded = false;
-                        state.set_all_collapsible(false);
+                        state.set_all_expanded(false);
                     }
                     _ if slash_arg(trimmed, "/model").is_some() => {
                         match slash_arg(trimmed, "/model").flatten() {

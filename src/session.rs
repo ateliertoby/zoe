@@ -531,7 +531,12 @@ impl Session {
             });
         }
         out.sort_by(|a, b| {
-            (b.updated_unix_ms, b.created_unix_ms).cmp(&(a.updated_unix_ms, a.created_unix_ms))
+            (b.updated_unix_ms, b.created_unix_ms, b.has_parent, &b.id).cmp(&(
+                a.updated_unix_ms,
+                a.created_unix_ms,
+                a.has_parent,
+                &a.id,
+            ))
         });
         Ok(out)
     }
@@ -575,13 +580,19 @@ impl Session {
         else {
             return Ok(None);
         };
-        if !is_safe_session_id(parent) {
-            bail!("invalid parent session id {parent:?}");
+        Self::open_in_dir(dir, parent)
+    }
+
+    /// Open `<id>.jsonl` inside `sessions_dir` after validating the ID and refusing symlinks.
+    /// `Ok(None)` if the session file does not exist.
+    pub fn open_in_dir(sessions_dir: &Path, id: &str) -> Result<Option<Session>> {
+        if !is_safe_session_id(id) {
+            bail!("invalid session id {id:?}");
         }
-        if has_symlink_in_session_dir(dir) {
-            bail!("refusing parent session open: {} is a symlink", dir.display());
+        if has_symlink_in_session_dir(sessions_dir) {
+            bail!("refusing session open: {} is a symlink", sessions_dir.display());
         }
-        let path = dir.join(format!("{parent}.jsonl"));
+        let path = sessions_dir.join(format!("{id}.jsonl"));
         if is_symlink(&path) || !path.exists() {
             return Ok(None);
         }

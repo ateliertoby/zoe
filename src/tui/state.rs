@@ -1,7 +1,11 @@
 use crate::agent::AgentEvent;
 use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
 use crate::provider::Usage;
-use crate::session::{BoundaryKind, ContentBlock, Message, Role, TimelineEntry};
+use super::render::ConversationCache;
+use crate::session::{
+    BlobRef, BoundaryKind, ContentBlock, Message, Role, Session, TimelineEntry, read_blob,
+};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -12,7 +16,11 @@ pub enum Block {
         text: String,
     },
     Thinking {
+        /// Empty while cold (externalized to `.blobs` and not expanded); see `text_blob`.
         text: String,
+        text_blob: Option<BlobRef>,
+        /// Full character count, so a cold block can still show its size.
+        text_chars: Option<usize>,
         expanded: bool,
     },
     Tool {
@@ -26,6 +34,8 @@ pub enum Block {
         snapshot_step: Option<usize>,
         diff_summary: Option<String>,
         expanded: bool,
+        input_blob: Option<BlobRef>,
+        output_blob: Option<BlobRef>,
     },
     Assistant {
         text: String,
@@ -40,6 +50,11 @@ pub enum Block {
         label: String,
         summary: Option<String>,
         expanded: bool,
+    },
+    /// Clickable banner at index 0 while older history is not yet hydrated into `blocks`.
+    LoadEarlier {
+        remaining_entries: usize,
+        has_parent_session: bool,
     },
 }
 
@@ -86,14 +101,16 @@ impl Block {
         )
     }
 
-    pub fn toggle_expanded(&mut self) -> bool {
+    /// Collapsible blocks plus the `LoadEarlier` banner (Browse-mode navigation targets).
+    pub fn is_selectable(&self) -> bool {
+        self.is_collapsible() || matches!(self, Block::LoadEarlier { .. })
+    }
+
+    pub fn is_expanded(&self) -> bool {
         match self {
             Block::Thinking { expanded, .. }
             | Block::Tool { expanded, .. }
-            | Block::Divider { summary: Some(_), expanded, .. } => {
-                *expanded = !*expanded;
-                true
-            }
+            | Block::Divider { expanded, .. } => *expanded,
             _ => false,
         }
     }
@@ -108,6 +125,88 @@ impl Block {
             _ => {}
         }
     }
+
+    /// Drop blob-backed payload strings (they can be re-read from `.blobs` on expand).
+    /// Returns whether anything was released.
+    fn release_payload(&mut self) -> bool {
+        let mut released = false;
+        let mut release = |s: &mut String, b: &Option<BlobRef>| {
+            if b.is_some() && !s.is_empty() {
+                *s = String::new();
+                released = true;
+            }
+        };
+        match self {
+            Block::Thinking {
+                text, text_blob, ..
+            } => release(text, text_blob),
+            Block::Tool {
+                input,
+                output,
+                input_blob,
+                output_blob,
+                ..
+            } => {
+                release(input, input_blob);
+                release(output, output_blob);
+            }
+            _ => {}
+        }
+        released
+    }
+
+    /// Resolve blob refs without an owner against `owner` so they keep pointing at the right
+    /// `.blobs` file after a rollover changes the live session ID (or for parent history).
+    fn stamp_blob_owner(&mut self, owner: &str) {
+        let refs: Vec<&mut BlobRef> = match self {
+            Block::Thinking { text_blob, .. } => text_blob.iter_mut().collect(),
+            Block::Tool {
+                input_blob,
+                output_blob,
+                ..
+            } => input_blob.iter_mut().chain(output_blob.iter_mut()).collect(),
+            _ => Vec::new(),
+        };
+        for r in refs {
+            if r.session_id.is_none() {
+                r.session_id = Some(owner.to_string());
+            }
+        }
+    }
+}
+
+/// Number of trailing timeline entries hydrated into `blocks` on startup / `--resume` / `/reload`.
+pub const INITIAL_HYDRATE_ENTRIES: usize = 120;
+/// Number of timeline entries hydrated per `Load earlier history` click.
+pub const LOAD_EARLIER_BATCH: usize = 120;
+
+/// Move a timeline split point back so a tool-result message is never separated from the
+/// assistant message whose tool call it answers.
+fn safe_split(timeline: &[TimelineEntry], mut start: usize) -> usize {
+    let tool_results_only = |e: &TimelineEntry| {
+        matches!(e, TimelineEntry::Message(m) if m.role == Role::User
+            && !m.content.is_empty()
+            && m.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. })))
+    };
+    while start > 0 && start < timeline.len() && tool_results_only(&timeline[start]) {
+        start -= 1;
+    }
+    start
+}
+
+/// Hydrate `timeline` into display blocks whose blob refs resolve against `owner`'s `.blobs`.
+fn hydrate_owned(timeline: &[TimelineEntry], owner: &str) -> Vec<Block> {
+    let mut blocks = hydrate_timeline(timeline);
+    blocks.iter_mut().for_each(|b| b.stamp_blob_owner(owner));
+    blocks
+}
+
+fn load_blob(dir: Option<&Path>, session_id: &str, bref: &BlobRef) -> String {
+    let res = match dir {
+        Some(dir) => read_blob(dir, session_id, bref),
+        None => Err(anyhow::anyhow!("session has no blob storage")),
+    };
+    res.unwrap_or_else(|e| format!("[blob unavailable: {e:#}]"))
 }
 
 /// Reading-first viewport scroll policy:
@@ -392,6 +491,20 @@ pub struct AppState {
     pub new_build_available: bool,
     pub reload_session_id: Option<String>,
     pub should_quit: bool,
+
+    /// Directory holding the session `.jsonl` / `.blobs` files (`None` for ephemeral sessions).
+    pub sessions_dir: Option<PathBuf>,
+    /// Older timeline entries not yet hydrated into `blocks` (oldest first).
+    pub deferred_timeline: Vec<TimelineEntry>,
+    /// Session that owns `deferred_timeline` (its blob refs resolve against this ID).
+    pub deferred_owner: String,
+    /// Next session up the rollover chain to load once `deferred_timeline` is exhausted.
+    pub deferred_parent_session_id: Option<String>,
+    /// `(block index, line offset)` to restore in `Manual` scroll mode on the next draw, so
+    /// prepending history keeps the current view in place.
+    pub scroll_pin: Option<(usize, usize)>,
+    /// Per-block rendered-line cache (see `render::draw_conversation`).
+    pub render_cache: ConversationCache,
 }
 
 impl AppState {
@@ -403,14 +516,19 @@ impl AppState {
         sandbox_active: bool,
         timeline: &[TimelineEntry],
     ) -> Self {
-        let blocks = hydrate_timeline(timeline);
-        let initial_scroll = if blocks.is_empty() {
+        let window_start = safe_split(
+            timeline,
+            timeline.len().saturating_sub(INITIAL_HYDRATE_ENTRIES),
+        );
+        let blocks = hydrate_owned(&timeline[window_start..], &session_id);
+        let deferred_owner = session_id.clone();
+        let initial_scroll = if blocks.is_empty() && window_start == 0 {
             ScrollMode::AnchorTurn { anchor_block: 0 }
         } else {
             ScrollMode::Bottom
         };
 
-        Self {
+        let mut state = Self {
             profile: String::new(),
             model,
             session_id,
@@ -448,7 +566,213 @@ impl AppState {
             new_build_available: false,
             reload_session_id: None,
             should_quit: false,
+            sessions_dir: None,
+            deferred_timeline: timeline[..window_start].to_vec(),
+            deferred_owner,
+            deferred_parent_session_id: None,
+            scroll_pin: None,
+            render_cache: ConversationCache::default(),
+        };
+        state.sync_load_earlier_banner();
+        state
+    }
+
+    /// Attach on-disk history: enables lazy blob loads and `Load earlier history` across
+    /// the `parent_session_id` rollover chain.
+    pub fn attach_session_store(
+        &mut self,
+        sessions_dir: Option<PathBuf>,
+        parent_session_id: Option<String>,
+    ) {
+        self.sessions_dir = sessions_dir;
+        self.deferred_parent_session_id = parent_session_id;
+        self.sync_load_earlier_banner();
+    }
+
+    /// Replace the first `remove` blocks with `insert`, remapping every stored block index
+    /// (selection, turn anchor, render cache) so the visible conversation does not jump.
+    fn splice_front(&mut self, remove: usize, insert: Vec<Block>) {
+        let remove = remove.min(self.blocks.len());
+        let added = insert.len();
+        let map = |i: usize| (i >= remove).then(|| i - remove + added);
+
+        // Remember which block sits at the top of a manually scrolled view (from last frame).
+        if self.scroll_mode == ScrollMode::Manual && self.scroll_pin.is_none() {
+            let starts = &self.render_cache.block_starts;
+            let top = starts.partition_point(|&s| s <= self.scroll_top);
+            if let Some(b) = top.checked_sub(1) {
+                self.scroll_pin = Some(match map(b) {
+                    Some(nb) => (nb, self.scroll_top - starts[b]),
+                    // The pinned block itself was removed: pin the first surviving block.
+                    None => (added, 0),
+                });
+            }
+        } else if let Some((b, off)) = self.scroll_pin {
+            self.scroll_pin = Some(map(b).map_or((added, 0), |nb| (nb, off)));
         }
+
+        self.blocks.splice(0..remove, insert);
+        self.render_cache.splice_front(remove, added);
+        self.selected_block = self.selected_block.and_then(map);
+        if let ScrollMode::AnchorTurn { anchor_block } = &mut self.scroll_mode {
+            *anchor_block = map(*anchor_block).unwrap_or(0);
+        }
+    }
+
+    /// Ensure `blocks[0]` is a `LoadEarlier` banner iff older history remains.
+    fn sync_load_earlier_banner(&mut self) {
+        let want = (!self.deferred_timeline.is_empty() || self.deferred_parent_session_id.is_some())
+            .then(|| Block::LoadEarlier {
+                remaining_entries: self.deferred_timeline.len(),
+                has_parent_session: self.deferred_parent_session_id.is_some(),
+            });
+        let has = matches!(self.blocks.first(), Some(Block::LoadEarlier { .. }));
+        match (has, want) {
+            (true, Some(banner)) => self.blocks[0] = banner,
+            (false, Some(banner)) => self.splice_front(0, vec![banner]),
+            (true, None) => self.splice_front(1, Vec::new()),
+            (false, None) => {}
+        }
+    }
+
+    /// Hydrate the next `LOAD_EARLIER_BATCH` older timeline entries in front of the current
+    /// blocks, opening the parent session once this session's history is exhausted.
+    /// Returns the number of conversation blocks inserted.
+    pub fn load_earlier_history(&mut self) -> usize {
+        if self.deferred_timeline.is_empty()
+            && let Some(parent) = self.deferred_parent_session_id.take()
+        {
+            let opened = match self.sessions_dir.as_deref() {
+                Some(dir) => Session::open_in_dir(dir, &parent),
+                None => Err(anyhow::anyhow!("session has no on-disk history")),
+            };
+            match opened {
+                Ok(Some(session)) => {
+                    self.deferred_timeline = session.timeline();
+                    self.deferred_parent_session_id =
+                        session.parent_session_id().map(str::to_string);
+                    self.deferred_owner = parent;
+                }
+                Ok(None) => self.set_status_notice(format!("previous session {parent} not found")),
+                Err(e) => self.set_status_notice(format!("cannot load previous session: {e:#}")),
+            }
+        }
+
+        let len = self.deferred_timeline.len();
+        let start = safe_split(&self.deferred_timeline, len.saturating_sub(LOAD_EARLIER_BATCH));
+        let batch = self.deferred_timeline.split_off(start);
+        let loaded = hydrate_owned(&batch, &self.deferred_owner);
+        let inserted = loaded.len();
+
+        let mut front = Vec::with_capacity(inserted + 1);
+        if !self.deferred_timeline.is_empty() || self.deferred_parent_session_id.is_some() {
+            front.push(Block::LoadEarlier {
+                remaining_entries: self.deferred_timeline.len(),
+                has_parent_session: self.deferred_parent_session_id.is_some(),
+            });
+        }
+        let keep_banner_selected = !front.is_empty() && self.selected_block == Some(0);
+        front.extend(loaded);
+        let has_banner = matches!(self.blocks.first(), Some(Block::LoadEarlier { .. }));
+        self.splice_front(usize::from(has_banner), front);
+        if keep_banner_selected {
+            // Keyboard users can keep pressing Enter on the banner to page further back.
+            self.selected_block = Some(0);
+        }
+        inserted
+    }
+
+    /// Read cold blob-backed payloads of an expanded `Thinking` / `Tool` block from `.blobs`.
+    pub fn ensure_block_hydrated(&mut self, idx: usize) {
+        let dir = self.sessions_dir.as_deref();
+        let sid = self.session_id.as_str();
+        let mut changed = false;
+        let mut fill = |s: &mut String, b: &Option<BlobRef>| {
+            if let Some(bref) = b
+                && s.is_empty()
+            {
+                *s = load_blob(dir, sid, bref);
+                changed = true;
+            }
+        };
+        match self.blocks.get_mut(idx) {
+            Some(Block::Thinking {
+                text,
+                text_blob,
+                expanded: true,
+                ..
+            }) => fill(text, text_blob),
+            Some(Block::Tool {
+                input,
+                output,
+                input_blob,
+                output_blob,
+                expanded: true,
+                ..
+            }) => {
+                fill(input, input_blob);
+                fill(output, output_blob);
+            }
+            _ => {}
+        }
+        if changed {
+            self.render_cache.invalidate(idx);
+        }
+    }
+
+    /// Release payload strings of every collapsed blob-backed block back to `.blobs`.
+    pub fn evict_cold_payloads(&mut self) {
+        for (idx, b) in self.blocks.iter_mut().enumerate() {
+            if !b.is_expanded() && b.release_payload() {
+                self.render_cache.invalidate(idx);
+            }
+        }
+    }
+
+    fn last_divider_idx(&self) -> Option<usize> {
+        self.blocks
+            .iter()
+            .rposition(|b| matches!(b, Block::Divider { .. }))
+    }
+
+    /// Expand (lazily loading cold payloads) or collapse block `idx`. Collapsing a
+    /// blob-backed block that precedes the latest context boundary releases its payload.
+    fn set_block_expanded(&mut self, idx: usize, value: bool) {
+        let Some(b) = self.blocks.get_mut(idx) else {
+            return;
+        };
+        if !b.is_collapsible() || b.is_expanded() == value {
+            return;
+        }
+        b.set_expanded(value);
+        if value {
+            self.ensure_block_hydrated(idx);
+        } else if self.last_divider_idx().is_some_and(|d| idx < d)
+            && self.blocks[idx].release_payload()
+        {
+            self.render_cache.invalidate(idx);
+        }
+    }
+
+    /// Click / Enter on a block: toggle it, or load earlier history for the banner.
+    pub fn toggle_block_at(&mut self, idx: usize) -> bool {
+        match self.blocks.get(idx) {
+            Some(Block::LoadEarlier { .. }) => {
+                self.load_earlier_history();
+                true
+            }
+            Some(b) if b.is_collapsible() => {
+                let next = !b.is_expanded();
+                self.set_block_expanded(idx, next);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn toggle_selected(&mut self) -> bool {
+        self.selected_block
+            .is_some_and(|idx| self.toggle_block_at(idx))
     }
 
     /// The in-flight turn/command ended (finished, failed, or cancelled).
@@ -541,6 +865,7 @@ impl AppState {
 
     fn push_divider(&mut self, divider: Block) {
         self.blocks.push(divider);
+        self.evict_cold_payloads();
         self.last_input_tokens = 0;
         self.last_cached_tokens = 0;
         if !self.streaming {
@@ -563,6 +888,8 @@ impl AppState {
                 } else {
                     self.blocks.push(Block::Thinking {
                         text: delta,
+                        text_blob: None,
+                        text_chars: None,
                         expanded: false,
                     });
                 }
@@ -593,6 +920,8 @@ impl AppState {
                     snapshot_step: None,
                     diff_summary: None,
                     expanded: false,
+                    input_blob: None,
+                    output_blob: None,
                 });
             }
             AgentEvent::ToolDone {
@@ -673,6 +1002,8 @@ impl AppState {
             self.scroll_mode = ScrollMode::Bottom;
         }
 
+        // A pin only applies to the frame right after a splice, and only in `Manual` mode.
+        let pin = self.scroll_pin.take();
         self.last_total_lines = total_lines;
         self.last_viewport_height = viewport_height.max(1);
         let max_scroll = total_lines.saturating_sub(viewport_height);
@@ -682,6 +1013,11 @@ impl AppState {
                 self.scroll_top = max_scroll;
             }
             ScrollMode::Manual => {
+                if let Some((b, off)) = pin
+                    && let Some(&start) = block_start_lines.get(b)
+                {
+                    self.scroll_top = start + off;
+                }
                 self.scroll_top = self.scroll_top.min(max_scroll);
             }
             ScrollMode::AnchorTurn { anchor_block } => {
@@ -725,14 +1061,14 @@ impl AppState {
     }
 
     pub fn toggle_latest_collapsible(&mut self) {
-        if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.is_collapsible()) {
-            b.toggle_expanded();
+        if let Some(idx) = self.blocks.iter().rposition(Block::is_collapsible) {
+            self.toggle_block_at(idx);
         }
     }
 
-    pub fn set_all_collapsible(&mut self, expanded: bool) {
-        for b in &mut self.blocks {
-            b.set_expanded(expanded);
+    pub fn set_all_expanded(&mut self, expanded: bool) {
+        for idx in 0..self.blocks.len() {
+            self.set_block_expanded(idx, expanded);
         }
     }
 
@@ -741,7 +1077,7 @@ impl AppState {
             .blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.is_collapsible())
+            .filter(|(_, b)| b.is_selectable())
             .map(|(i, _)| i)
             .collect();
         if indices.is_empty() {
@@ -1424,10 +1760,12 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                         content,
                         is_error,
                         snapshot_step,
+                        content_blob,
                         ..
                     } => {
                         if let Some(Block::Tool {
                             output,
+                            output_blob,
                             done,
                             is_error: err,
                             snapshot_step: step,
@@ -1436,6 +1774,7 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                             |blk| matches!(blk, Block::Tool { id, .. } if id == tool_use_id),
                         ) {
                             *output = content.clone();
+                            *output_blob = content_blob.clone();
                             *done = true;
                             *err = *is_error;
                             *step = *snapshot_step;
@@ -1448,9 +1787,18 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
         Role::Assistant => {
             for b in &msg.content {
                 match b {
-                    ContentBlock::Thinking { text, .. } if !text.is_empty() => {
+                    ContentBlock::Thinking {
+                        text,
+                        text_blob,
+                        text_chars,
+                        ..
+                    } if !text.is_empty() || text_blob.is_some() => {
+                        let text_chars = text_chars
+                            .or_else(|| (!text.is_empty()).then(|| text.chars().count()));
                         blocks.push(Block::Thinking {
                             text: text.clone(),
+                            text_blob: text_blob.clone(),
+                            text_chars,
                             expanded: false,
                         });
                     }
@@ -1464,7 +1812,8 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                         input,
                         output,
                         is_error,
-                        ..
+                        input_blob,
+                        output_blob,
                     } => {
                         blocks.push(Block::Tool {
                             id: id.clone(),
@@ -1477,6 +1826,8 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                             snapshot_step: None,
                             diff_summary: None,
                             expanded: false,
+                            input_blob: input_blob.clone(),
+                            output_blob: output_blob.clone(),
                         });
                     }
                     ContentBlock::ToolUse {
@@ -1494,6 +1845,8 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
                             snapshot_step: None,
                             diff_summary: None,
                             expanded: false,
+                            input_blob: None,
+                            output_blob: None,
                         });
                     }
                     _ => {}
@@ -1528,6 +1881,8 @@ fn hydrate_assistant_text(text: &str, blocks: &mut Vec<Block>) {
                 snapshot_step: None,
                 diff_summary: None,
                 expanded: false,
+                input_blob: None,
+                output_blob: None,
             });
         }
     }
@@ -1746,7 +2101,7 @@ mod tests {
         assert!(matches!(st.blocks[1], Block::Tool { expanded: true, .. }));
         assert!(matches!(st.blocks[0], Block::Thinking { expanded: false, .. }));
 
-        st.set_all_collapsible(true);
+        st.set_all_expanded(true);
         assert!(matches!(st.blocks[0], Block::Thinking { expanded: true, .. }));
     }
 
@@ -1828,7 +2183,7 @@ mod tests {
         // Ctrl+O toggles the latest collapsible (the compact divider).
         st.toggle_latest_collapsible();
         assert!(matches!(st.blocks[3], Block::Divider { expanded: true, .. }));
-        assert!(!st.blocks[1].toggle_expanded());
+        assert!(!st.toggle_block_at(1));
 
         st.last_input_tokens = 500;
         st.last_cached_tokens = 100;
@@ -2119,6 +2474,236 @@ mod tests {
             assert!(steps < 30);
         }
         assert!(steps >= 5, "expected multiple word stops, got {steps}");
+    }
+
+    fn draw_rows(st: &mut AppState, w: u16, h: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| super::super::render::draw(f, st)).unwrap();
+        st.visible_row_texts.clone()
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> TimelineEntry {
+        TimelineEntry::Message(Message {
+            role: Role::Assistant,
+            content,
+        })
+    }
+
+    #[test]
+    fn cold_thinking_shows_char_count_and_lazy_loads_on_expand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let full = format!("深い思考 {}", "x".repeat(900));
+        let n = full.chars().count();
+        let bref =
+            crate::session::append_blob(&crate::session::blobs_path_for(&dir, "sid"), &full).unwrap();
+        let tl = vec![assistant(vec![ContentBlock::Thinking {
+            text: String::new(),
+            signature: None,
+            text_blob: Some(bref),
+            text_chars: Some(n),
+        }])];
+        let mut st = AppState::new("m".into(), "sid".into(), "/w".into(), 0, false, &tl);
+        st.attach_session_store(Some(dir), None);
+
+        // Cold block still reports its exact size without touching `.blobs`.
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, text_chars: Some(c), .. }
+            if text.is_empty() && *c == n));
+        let rows = draw_rows(&mut st, 80, 20);
+        assert!(rows.iter().any(|r| r.contains(&format!("▸ Thinking ({n} chars)"))));
+
+        // Expanding reads the full text from `.blobs`.
+        assert!(st.toggle_block_at(0));
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, expanded: true, .. } if *text == full));
+        let rows = draw_rows(&mut st, 80, 20);
+        assert!(rows.iter().any(|r| r.contains(&format!("▾ Thinking ({n} chars)"))));
+        assert!(rows.iter().any(|r| r.contains("深い思考")));
+
+        // Collapsing with no later boundary keeps the active block hot...
+        st.toggle_block_at(0);
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, .. } if *text == full));
+        // ...and a boundary evicts it, preserving the char count for the header.
+        st.push_boundary(BoundaryKind::Clear, None);
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, text_chars: Some(c), .. }
+            if text.is_empty() && *c == n));
+
+        // Re-expanding pre-boundary history reloads; collapsing it releases the payload again.
+        st.toggle_block_at(0);
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, .. } if *text == full));
+        st.toggle_block_at(0);
+        assert!(matches!(&st.blocks[0], Block::Thinking { text, .. } if text.is_empty()));
+    }
+
+    #[test]
+    fn cold_tool_payloads_lazy_load_and_evict_after_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let blobs = crate::session::blobs_path_for(&dir, "sid");
+        let input = format!("{{\"command\": \"{}\"}}", "a".repeat(600));
+        let output = format!("out:{}", "b".repeat(700));
+        let result = format!("res:{}", "c".repeat(800));
+        let in_ref = crate::session::append_blob(&blobs, &input).unwrap();
+        let out_ref = crate::session::append_blob(&blobs, &output).unwrap();
+        let res_ref = crate::session::append_blob(&blobs, &result).unwrap();
+        let tl = vec![
+            TimelineEntry::Message(Message::user_text("go")),
+            assistant(vec![
+                ContentBlock::AcpTool {
+                    id: "a1".into(),
+                    name: "execute".into(),
+                    summary: "run".into(),
+                    input: String::new(),
+                    output: String::new(),
+                    is_error: false,
+                    input_blob: Some(in_ref),
+                    output_blob: Some(out_ref),
+                },
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                    extra_content: None,
+                },
+            ]),
+            TimelineEntry::Message(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    name: "Bash".into(),
+                    content: String::new(),
+                    is_error: false,
+                    snapshot_step: None,
+                    content_blob: Some(res_ref),
+                }],
+            }),
+        ];
+        let mut st = AppState::new("m".into(), "sid".into(), "/w".into(), 0, false, &tl);
+        st.attach_session_store(Some(dir), None);
+        assert_eq!(st.blocks.len(), 3, "no LoadEarlier banner for a short history");
+        assert!(matches!(&st.blocks[1], Block::Tool { input, output, input_blob: Some(_), output_blob: Some(_), .. }
+            if input.is_empty() && output.is_empty()));
+        assert!(matches!(&st.blocks[2], Block::Tool { output, output_blob: Some(_), done: true, .. }
+            if output.is_empty()));
+
+        st.toggle_block_at(1);
+        assert!(matches!(&st.blocks[1], Block::Tool { input: i, output: o, .. } if *i == input && *o == output));
+        st.set_all_expanded(true);
+        assert!(matches!(&st.blocks[2], Block::Tool { output, .. } if *output == result));
+        let rows = draw_rows(&mut st, 100, 60);
+        assert!(rows.iter().any(|r| r.contains("res:ccc")));
+
+        // Expanded blocks survive `/compact`; collapsed blob-backed ones are evicted.
+        st.toggle_block_at(2);
+        st.apply_agent_event(AgentEvent::Compacted {
+            summary: "sum".into(),
+            auto: false,
+        });
+        assert!(matches!(&st.blocks[1], Block::Tool { input: i, expanded: true, .. } if *i == input));
+        assert!(matches!(&st.blocks[2], Block::Tool { output, expanded: false, .. } if output.is_empty()));
+
+        // `/clear` after collapsing everything evicts the rest; live (non-blob) blocks stay.
+        st.set_all_expanded(false);
+        st.push_clear(None, true);
+        assert!(matches!(&st.blocks[1], Block::Tool { input, output, .. } if input.is_empty() && output.is_empty()));
+        assert!(matches!(&st.blocks[0], Block::User { text } if text == "go"));
+
+        // A missing sidecar degrades to an inline error instead of panicking.
+        st.sessions_dir = Some(tmp.path().join("gone"));
+        st.toggle_block_at(1);
+        assert!(matches!(&st.blocks[1], Block::Tool { input, .. } if input.starts_with("[blob unavailable:")));
+    }
+
+    #[test]
+    fn windowed_hydration_loads_earlier_batches_across_rollover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = crate::session::Session::create(&dir, tmp.path(), "m").unwrap();
+        let assistant_text = |t: String| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: t }],
+        };
+        for i in 0..30 {
+            s.push(Message::user_text(format!("p{i}"))).unwrap();
+            s.push(assistant_text(format!("pa{i}"))).unwrap();
+        }
+        let parent_id = s.id().to_string();
+        s.rollover_if_needed(0, BoundaryKind::Clear, None).unwrap().unwrap();
+        // Child: boundary + 150 messages. Entries 30/31 are a tool call / tool result pair
+        // straddling the initial window edge (151 - 120 = 31).
+        for i in 0..75 {
+            if i == 15 {
+                s.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "edge".into(),
+                        name: "Bash".into(),
+                        content: "edge-out".into(),
+                        is_error: false,
+                        snapshot_step: None,
+                        content_blob: None,
+                    }],
+                })
+                .unwrap();
+            } else {
+                s.push(Message::user_text(format!("c{i}"))).unwrap();
+            }
+            if i == 14 {
+                s.push(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "edge".into(),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": "edge"}),
+                        extra_content: None,
+                    }],
+                })
+                .unwrap();
+            } else {
+                s.push(assistant_text(format!("ca{i}"))).unwrap();
+            }
+        }
+        let timeline = s.timeline();
+        assert_eq!(timeline.len(), 151);
+
+        let mut st = AppState::new("m".into(), s.id().into(), "/w".into(), 0, false, &timeline);
+        st.attach_session_store(s.sessions_dir().map(Path::to_path_buf), Some(parent_id.clone()));
+
+        // The window start backs up one entry so the tool call keeps its result.
+        assert!(matches!(st.blocks[0], Block::LoadEarlier { remaining_entries: 30, has_parent_session: true }));
+        assert!(matches!(&st.blocks[1], Block::Tool { id, output, done: true, .. } if id == "edge" && output == "edge-out"));
+        assert_eq!(st.deferred_timeline.len(), 30);
+
+        // Remember selection / turn anchor and a manually scrolled view.
+        st.selected_block = Some(5);
+        let sel_text = format!("{:?}", st.blocks[5]);
+        st.scroll_mode = ScrollMode::Manual;
+        st.scroll_top = 8;
+        let rows_before = draw_rows(&mut st, 60, 12);
+        assert_eq!(st.scroll_top, 8);
+
+        // Batch 1: the rest of this session (30 entries -> 30 blocks).
+        assert_eq!(st.load_earlier_history(), 30);
+        assert!(matches!(st.blocks[0], Block::LoadEarlier { remaining_entries: 0, has_parent_session: true }));
+        assert!(matches!(&st.blocks[1], Block::Divider { .. }), "child starts at its /clear boundary");
+        assert_eq!(st.selected_block, Some(35));
+        assert_eq!(format!("{:?}", st.blocks[35]), sel_text);
+        let rows_after = draw_rows(&mut st, 60, 12);
+        assert_eq!(rows_after[1..12], rows_before[1..12], "view does not jump");
+
+        // Batch 2 crosses into the parent session; the chain ends there.
+        st.scroll_mode = ScrollMode::AnchorTurn { anchor_block: 40 };
+        let anchor_text = format!("{:?}", st.blocks[40]);
+        assert_eq!(st.load_earlier_history(), 60);
+        assert!(!st.blocks.iter().any(|b| matches!(b, Block::LoadEarlier { .. })));
+        assert!(matches!(&st.blocks[0], Block::User { text } if text == "p0"));
+        assert!(matches!(&st.blocks[59], Block::Assistant { text } if text == "pa29"));
+        assert!(matches!(&st.blocks[60], Block::Divider { .. }));
+        let ScrollMode::AnchorTurn { anchor_block } = st.scroll_mode else { panic!() };
+        assert_eq!(format!("{:?}", st.blocks[anchor_block]), anchor_text);
+        assert_eq!(st.selected_block, Some(94));
+        assert_eq!(st.deferred_owner, parent_id);
+        assert_eq!(st.load_earlier_history(), 0, "nothing left to load");
     }
 }
 
