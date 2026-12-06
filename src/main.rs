@@ -1023,7 +1023,35 @@ async fn run_review_cli(
         bail!("nothing to review (working tree clean and stdin empty)");
     }
 
-    let (reviewer, review) = match (
+    // Live progress log that the parent zoe's `/ps` can tail (removed on exit).
+    let proc_log = zoe::procs::ProcLog::create();
+    let tag = format!("[review:{}]", profile.unwrap_or("default"));
+    proc_log.write_line(&format!(
+        "{tag} started ({} lines of diff{})",
+        payload.lines().count(),
+        if context.is_some() { ", with context" } else { "" }
+    ));
+    let res = review_payload(profile, context, payload, &proc_log, &tag).await;
+    match &res {
+        Ok((reviewer, review)) => proc_log.write_line(&format!(
+            "{tag} done via {reviewer} ({} lines)",
+            review.lines().count()
+        )),
+        Err(e) => proc_log.write_line(&format!("{tag} error: {e:#}")),
+    }
+    let (reviewer, review) = res?;
+    println!("[review via {reviewer}]\n{review}");
+    Ok(())
+}
+
+async fn review_payload(
+    profile: Option<&str>,
+    context: Option<&str>,
+    payload: String,
+    proc_log: &zoe::procs::ProcLog,
+    tag: &str,
+) -> Result<(String, String)> {
+    let res = match (
         std::env::var("ZOE_PROXY_PORT").ok(),
         std::env::var("ZOE_BRIDGE_TOKEN").ok(),
     ) {
@@ -1032,6 +1060,7 @@ async fn run_review_cli(
                 "http://127.0.0.1:{port}{}",
                 zoe::physics::proxy::REVIEW_BRIDGE_PATH
             );
+            proc_log.write_line(&format!("{tag} waiting on the parent zoe review bridge"));
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(300))
@@ -1066,11 +1095,12 @@ async fn run_review_cli(
                 .to_string();
             (reviewer, review)
         }
-        _ => zoe::agent::run_configured_review(profile, &payload, context).await?,
+        _ => {
+            proc_log.write_line(&format!("{tag} running reviewer model"));
+            zoe::agent::run_configured_review(profile, &payload, context).await?
+        }
     };
-
-    println!("[review via {reviewer}]\n{review}");
-    Ok(())
+    Ok(res)
 }
 
 /// Pick the `zoe delegate` profile: an explicit `profile` (`name` or `name/model`), else an
@@ -1246,29 +1276,44 @@ async fn run_delegate_cli(
     let resolved = resolve_delegate_model(&cfg, profile, model, effort)?;
     let _lock = acquire_delegate_lock_at(&default_delegate_lock_path(workdir), workdir)?;
     let tag = format!("[delegate:{}]", resolved.model);
+    // Live progress log that the parent zoe's `/ps` can tail (removed on exit).
+    let proc_log = std::sync::Arc::new(zoe::procs::ProcLog::create());
+    proc_log.write_line(&format!("{tag} started"));
+    let progress = |log: &zoe::procs::ProcLog, line: String| {
+        eprintln!("{line}");
+        log.write_line(&line);
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
     let progress_tag = tag.clone();
+    let printer_log = proc_log.clone();
     let printer = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            match ev {
-                AgentEvent::ToolStart { summary, .. } => eprintln!("{progress_tag} {summary}"),
+            let line = match ev {
+                AgentEvent::ToolStart { summary, .. } => format!("{progress_tag} {summary}"),
                 AgentEvent::ToolDone {
                     name, is_error: true, output, ..
                 } => {
                     let first = output.lines().next().unwrap_or_default();
-                    eprintln!("{progress_tag}   └ {name} failed: {}", zoe::acp::sanitize_summary(first, 120));
+                    format!("{progress_tag}   └ {name} failed: {}", zoe::acp::sanitize_summary(first, 120))
                 }
-                AgentEvent::Notice(n) => eprintln!("{progress_tag} {n}"),
-                _ => {}
-            }
+                AgentEvent::Notice(n) => format!("{progress_tag} {n}"),
+                _ => continue,
+            };
+            progress(&printer_log, line);
         }
     });
 
     let res = zoe::claude::run_oneshot(workdir, &resolved, &prompt_text, &tx).await;
     drop(tx);
     let _ = printer.await;
-    let turn = res?;
+    let turn = match res {
+        Ok(turn) => turn,
+        Err(e) => {
+            proc_log.write_line(&format!("{tag} error: {e:#}"));
+            return Err(e);
+        }
+    };
 
     let answer = turn.result_text.as_deref().unwrap_or(&turn.text).trim();
     if !answer.is_empty() {
@@ -1285,7 +1330,7 @@ async fn run_delegate_cli(
     if let Some(cost) = turn.cost_usd {
         footer.push_str(&format!(" · ${cost:.2}"));
     }
-    eprintln!("{footer}");
+    progress(&proc_log, footer);
     Ok(())
 }
 

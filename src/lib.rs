@@ -4,6 +4,7 @@ pub mod brief;
 pub mod claude;
 pub mod config;
 pub mod physics;
+pub mod procs;
 pub mod provider;
 pub mod quota;
 pub mod secrets;

@@ -1,5 +1,6 @@
 use crate::agent::AgentEvent;
 use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
+use crate::procs::SubprocessInfo;
 use crate::provider::Usage;
 use super::render::ConversationCache;
 use crate::session::{
@@ -209,6 +210,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     cmd("/clear", "[--blank]", "fresh context (handoff from .zoe/brief.md)", false),
     cmd("/brief", "", "show .zoe/brief.md", false),
     cmd("/rewind", "", "browse snapshots and rewind the disk (/timeline)", false),
+    cmd("/ps", "", "inspect or kill running subprocesses", false),
     cmd("/allow", "[--session] [--tcp] <host> ...", "allow mutating requests", true),
     cmd("/mv", "<name|path>", "rename this workspace and reload in place", true),
     cmd("/cd", "<dir>", "move this session into another directory and reload there", true),
@@ -567,10 +569,87 @@ pub struct RowCopyMeta {
     pub skip_copy: bool,
 }
 
+/// `/ps` overlay: running subprocesses, with an optional live log tail of the selection.
+#[derive(Debug, Clone, Default)]
+pub struct ProcsModal {
+    pub selected: usize,
+    /// PID of the selected row, so the selection follows the process across re-scans.
+    pub selected_pid: Option<u32>,
+    pub log_open: bool,
+    pub log_lines: Vec<String>,
+}
+
+impl ProcsModal {
+    pub fn new(procs: &[SubprocessInfo]) -> Self {
+        let mut m = Self::default();
+        m.sync(procs);
+        m
+    }
+
+    /// Re-anchor the selection on `selected_pid` after the process list changed.
+    pub fn sync(&mut self, procs: &[SubprocessInfo]) {
+        if let Some(idx) = self
+            .selected_pid
+            .and_then(|pid| procs.iter().position(|p| p.pid == pid))
+        {
+            self.selected = idx;
+        } else {
+            if self.selected_pid.is_some() {
+                // The process we were tailing exited.
+                self.log_open = false;
+                self.log_lines.clear();
+            }
+            self.selected = self.selected.min(procs.len().saturating_sub(1));
+        }
+        self.selected_pid = procs.get(self.selected).map(|p| p.pid);
+    }
+
+    pub fn move_by(&mut self, procs: &[SubprocessInfo], delta: isize) {
+        if procs.is_empty() {
+            return;
+        }
+        let next = self.selected.saturating_add_signed(delta).min(procs.len() - 1);
+        if next != self.selected {
+            self.selected = next;
+            self.selected_pid = Some(procs[next].pid);
+            self.log_lines.clear();
+        }
+    }
+
+    /// Log file to tail for the selected process, when the tail pane is open.
+    pub fn tail_path(&self, procs: &[SubprocessInfo]) -> Option<PathBuf> {
+        if !self.log_open {
+            return None;
+        }
+        procs.get(self.selected).and_then(|p| p.log_path.clone())
+    }
+}
+
+/// `OSC 9;4` progress indicator state mirrored into the terminal tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscProgressState {
+    Clear,
+    Busy,
+    Background,
+    Error,
+}
+
+impl OscProgressState {
+    pub fn sequence(self) -> &'static [u8] {
+        match self {
+            Self::Clear => b"\x1b]9;4;0;0\x07",
+            Self::Busy => b"\x1b]9;4;3;0\x07",
+            Self::Background => b"\x1b]9;4;4;0\x07",
+            Self::Error => b"\x1b]9;4;2;0\x07",
+        }
+    }
+}
+
 pub enum Overlay {
     None,
     Rewind(RewindModal),
     ModelPicker(ModelPickerModal),
+    Procs(ProcsModal),
 }
 
 pub struct AppState {
@@ -637,7 +716,18 @@ pub struct AppState {
     pub tab_focused: bool,
     /// Set when a turn completes while the tab is unfocused; cleared on focus or user input.
     pub unseen_completion: bool,
-    /// Braille spinner frame index for the animated tab title while `streaming`.
+    /// Set when a turn fails while the tab is unfocused; cleared on focus or user input.
+    pub unseen_error: bool,
+    /// Meaningful running descendants of this zoe process (polled ~1s, see `crate::procs`).
+    pub subprocesses: Vec<SubprocessInfo>,
+    /// Status-bar subprocess pill from the most recent draw: `(screen_row, col_start, col_end)`.
+    pub procs_pill_span: Option<(usize, u16, u16)>,
+    /// Ask the event loop to re-scan subprocesses now (e.g. `/ps` opened, kill requested).
+    pub procs_rescan: bool,
+    /// `/ps` kill to perform (off the event loop) on the next scan.
+    pub pending_kill: Option<u32>,
+    /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
+    /// or while background subprocesses run (quarter circle, every second tick).
     pub title_spinner: usize,
     pub new_build_available: bool,
     /// Set when the worker is ready to `exec` into a fresh process (`/reload`, `/mv`, `/cd`).
@@ -724,6 +814,11 @@ impl AppState {
             custom_title: None,
             tab_focused: true,
             unseen_completion: false,
+            unseen_error: false,
+            subprocesses: Vec::new(),
+            procs_pill_span: None,
+            procs_rescan: false,
+            pending_kill: None,
             title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
@@ -964,6 +1059,56 @@ impl AppState {
         self.title_spinner = 0;
     }
 
+    /// The in-flight turn/command ended with an error: like [`Self::stop_streaming`], but an
+    /// unfocused tab is flagged with `! ` instead of the `● ` completion dot.
+    pub fn fail_streaming(&mut self) {
+        let notify = self.streaming && !self.tab_focused && !self.cancelling;
+        self.stop_streaming();
+        if notify {
+            self.unseen_error = true;
+            self.unseen_completion = false;
+        }
+    }
+
+    /// The operator is looking at this tab (focus gained or direct input).
+    pub fn mark_seen(&mut self) {
+        self.tab_focused = true;
+        self.unseen_completion = false;
+        self.unseen_error = false;
+    }
+
+    /// Replace the polled subprocess list; returns whether anything visible changed. The last
+    /// background process exiting while idle and unfocused lights the `● ` completion dot.
+    pub fn set_subprocesses(&mut self, procs: Vec<SubprocessInfo>) -> bool {
+        if procs == self.subprocesses {
+            return false;
+        }
+        if !self.subprocesses.is_empty() && procs.is_empty() && !self.streaming && !self.tab_focused {
+            self.unseen_completion = true;
+        }
+        if procs.is_empty() && !self.streaming {
+            self.title_spinner = 0;
+        }
+        self.subprocesses = procs;
+        if let Overlay::Procs(m) = &mut self.overlay {
+            m.sync(&self.subprocesses);
+        }
+        true
+    }
+
+    /// Terminal `OSC 9;4` progress state, by the same priority as [`Self::terminal_title`].
+    pub fn osc_progress(&self) -> OscProgressState {
+        if self.streaming {
+            OscProgressState::Busy
+        } else if !self.subprocesses.is_empty() {
+            OscProgressState::Background
+        } else if self.unseen_error {
+            OscProgressState::Error
+        } else {
+            OscProgressState::Clear
+        }
+    }
+
     /// Request cancellation of the in-flight turn. Returns `false` (no-op) when nothing is
     /// streaming or a cancel is already pending.
     pub fn begin_cancel(&mut self) -> bool {
@@ -993,24 +1138,26 @@ impl AppState {
         });
         self.streaming = true;
         self.unseen_completion = false;
+        self.unseen_error = false;
         self.title_spinner = 0;
         // Anchor viewport at the start of this turn so streaming NEVER drags user to the bottom.
         self.scroll_mode = ScrollMode::AnchorTurn { anchor_block };
     }
 
-    /// Advance the tab-title spinner by one frame while streaming.
+    /// Advance the tab-title spinner by one frame while streaming or background-busy.
     pub fn tick_title_spinner(&mut self) {
-        if self.streaming {
+        if self.streaming || !self.subprocesses.is_empty() {
             self.title_spinner = self.title_spinner.wrapping_add(1);
         }
     }
 
-    /// Format the terminal tab/window title: `<workspace>[: <custom>] · zoe`, prefixed with an
-    /// animated Braille spinner while streaming, or `● ` when a turn completed while the tab was
-    /// unfocused (awaiting attention). Control characters are stripped so OSC title sequences can
-    /// never be broken.
+    /// Format the terminal tab/window title: `<workspace>[: <custom>] · zoe`, prefixed by
+    /// priority with an animated Braille spinner while streaming, a slow `◐◓◑◒` spinner while
+    /// background subprocesses run, `! ` for an unseen error, or `● ` for an unseen completion.
+    /// Control characters are stripped so OSC title sequences can never be broken.
     pub fn terminal_title(&self) -> String {
         const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        const BACKGROUND: &[char] = &['◐', '◓', '◑', '◒'];
         let raw_ws = std::path::Path::new(&self.workdir)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1030,6 +1177,11 @@ impl AppState {
         if self.streaming {
             let frame = SPINNER[self.title_spinner % SPINNER.len()];
             format!("{frame} {base}")
+        } else if !self.subprocesses.is_empty() {
+            let frame = BACKGROUND[(self.title_spinner / 2) % BACKGROUND.len()];
+            format!("{frame} {base}")
+        } else if self.unseen_error {
+            format!("! {base}")
         } else if self.unseen_completion {
             format!("● {base}")
         } else {
@@ -2906,6 +3058,130 @@ mod tests {
         s.stop_streaming();
         assert!(!s.unseen_completion);
         assert_eq!(s.terminal_title(), "demo · zoe");
+    }
+
+    fn proc(pid: u32, label: &str) -> SubprocessInfo {
+        SubprocessInfo {
+            pid,
+            ppid: 1,
+            elapsed: "5s".into(),
+            label: label.into(),
+            command: label.into(),
+            log_path: None,
+        }
+    }
+
+    #[test]
+    fn tab_title_five_state_priority_and_osc_progress() {
+        let mut s = AppState::new("m".into(), "s".into(), "/w/proj".into(), 0, true, &[]);
+        assert_eq!(s.terminal_title(), "proj · zoe");
+        assert_eq!(s.osc_progress(), OscProgressState::Clear);
+
+        s.unseen_completion = true;
+        assert_eq!(s.terminal_title(), "● proj · zoe");
+        assert_eq!(s.osc_progress(), OscProgressState::Clear);
+
+        s.unseen_error = true;
+        assert_eq!(s.terminal_title(), "! proj · zoe");
+        assert_eq!(s.osc_progress(), OscProgressState::Error);
+
+        s.subprocesses = vec![proc(7, "cargo build")];
+        assert_eq!(s.terminal_title(), "◐ proj · zoe");
+        assert_eq!(s.osc_progress(), OscProgressState::Background);
+
+        s.streaming = true;
+        assert_eq!(s.terminal_title(), "⠋ proj · zoe");
+        assert_eq!(s.osc_progress(), OscProgressState::Busy);
+        assert_eq!(OscProgressState::Busy.sequence(), b"\x1b]9;4;3;0\x07");
+        assert_eq!(OscProgressState::Background.sequence(), b"\x1b]9;4;4;0\x07");
+        assert_eq!(OscProgressState::Error.sequence(), b"\x1b]9;4;2;0\x07");
+        assert_eq!(OscProgressState::Clear.sequence(), b"\x1b]9;4;0;0\x07");
+
+        s.mark_seen();
+        assert!(!s.unseen_error && !s.unseen_completion && s.tab_focused);
+    }
+
+    #[test]
+    fn background_spinner_advances_every_second_tick() {
+        let mut s = AppState::new("m".into(), "s".into(), "/w/proj".into(), 0, true, &[]);
+        s.tick_title_spinner();
+        assert_eq!(s.title_spinner, 0, "idle never ticks");
+        s.subprocesses = vec![proc(7, "sleep 9")];
+        let frames: Vec<char> = (0..9)
+            .map(|_| {
+                let c = s.terminal_title().chars().next().unwrap();
+                s.tick_title_spinner();
+                c
+            })
+            .collect();
+        assert_eq!(frames, vec!['◐', '◐', '◓', '◓', '◑', '◑', '◒', '◒', '◐']);
+    }
+
+    #[test]
+    fn background_exit_and_errors_flag_unfocused_tab() {
+        let mut s = AppState::new("m".into(), "s".into(), "/w/proj".into(), 0, true, &[]);
+        // Focused: finishing background work leaves no dot.
+        assert!(s.set_subprocesses(vec![proc(7, "zoe delegate")]));
+        assert!(!s.set_subprocesses(vec![proc(7, "zoe delegate")]), "unchanged list");
+        assert!(s.set_subprocesses(Vec::new()));
+        assert!(!s.unseen_completion);
+
+        // Unfocused and idle: the last background process exiting lights `●`.
+        s.set_subprocesses(vec![proc(7, "zoe delegate")]);
+        s.tab_focused = false;
+        s.set_subprocesses(Vec::new());
+        assert!(s.unseen_completion);
+        assert_eq!(s.terminal_title(), "● proj · zoe");
+
+        // While streaming the turn itself owns completion signalling.
+        s.mark_seen();
+        s.set_subprocesses(vec![proc(8, "cargo test")]);
+        s.tab_focused = false;
+        s.streaming = true;
+        s.set_subprocesses(Vec::new());
+        assert!(!s.unseen_completion);
+
+        // A failed turn while unfocused shows `!` instead of `●`.
+        s.fail_streaming();
+        assert!(s.unseen_error && !s.unseen_completion);
+        assert_eq!(s.terminal_title(), "! proj · zoe");
+
+        // Cancelled failures stay quiet; a new turn clears the flags.
+        s.mark_seen();
+        s.tab_focused = false;
+        s.streaming = true;
+        s.cancelling = true;
+        s.fail_streaming();
+        assert!(!s.unseen_error);
+        s.unseen_error = true;
+        s.push_user_turn("next".into());
+        assert!(!s.unseen_error);
+    }
+
+    #[test]
+    fn procs_modal_follows_selected_pid() {
+        let mut s = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[]);
+        s.set_subprocesses(vec![proc(1, "a"), proc(2, "b"), proc(3, "c")]);
+        s.overlay = Overlay::Procs(ProcsModal::new(&s.subprocesses));
+        if let Overlay::Procs(m) = &mut s.overlay {
+            m.move_by(&s.subprocesses, 1);
+            m.log_open = true;
+            assert_eq!(m.selected_pid, Some(2));
+            assert!(m.tail_path(&s.subprocesses).is_none(), "no log file");
+        }
+        s.set_subprocesses(vec![proc(2, "b"), proc(3, "c")]);
+        let Overlay::Procs(m) = &s.overlay else { unreachable!() };
+        assert_eq!((m.selected, m.selected_pid, m.log_open), (0, Some(2), true));
+        s.set_subprocesses(vec![proc(3, "c")]);
+        let Overlay::Procs(m) = &s.overlay else { unreachable!() };
+        assert_eq!((m.selected, m.selected_pid, m.log_open), (0, Some(3), false));
+    }
+
+    #[test]
+    fn ps_slash_command_runs_without_args() {
+        let ps = SLASH_COMMANDS.iter().find(|c| c.name == "/ps").expect("/ps registered");
+        assert!(!ps.requires_arg);
+        assert!(help_text().contains("/ps"));
     }
 
     #[test]

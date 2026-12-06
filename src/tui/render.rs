@@ -1,7 +1,7 @@
 use super::markdown;
 use super::state::{
-    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, RowCopyMeta,
-    SlashMenu, WrapJoin, compute_input_layout,
+    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, ProcsModal,
+    RowCopyMeta, SlashMenu, WrapJoin, compute_input_layout,
 };
 use super::tool_view;
 use ratatui::Frame;
@@ -159,6 +159,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         Overlay::None => {}
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
         Overlay::ModelPicker(m) => draw_model_picker_overlay(frame, area, m),
+        Overlay::Procs(m) => draw_procs_overlay(frame, area, &state.subprocesses, m),
     }
 }
 
@@ -990,6 +991,18 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
         spans.push(Span::raw(" "));
     }
 
+    state.procs_pill_span = None;
+    if let Some(pill) = procs_pill_text(&state.subprocesses) {
+        let start: usize = spans.iter().map(|s| s.content.width()).sum();
+        let end = start + pill.width();
+        state.procs_pill_span = Some((area.y as usize, start as u16, end.saturating_sub(1) as u16));
+        spans.push(Span::styled(
+            pill,
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
     if state.new_build_available {
         spans.push(Span::styled(
             " ↑ new build · /reload ",
@@ -1035,6 +1048,23 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
         *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
     }
     frame.render_widget(Paragraph::new(line), area);
+}
+
+/// Status-bar pill for running subprocesses (`None` when there are none).
+fn procs_pill_text(procs: &[crate::procs::SubprocessInfo]) -> Option<String> {
+    const PILL_LABEL_CHARS: usize = 40;
+    let first = procs.first()?;
+    let label = if first.label.chars().count() > PILL_LABEL_CHARS {
+        let cut: String = first.label.chars().take(PILL_LABEL_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        first.label.clone()
+    };
+    Some(if procs.len() == 1 {
+        format!(" ⚙ {label} · {} ", first.elapsed)
+    } else {
+        format!(" ⚙ {} procs ({label} · {}) · /ps ", procs.len(), first.elapsed)
+    })
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &InputLayout) {
@@ -1280,6 +1310,118 @@ fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &ModelPickerModal
         Span::raw("close"),
     ]);
     frame.render_widget(Paragraph::new(footer), chunks[1]);
+}
+
+fn draw_procs_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    procs: &[crate::procs::SubprocessInfo],
+    m: &ProcsModal,
+) {
+    let popup = centered_rect(80, 70, area);
+    frame.render_widget(Clear, popup);
+
+    let title = if procs.is_empty() {
+        " No running subprocesses (/ps) ".to_string()
+    } else {
+        format!(" Running subprocesses ({}) ", procs.len())
+    };
+    let outer = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let log_h = if m.log_open {
+        (inner.height / 2).clamp(3, 18)
+    } else {
+        0
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),
+            Constraint::Length(log_h),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let muted = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if procs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (nothing running under this zoe)",
+            muted,
+        )));
+    }
+    for (idx, p) in procs.iter().enumerate() {
+        let is_sel = idx == m.selected;
+        let cursor = if is_sel { "▸" } else { " " };
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let mut spans = vec![Span::styled(
+            format!(" {cursor} [{}]  {:>6}  {}", p.pid, p.elapsed, p.label),
+            style,
+        )];
+        if p.log_path.is_some() {
+            spans.push(Span::styled("  [log]", Style::default().fg(Color::Cyan)));
+        }
+        lines.push(Line::from(spans));
+    }
+    let view_h = chunks[0].height as usize;
+    let scroll = (m.selected + 1).saturating_sub(view_h);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), chunks[0]);
+
+    if m.log_open && log_h > 0 {
+        let selected = procs.get(m.selected);
+        let pane = RBlock::default()
+            .borders(Borders::TOP)
+            .border_style(muted)
+            .title(format!(
+                " live log{} ",
+                selected.map(|p| format!(" · PID {}", p.pid)).unwrap_or_default()
+            ));
+        let pane_inner = pane.inner(chunks[1]);
+        frame.render_widget(pane, chunks[1]);
+        let body: Vec<Line<'static>> = match selected {
+            Some(p) if p.log_path.is_none() => vec![Line::from(Span::styled(
+                "  (no live log file for this process)",
+                muted,
+            ))],
+            Some(_) if m.log_lines.is_empty() => {
+                vec![Line::from(Span::styled("  (log is empty so far)", muted))]
+            }
+            Some(_) => {
+                let h = pane_inner.height as usize;
+                let skip = m.log_lines.len().saturating_sub(h);
+                m.log_lines[skip..]
+                    .iter()
+                    .map(|l| Line::from(Span::raw(format!("  {l}"))))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        frame.render_widget(Paragraph::new(body), pane_inner);
+    }
+
+    let footer = Line::from(vec![
+        Span::styled(" ↑/↓ ", Style::default().fg(Color::Cyan)),
+        Span::raw("select  "),
+        Span::styled("Enter ", Style::default().fg(Color::Green)),
+        Span::raw(if m.log_open { "hide log  " } else { "live log  " }),
+        Span::styled("k ", Style::default().fg(Color::Red)),
+        Span::raw("kill (SIGTERM)  "),
+        Span::styled("Esc/q ", Style::default().fg(Color::DarkGray)),
+        Span::raw("close"),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[2]);
 }
 
 /// Character-wrap `s` (honoring embedded newlines) to `max_width` display columns using

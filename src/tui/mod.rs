@@ -31,8 +31,8 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
-    AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, Overlay, RewindModal,
-    SlashModelOption,
+    AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
+    Overlay, ProcsModal, RewindModal, SlashModelOption,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -254,9 +254,11 @@ impl WorkerEvent {
 /// Minimum spacing between redraws driven purely by streaming deltas (~30fps).
 const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const TITLE_SPINNER_INTERVAL: Duration = Duration::from_millis(250);
-/// OSC 9;4 progress indicator (ConEmu / Ghostty / WezTerm / Windows Terminal / cratonic).
-const OSC_PROGRESS_BUSY: &[u8] = b"\x1b]9;4;3;0\x07";
-const OSC_PROGRESS_CLEAR: &[u8] = b"\x1b]9;4;0;0\x07";
+/// Subprocess observer poll cadence (`/ps`, status-bar pill, background tab spinner).
+const PROC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Live log tail shown in the `/ps` modal.
+const PROC_LOG_TAIL_LINES: usize = 16;
+const PROC_LOG_TAIL_BYTES: usize = 64 * 1024;
 /// Lifetime of a transient status-bar notice (mirrors `AppState::active_status_notice`).
 const STATUS_NOTICE_TTL: Duration = Duration::from_secs(3);
 
@@ -738,7 +740,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
         let _ = execute!(out, PopKeyboardEnhancementFlags);
-        let _ = io::Write::write_all(&mut out, OSC_PROGRESS_CLEAR);
+        let _ = io::Write::write_all(&mut out, OscProgressState::Clear.sequence());
         let _ = disable_raw_mode();
         let _ = execute!(
             out,
@@ -1331,11 +1333,14 @@ pub async fn run_tui(
     let mut term_events = EventStream::new();
     let mut all_expanded = false;
     let mut last_title = String::new();
-    let mut last_busy = false;
+    let mut last_osc = OscProgressState::Clear;
     let mut build_poll = tokio::time::interval(Duration::from_secs(3));
     build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut title_spinner = tokio::time::interval(TITLE_SPINNER_INTERVAL);
     title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut proc_poll = tokio::time::interval(PROC_POLL_INTERVAL);
+    proc_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut proc_scan: Option<tokio::task::JoinHandle<ProcScan>> = None;
 
     // Redraw only when something changed: input and discrete state changes draw at once,
     // streaming-delta bursts are coalesced to at most one frame per `STREAM_FRAME_INTERVAL`.
@@ -1354,7 +1359,7 @@ pub async fn run_tui(
         let _ = cmd_tx.send(WorkerCmd::SendTurn(p));
     }
     loop {
-        sync_terminal_indicators(&state, &mut last_title, &mut last_busy);
+        sync_terminal_indicators(&state, &mut last_title, &mut last_osc);
         if dirty {
             terminal.draw(|f| render::draw(f, &mut state))?;
             last_draw = Instant::now();
@@ -1413,6 +1418,9 @@ pub async fn run_tui(
                 match maybe_tev {
                     Some(Ok(ev)) => {
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
+                        if std::mem::take(&mut state.procs_rescan) {
+                            proc_poll.reset_immediately();
+                        }
                     }
                     Some(Err(_)) => {}
                     None => term_open = false,
@@ -1424,7 +1432,16 @@ pub async fn run_tui(
                     dirty = true;
                 }
             }
-            _ = title_spinner.tick(), if state.streaming => {
+            _ = proc_poll.tick(), if proc_scan.is_none() => {
+                proc_scan = Some(spawn_proc_scan(&mut state));
+            }
+            res = async { proc_scan.as_mut().expect("guarded by is_some").await }, if proc_scan.is_some() => {
+                proc_scan = None;
+                if let Ok(scan) = res {
+                    dirty |= apply_proc_scan(&mut state, scan);
+                }
+            }
+            _ = title_spinner.tick(), if state.streaming || !state.subprocesses.is_empty() => {
                 // Only animates the OSC tab title; never triggers a full TUI redraw.
                 state.tick_title_spinner();
             }
@@ -1448,9 +1465,68 @@ pub async fn run_tui(
     Ok(state.reload_exit.take().unwrap_or(TuiExit::Quit))
 }
 
-/// Sync the terminal tab title (`OSC 0`) and busy progress indicator (`OSC 9;4`) only when
-/// their state actually changed. Never triggers a screen redraw.
-fn sync_terminal_indicators(state: &AppState, last_title: &mut String, last_busy: &mut bool) {
+/// Result of one off-thread subprocess poll (plus an optional queued `/ps` kill).
+struct ProcScan {
+    procs: Vec<crate::procs::SubprocessInfo>,
+    /// Live log tail for `(pid, lines)` when the `/ps` log pane is open.
+    tail: Option<(u32, Vec<String>)>,
+    killed: Option<(u32, Result<(), String>)>,
+}
+
+/// Run `ps` (and any queued kill) on the blocking pool so the event loop never stalls.
+fn spawn_proc_scan(state: &mut AppState) -> tokio::task::JoinHandle<ProcScan> {
+    let tail = match &state.overlay {
+        Overlay::Procs(m) => m
+            .tail_path(&state.subprocesses)
+            .zip(m.selected_pid)
+            .map(|(path, pid)| (pid, path)),
+        _ => None,
+    };
+    let kill = state.pending_kill.take();
+    tokio::task::spawn_blocking(move || {
+        let killed = kill.map(|pid| {
+            let res = crate::procs::terminate_process(pid).map_err(|e| e.to_string());
+            (pid, res)
+        });
+        let procs = crate::procs::scan_descendants(std::process::id());
+        let tail = tail.map(|(pid, path)| {
+            let lines =
+                crate::procs::read_log_tail(&path, PROC_LOG_TAIL_LINES, PROC_LOG_TAIL_BYTES);
+            (pid, lines)
+        });
+        ProcScan {
+            procs,
+            tail,
+            killed,
+        }
+    })
+}
+
+/// Apply a finished poll; returns whether the screen needs a redraw.
+fn apply_proc_scan(state: &mut AppState, scan: ProcScan) -> bool {
+    let mut dirty = false;
+    if let Some((pid, res)) = scan.killed {
+        match res {
+            Ok(()) => state.set_status_notice(format!("Sent SIGTERM to PID {pid}")),
+            Err(e) => state.set_status_notice(format!("kill PID {pid} failed: {e}")),
+        }
+        dirty = true;
+    }
+    dirty |= state.set_subprocesses(scan.procs);
+    if let (Some((pid, lines)), Overlay::Procs(m)) = (scan.tail, &mut state.overlay)
+        && m.log_open
+        && m.selected_pid == Some(pid)
+        && m.log_lines != lines
+    {
+        m.log_lines = lines;
+        dirty = true;
+    }
+    dirty
+}
+
+/// Sync the terminal tab title (`OSC 0`) and progress indicator (`OSC 9;4`) only when their
+/// state actually changed. Never triggers a screen redraw.
+fn sync_terminal_indicators(state: &AppState, last_title: &mut String, last_osc: &mut OscProgressState) {
     let mut out = io::stdout();
     let mut wrote = false;
     let title = state.terminal_title();
@@ -1459,14 +1535,10 @@ fn sync_terminal_indicators(state: &AppState, last_title: &mut String, last_busy
         *last_title = title;
         wrote = true;
     }
-    if state.streaming != *last_busy {
-        let seq = if state.streaming {
-            OSC_PROGRESS_BUSY
-        } else {
-            OSC_PROGRESS_CLEAR
-        };
-        let _ = io::Write::write_all(&mut out, seq);
-        *last_busy = state.streaming;
+    let osc = state.osc_progress();
+    if osc != *last_osc {
+        let _ = io::Write::write_all(&mut out, osc.sequence());
+        *last_osc = osc;
         wrote = true;
     }
     if wrote {
@@ -1584,7 +1656,7 @@ fn handle_worker_event(
         WorkerEvent::Agent(aev) => state.apply_agent_event(aev),
         WorkerEvent::TurnCancelled => state.turn_cancelled(),
         WorkerEvent::TurnError(err) => {
-            state.stop_streaming();
+            state.fail_streaming();
             state.push_notice(format!("[error] {err}"), true);
         }
         WorkerEvent::Timeline {
@@ -1645,7 +1717,11 @@ fn handle_worker_event(
             state.push_notice(notice, false);
         }
         WorkerEvent::ReviewDone(res) => {
-            state.stop_streaming();
+            if res.is_err() {
+                state.fail_streaming();
+            } else {
+                state.stop_streaming();
+            }
             match res {
                 Ok((label, review)) => {
                     state.push_notice(
@@ -1658,7 +1734,11 @@ fn handle_worker_event(
             }
         }
         WorkerEvent::ContextCleared { res, blank } => {
-            state.stop_streaming();
+            if res.is_err() {
+                state.fail_streaming();
+            } else {
+                state.stop_streaming();
+            }
             match res {
                 Ok(brief) => {
                     let note = if brief.is_some() {
@@ -1676,7 +1756,11 @@ fn handle_worker_event(
         WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
         WorkerEvent::SessionChanged { session_id } => state.session_id = session_id,
         WorkerEvent::Brief(res) => {
-            state.stop_streaming();
+            if res.is_err() {
+                state.fail_streaming();
+            } else {
+                state.stop_streaming();
+            }
             match res {
                 Ok(Some((text, generated))) => state.push_notice(
                     format!(
@@ -1695,7 +1779,11 @@ fn handle_worker_event(
         }
         WorkerEvent::BriefStatus(msg) => state.set_status_notice(msg),
         WorkerEvent::Compacted(res) => {
-            state.stop_streaming();
+            if res.is_err() {
+                state.fail_streaming();
+            } else {
+                state.stop_streaming();
+            }
             match res {
                 Ok(summary) => {
                     state.push_boundary(BoundaryKind::Compact, Some(summary));
@@ -1741,14 +1829,20 @@ fn handle_worker_event(
         }
         WorkerEvent::WorkspaceFailed(err) => {
             state.workspace_move_in_flight = false;
-            state.stop_streaming();
+            state.fail_streaming();
             state.push_notice(format!("[workspace error] {err}"), true);
         }
         WorkerEvent::ReloadFailed(err) => {
-            state.stop_streaming();
+            state.fail_streaming();
             state.push_notice(format!("[reload error] {err}"), true);
         }
     }
+}
+
+/// Open the `/ps` overlay and request an immediate re-scan.
+fn open_procs_modal(state: &mut AppState) {
+    state.overlay = Overlay::Procs(ProcsModal::new(&state.subprocesses));
+    state.procs_rescan = true;
 }
 
 /// Apply a terminal event; returns whether the screen needs a redraw.
@@ -1763,8 +1857,7 @@ fn handle_term_event(
         // Hover motion (any-event mouse tracking) changes nothing on screen.
         Event::Mouse(m) if m.kind == MouseEventKind::Moved => return false,
         Event::FocusGained => {
-            state.tab_focused = true;
-            state.unseen_completion = false;
+            state.mark_seen();
             return false;
         }
         Event::FocusLost => {
@@ -1783,8 +1876,7 @@ fn handle_term_event(
                         ..
                     })
             ) {
-                state.tab_focused = true;
-                state.unseen_completion = false;
+                state.mark_seen();
             }
         }
     }
@@ -1824,7 +1916,16 @@ fn handle_term_event(
             }
             MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::None) => {
                 if let Some((anchor_row, anchor_col)) = state.selection_anchor {
-                    if let Some(selected) = state.extract_selected_text() {
+                    let on_pill = |row: usize, col: u16| {
+                        state
+                            .procs_pill_span
+                            .is_some_and(|(r, c0, c1)| r == row && (c0..=c1).contains(&col))
+                    };
+                    let clicked_pill = state.selection_head == state.selection_anchor
+                        && on_pill(anchor_row, anchor_col);
+                    if clicked_pill {
+                        open_procs_modal(state);
+                    } else if let Some(selected) = state.extract_selected_text() {
                         let chars = selected.chars().count();
                         let res = clip::copy(&selected, &mut io::stdout());
                         let label = match res {
@@ -1976,6 +2077,39 @@ fn handle_key(
                     let _ = cmd_tx.send(WorkerCmd::SwitchModel { target, effort });
                 } else {
                     state.overlay = Overlay::None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // 1c. Active `/ps` Subprocess Modal (`k` is kill, so navigation is arrows only)
+    if let Overlay::Procs(ref mut modal) = state.overlay {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
+            KeyCode::Up => {
+                modal.move_by(&state.subprocesses, -1);
+                if modal.log_open {
+                    state.procs_rescan = true;
+                }
+            }
+            KeyCode::Down => {
+                modal.move_by(&state.subprocesses, 1);
+                if modal.log_open {
+                    state.procs_rescan = true;
+                }
+            }
+            KeyCode::Enter => {
+                modal.log_open = !modal.log_open;
+                modal.log_lines.clear();
+                state.procs_rescan = true;
+            }
+            KeyCode::Char('k') => {
+                if let Some(pid) = modal.selected_pid {
+                    state.pending_kill = Some(pid);
+                    state.procs_rescan = true;
+                    state.set_status_notice(format!("sending SIGTERM to PID {pid}..."));
                 }
             }
             _ => {}
@@ -2214,6 +2348,7 @@ fn handle_key(
                         state.set_status_notice("compacting context...");
                         let _ = cmd_tx.send(WorkerCmd::CompactContext(focus));
                     }
+                    "/ps" => open_procs_modal(state),
                     "/rewind" | "/timeline" => {
                         let _ = cmd_tx.send(WorkerCmd::LoadTimeline);
                     }
