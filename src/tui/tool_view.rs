@@ -631,6 +631,7 @@ fn wrap_and_cap(
                 gutter_cols,
                 wrap_join,
                 copy_payload: None,
+                skip_copy: false,
             },
         });
     }
@@ -649,6 +650,7 @@ fn wrap_and_cap(
                 gutter_cols,
                 wrap_join: WrapJoin::Newline,
                 copy_payload: None,
+                skip_copy: false,
             },
         });
     }

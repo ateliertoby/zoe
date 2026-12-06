@@ -1786,6 +1786,11 @@ fn handle_term_event(
                             clip::Copied::Osc52 => format!("sent {kind} ({chars} chars) to clipboard"),
                         };
                         state.set_status_notice(label);
+                    } else if let Some((_, user_idx)) =
+                        state.visible_seam.filter(|&(row, _)| row == anchor_row)
+                    {
+                        // Clicking the held-prompt seam (`⋮ N rows`) jumps back to that prompt.
+                        state.scroll_to_block(user_idx);
                     } else if let Some(Some(block_idx)) =
                         state.visible_row_blocks.get(anchor_row).copied()
                     {

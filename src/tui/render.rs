@@ -9,14 +9,17 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as RBlock, Borders, Clear, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    let input_inner_width = area.width.saturating_sub(2).max(1);
+    // 2-col margin + `❯ ` marker + 2-col right margin: identical to `Block::User` wrap width,
+    // so a sent prompt looks like the input row pushed straight up.
+    let input_inner_width = area.width.saturating_sub(6).max(1);
     state.last_input_width = input_inner_width;
     let input_layout = compute_input_layout(&state.input, state.cursor_byte, input_inner_width, 6);
     let input_lines = input_layout.visible_rows.len().clamp(1, 6) as u16;
-    let input_height = input_lines + 2;
+    let input_height = input_lines + 1;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -35,6 +38,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.visible_row_meta.resize(screen_h, RowCopyMeta::default());
     state.visible_row_blocks.clear();
     state.visible_row_blocks.resize(screen_h, None);
+    state.visible_seam = None;
     state.last_input_top_row = chunks[3].y as usize;
 
     draw_header(frame, chunks[0], state);
@@ -168,16 +172,15 @@ struct BlockCacheKey {
 
 struct CachedBlock {
     key: BlockCacheKey,
-    /// Preceded by a blank separator row unless it is the very first row.
-    leading_gap: bool,
     lines: Vec<CachedLine>,
 }
 
-impl CachedBlock {
-    fn row_count(&self, gap: bool) -> usize {
-        usize::from(gap) + self.lines.len()
-    }
-}
+/// Left margin of the conversation pane (turn rules, prompts, banners).
+const LEFT: usize = 2;
+/// Extra indent of output blocks (thinking, tools, assistant, notices, dividers).
+const INDENT: usize = 2;
+/// Width of the dashed stub under a sent prompt.
+const STUB_LEN: usize = 12;
 
 /// Per-block render cache for the conversation pane, parallel to `AppState::blocks`.
 #[derive(Default)]
@@ -214,7 +217,7 @@ fn len_of(s: &Option<String>) -> usize {
     s.as_ref().map_or(usize::MAX, String::len)
 }
 
-fn block_key(blk: &Block, is_selected: bool) -> BlockCacheKey {
+fn block_key(blk: &Block, is_selected: bool, turn: usize) -> BlockCacheKey {
     let mut key = BlockCacheKey {
         variant: 0,
         expanded: blk.is_expanded(),
@@ -224,9 +227,12 @@ fn block_key(blk: &Block, is_selected: bool) -> BlockCacheKey {
         aux: None,
     };
     match blk {
-        Block::User { text } => {
+        Block::User { text, sent_at } => {
             key.variant = 1;
             key.lens[0] = text.len();
+            key.lens[1] = sent_at.map_or(usize::MAX, |t| t as usize);
+            // Turn numbers shift when `LoadEarlier` prepends older turns.
+            key.aux = Some(turn);
         }
         Block::Thinking {
             text, text_chars, ..
@@ -282,47 +288,121 @@ fn block_key(blk: &Block, is_selected: bool) -> BlockCacheKey {
     key
 }
 
-fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey) -> CachedBlock {
+fn margin_span(cols: usize) -> Span<'static> {
+    Span::raw(" ".repeat(cols))
+}
+
+fn wrap_join_for(w_idx: usize) -> WrapJoin {
+    if w_idx == 0 {
+        WrapJoin::Newline
+    } else {
+        WrapJoin::Direct
+    }
+}
+
+/// Decorative, non-copyable row.
+fn deco_line(line: Line<'static>) -> CachedLine {
+    CachedLine {
+        line,
+        clickable: false,
+        meta: RowCopyMeta {
+            skip_copy: true,
+            ..RowCopyMeta::default()
+        },
+    }
+}
+
+/// Prepend `cols` spaces to every line and widen its copy gutter to match.
+fn indent_lines(lines: &mut [CachedLine], cols: usize) {
+    for cl in lines {
+        cl.line.spans.insert(0, margin_span(cols));
+        cl.meta.gutter_cols += cols;
+    }
+}
+
+/// Local `HH:MM` for a unix timestamp (via `localtime_r`, no extra crates).
+fn format_local_hhmm(ts: u64) -> Option<String> {
+    let t = libc::time_t::try_from(ts).ok()?;
+    // SAFETY: `tm` is a plain C struct; `localtime_r` fills it and is thread-safe.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    (!res.is_null()).then(|| format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+}
+
+/// `──── turn N · HH:MM ─` spanning `width` columns.
+fn turn_rule_text(turn: usize, sent_at: Option<u64>, width: usize) -> String {
+    let label = match sent_at.and_then(format_local_hhmm) {
+        Some(hm) => format!(" turn {turn} · {hm} ─"),
+        None => format!(" turn {turn} ─"),
+    };
+    let fill = width.saturating_sub(label.width()).max(1);
+    format!("{}{label}", "─".repeat(fill))
+}
+
+fn dashed_stub() -> String {
+    format!("{}{}", " ".repeat(LEFT + 2), "╌".repeat(STUB_LEN))
+}
+
+/// Wrapped prompt rows (`(text, wrap_join)`) at `text_width`, the same wrap as the input box.
+fn user_prompt_rows(text: &str, text_width: usize) -> Vec<(String, WrapJoin)> {
+    let mut rows = Vec::new();
+    for raw_line in text.lines() {
+        for (w_idx, wrapped) in wrap_text(raw_line, text_width).into_iter().enumerate() {
+            rows.push((wrapped, wrap_join_for(w_idx)));
+        }
+    }
+    if rows.is_empty() {
+        rows.push((String::new(), WrapJoin::Newline));
+    }
+    rows
+}
+
+/// `  ❯ text` (first row) / `    text` (continuation), normal weight, gutter 4.
+fn user_prompt_line(first: bool, text: String, wrap_join: WrapJoin) -> CachedLine {
+    let marker = if first { "❯ " } else { "  " };
+    CachedLine {
+        line: Line::from(vec![
+            margin_span(LEFT),
+            Span::styled(marker, Style::default().fg(Color::Green)),
+            Span::styled(text, Style::default()),
+        ]),
+        clickable: false,
+        meta: RowCopyMeta {
+            gutter_cols: LEFT + 2,
+            wrap_join,
+            ..RowCopyMeta::default()
+        },
+    }
+}
+
+/// Render one block at conversation width `width` (`convo_width`), margins included.
+fn render_block(
+    blk: &Block,
+    is_selected: bool,
+    width: usize,
+    turn: usize,
+    key: BlockCacheKey,
+) -> CachedBlock {
+    let out_width = width.saturating_sub(INDENT).max(10);
     let mut lines: Vec<CachedLine> = Vec::new();
-    let mut leading_gap = false;
+    let mut margin = LEFT + INDENT;
     match blk {
-        Block::User { text } => {
-            leading_gap = true;
-            for (i, raw_line) in text.lines().enumerate() {
-                let prefix = if i == 0 { "❯ " } else { "  " };
-                for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(2))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let row_prefix = if w_idx == 0 { prefix } else { "  " };
-                    lines.push(CachedLine {
-                        line: Line::from(vec![
-                            Span::styled(
-                                row_prefix,
-                                Style::default()
-                                    .fg(Color::Green)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                wrapped,
-                                Style::default()
-                                    .fg(Color::White)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ]),
-                        clickable: false,
-                        meta: RowCopyMeta {
-                            gutter_cols: 2,
-                            wrap_join: if w_idx == 0 {
-                                WrapJoin::Newline
-                            } else {
-                                WrapJoin::Direct
-                            },
-                            copy_payload: None,
-                        },
-                    });
-                }
+        Block::User { text, sent_at } => {
+            margin = 0;
+            lines.push(deco_line(Line::from(vec![
+                margin_span(LEFT),
+                Span::styled(
+                    turn_rule_text(turn, *sent_at, width),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])));
+            for (i, (wrapped, join)) in user_prompt_rows(text, out_width).into_iter().enumerate() {
+                lines.push(user_prompt_line(i == 0, wrapped, join));
             }
+            lines.push(deco_line(Line::from(Span::styled(
+                dashed_stub(),
+                Style::default().fg(Color::DarkGray),
+            ))));
         }
         Block::Thinking {
             text,
@@ -352,7 +432,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             });
             if *expanded {
                 for raw_line in text.lines() {
-                    for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(4))
+                    for (w_idx, wrapped) in wrap_text(raw_line, out_width.saturating_sub(4))
                         .into_iter()
                         .enumerate()
                     {
@@ -364,12 +444,8 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
                             clickable: true,
                             meta: RowCopyMeta {
                                 gutter_cols: 4,
-                                wrap_join: if w_idx == 0 {
-                                    WrapJoin::Newline
-                                } else {
-                                    WrapJoin::Direct
-                                },
-                                copy_payload: None,
+                                wrap_join: wrap_join_for(w_idx),
+                                ..RowCopyMeta::default()
                             },
                         });
                     }
@@ -412,9 +488,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Cyan)
             };
 
             lines.push(CachedLine {
@@ -429,7 +503,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             });
 
             if *expanded {
-                for tl in tool_view::render_tool_input(name, input, width) {
+                for tl in tool_view::render_tool_input(name, input, out_width) {
                     lines.push(CachedLine {
                         line: tl.line,
                         clickable: true,
@@ -437,7 +511,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
                     });
                 }
                 if !output.is_empty() {
-                    for tl in tool_view::render_tool_output(output, *is_error, width) {
+                    for tl in tool_view::render_tool_output(output, *is_error, out_width) {
                         lines.push(CachedLine {
                             line: tl.line,
                             clickable: true,
@@ -448,7 +522,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             }
         }
         Block::Assistant { text } => {
-            for ml in markdown::render_markdown_with_meta(text, width) {
+            for ml in markdown::render_markdown_with_meta(text, out_width) {
                 lines.push(CachedLine {
                     line: ml.line,
                     clickable: false,
@@ -461,7 +535,6 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             summary,
             expanded,
         } => {
-            leading_gap = true;
             let title = match summary {
                 Some(_) => format!(" {} {label} ", if *expanded { "▾" } else { "▸" }),
                 None => format!(" {label} "),
@@ -482,7 +555,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             });
             if let (Some(sum), true) = (summary, *expanded) {
                 for raw_line in sum.lines() {
-                    for (w_idx, wrapped) in wrap_text(raw_line, width.saturating_sub(4))
+                    for (w_idx, wrapped) in wrap_text(raw_line, out_width.saturating_sub(4))
                         .into_iter()
                         .enumerate()
                     {
@@ -494,12 +567,8 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
                             clickable: true,
                             meta: RowCopyMeta {
                                 gutter_cols: 4,
-                                wrap_join: if w_idx == 0 {
-                                    WrapJoin::Newline
-                                } else {
-                                    WrapJoin::Direct
-                                },
-                                copy_payload: None,
+                                wrap_join: wrap_join_for(w_idx),
+                                ..RowCopyMeta::default()
                             },
                         });
                     }
@@ -509,18 +578,13 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
         Block::Notice { text, is_error } => {
             let color = if *is_error { Color::Red } else { Color::Yellow };
             for raw_line in text.split('\n') {
-                for (w_idx, wrapped) in wrap_text(raw_line, width).into_iter().enumerate() {
+                for (w_idx, wrapped) in wrap_text(raw_line, out_width).into_iter().enumerate() {
                     lines.push(CachedLine {
                         line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
                         clickable: false,
                         meta: RowCopyMeta {
-                            gutter_cols: 0,
-                            wrap_join: if w_idx == 0 {
-                                WrapJoin::Newline
-                            } else {
-                                WrapJoin::Direct
-                            },
-                            copy_payload: None,
+                            wrap_join: wrap_join_for(w_idx),
+                            ..RowCopyMeta::default()
                         },
                     });
                 }
@@ -530,6 +594,7 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             remaining_entries,
             has_parent_session,
         } => {
+            margin = LEFT;
             let label = match (*remaining_entries, *has_parent_session) {
                 (0, _) => "▸ Load earlier history (previous session)".to_string(),
                 (n, false) => format!("▸ Load earlier history ({n} older entries)"),
@@ -550,15 +615,107 @@ fn render_block(blk: &Block, is_selected: bool, width: usize, key: BlockCacheKey
             });
         }
     }
-    CachedBlock {
-        key,
-        leading_gap,
-        lines,
+    if margin > 0 {
+        indent_lines(&mut lines, margin);
+    }
+    CachedBlock { key, lines }
+}
+
+/// Blank rows between two adjacent blocks (leka-style vertical rhythm).
+fn block_gap(prev: Option<&Block>, cur: &Block) -> usize {
+    let Some(prev) = prev else { return 0 };
+    match (prev, cur) {
+        (_, Block::User { .. }) | (_, Block::Divider { .. }) => 1,
+        // The dashed stub already separates the prompt from its output.
+        (Block::User { .. }, _) => 0,
+        (Block::Assistant { .. }, _) | (_, Block::Assistant { .. }) => 1,
+        // Consecutive thinking/tool rows form one compact group.
+        _ => 0,
     }
 }
 
+/// Sticky prompt pinned at the top of the viewport while scrolled inside a long turn.
+struct HeldPrompt {
+    user_idx: usize,
+    rows: Vec<CachedLine>,
+}
+
+impl HeldPrompt {
+    /// Viewport rows taken by the held prompt plus its seam row.
+    fn height(&self) -> usize {
+        self.rows.len() + 1
+    }
+}
+
+/// Decide whether the prompt owning `scroll_top` should be held at the top of the viewport.
+fn compute_held_prompt(
+    state: &AppState,
+    starts: &[usize],
+    gaps: &[usize],
+    scroll_top: usize,
+    viewport_height: usize,
+    out_width: usize,
+) -> Option<HeldPrompt> {
+    if viewport_height < 6 || state.blocks.is_empty() {
+        return None;
+    }
+    let cover = starts.partition_point(|&s| s <= scroll_top).checked_sub(1)?;
+    let user_idx = (0..=cover)
+        .rev()
+        .find(|&i| matches!(state.blocks[i], Block::User { .. }))?;
+    let Block::User { text, .. } = &state.blocks[user_idx] else {
+        return None;
+    };
+    // First prompt row sits right below the turn rule.
+    let prompt_first_row = starts[user_idx] + gaps[user_idx] + 1;
+    if scroll_top <= prompt_first_row {
+        return None;
+    }
+
+    let mut wrapped = user_prompt_rows(text, out_width);
+    if wrapped.len() > 2 {
+        wrapped.truncate(2);
+        let (second, _) = &mut wrapped[1];
+        *second = truncate_with_ellipsis(second, out_width);
+    }
+    let rows: Vec<CachedLine> = wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, j))| user_prompt_line(i == 0, t, j))
+        .collect();
+    let held = HeldPrompt { user_idx, rows };
+
+    // Don't hold a prompt whose turn ends before the first body row below the seam.
+    let body_start = scroll_top + held.height();
+    if let Some(next) = (user_idx + 1..state.blocks.len())
+        .find(|&i| matches!(state.blocks[i], Block::User { .. }))
+        && starts[next] <= body_start
+    {
+        return None;
+    }
+    Some(held)
+}
+
+/// Trim `s` so that `s + "…"` fits in `width` columns.
+fn truncate_with_ellipsis(s: &str, width: usize) -> String {
+    let budget = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
 fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let width = area.width.saturating_sub(2).max(10) as usize;
+    let width = area.width.saturating_sub((LEFT * 2) as u16).max(10) as usize;
+    let out_width = width.saturating_sub(INDENT).max(10);
     let browse = state.focus == FocusMode::Browse;
     let selected = state.selected_block;
 
@@ -570,21 +727,28 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     cache.entries.resize_with(state.blocks.len(), || None);
     let mut block_start_lines: Vec<usize> = Vec::with_capacity(state.blocks.len());
+    let mut gaps: Vec<usize> = Vec::with_capacity(state.blocks.len());
     let mut total_lines = 0usize;
+    let mut turn = 0usize;
     for (idx, blk) in state.blocks.iter().enumerate() {
+        if matches!(blk, Block::User { .. }) {
+            turn += 1;
+        }
         let is_selected = browse && selected == Some(idx);
-        let key = block_key(blk, is_selected);
+        let key = block_key(blk, is_selected, turn);
         let entry = &mut cache.entries[idx];
         match entry {
             Some(c) if c.key == key => cache.hits += 1,
             _ => {
-                *entry = Some(render_block(blk, is_selected, width, key));
+                *entry = Some(render_block(blk, is_selected, width, turn, key));
                 cache.misses += 1;
             }
         }
         let c = entry.as_ref().expect("cache entry just filled");
+        let gap = block_gap(idx.checked_sub(1).map(|p| &state.blocks[p]), blk);
         block_start_lines.push(total_lines);
-        total_lines += c.row_count(c.leading_gap && total_lines > 0);
+        gaps.push(gap);
+        total_lines += gap + c.lines.len();
     }
 
     let placeholder: Vec<CachedLine> = if state.blocks.is_empty() {
@@ -595,9 +759,15 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ]
         .into_iter()
         .map(|t| CachedLine {
-            line: Line::from(Span::styled(t, Style::default().fg(Color::DarkGray))),
+            line: Line::from(vec![
+                margin_span(LEFT),
+                Span::styled(t, Style::default().fg(Color::DarkGray)),
+            ]),
             clickable: false,
-            meta: RowCopyMeta::default(),
+            meta: RowCopyMeta {
+                gutter_cols: LEFT,
+                ..RowCopyMeta::default()
+            },
         })
         .collect()
     } else {
@@ -605,13 +775,50 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     };
     total_lines += placeholder.len();
 
-    // 2. Resolve the viewport, then clone only the visible rows out of the cache.
+    // 2. Resolve the viewport. A held prompt overlays the top rows, so the body below it
+    //    starts at `scroll_top + held_height` and still ends at `total_lines` at the bottom.
     let viewport_height = area.height as usize;
     let scroll_top = state.resolve_scroll(total_lines, viewport_height, &block_start_lines);
+    let held = compute_held_prompt(
+        state,
+        &block_start_lines,
+        &gaps,
+        scroll_top,
+        viewport_height,
+        out_width,
+    );
+    let held_height = held.as_ref().map_or(0, HeldPrompt::height);
+    let body_start = (scroll_top + held_height).min(total_lines);
     let end = (scroll_top + viewport_height).min(total_lines);
-    let mut visible_lines: Vec<Line> = Vec::with_capacity(end - scroll_top);
 
-    for (screen_idx, row) in (scroll_top..end).enumerate() {
+    // (line, clickable block, copy meta) per screen row.
+    let mut rows: Vec<(Line<'static>, Option<usize>, RowCopyMeta)> =
+        Vec::with_capacity(viewport_height);
+    if let Some(h) = &held {
+        for cl in &h.rows {
+            rows.push((cl.line.clone(), None, cl.meta.clone()));
+        }
+        // Rows of this turn hidden between the end of the prompt (incl. stub) and the body.
+        let user_lines = state.render_cache.entries[h.user_idx]
+            .as_ref()
+            .map_or(0, |c| c.lines.len());
+        let prompt_end =
+            block_start_lines[h.user_idx] + gaps[h.user_idx] + user_lines;
+        let hidden = body_start.saturating_sub(prompt_end);
+        let seam_text = match hidden {
+            0 => dashed_stub(),
+            1 => format!("{}⋮ 1 row", " ".repeat(LEFT + 2)),
+            n => format!("{}⋮ {n} rows", " ".repeat(LEFT + 2)),
+        };
+        let seam = deco_line(Line::from(Span::styled(
+            seam_text,
+            Style::default().fg(Color::DarkGray),
+        )));
+        state.visible_seam = Some((area.y as usize + rows.len(), h.user_idx));
+        rows.push((seam.line, None, seam.meta));
+    }
+
+    for row in body_start..end {
         let (cl, block): (Option<&CachedLine>, Option<usize>) = if state.blocks.is_empty() {
             (placeholder.get(row), None)
         } else {
@@ -619,24 +826,25 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
             let c = state.render_cache.entries[b]
                 .as_ref()
                 .expect("cache filled above");
-            let start = block_start_lines[b];
-            let gap = c.leading_gap && start > 0;
-            let local = row - start;
-            if gap && local == 0 {
-                (None, Some(b))
-            } else {
-                (c.lines.get(local - usize::from(gap)), Some(b))
+            let local = row - block_start_lines[b];
+            match local.checked_sub(gaps[b]) {
+                Some(l) => (c.lines.get(l), Some(b)),
+                None => (None, Some(b)),
             }
         };
-        let screen_y = area.y as usize + screen_idx;
-        let (line, clickable_block, meta) = match cl {
+        rows.push(match cl {
             Some(cl) => (
                 cl.line.clone(),
                 block.filter(|_| cl.clickable),
                 cl.meta.clone(),
             ),
             None => (Line::from(""), None, RowCopyMeta::default()),
-        };
+        });
+    }
+
+    let mut visible_lines: Vec<Line> = Vec::with_capacity(rows.len());
+    for (screen_idx, (line, clickable_block, meta)) in rows.into_iter().enumerate() {
+        let screen_y = area.y as usize + screen_idx;
         if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
             *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
         }
@@ -732,61 +940,67 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &InputLayout) {
-    let border_style = match state.focus {
-        FocusMode::Input => Style::default().fg(Color::Cyan),
-        FocusMode::Browse => Style::default().fg(Color::DarkGray),
-    };
-    let title = if state.streaming {
-        " Prompt (waiting for turn...) "
+    let focused = state.focus == FocusMode::Input;
+    let rule_color = if focused { Color::Cyan } else { Color::DarkGray };
+    let full_w = area.width as usize;
+
+    // Top rule (borderless input area), with a right-aligned one-click `[copy]`.
+    let copy_label = " [copy] ";
+    let mut rule_spans: Vec<Span> = Vec::new();
+    if !state.input.is_empty() && full_w > copy_label.len() + 2 {
+        rule_spans.push(Span::styled(
+            "─".repeat(full_w - copy_label.len()),
+            Style::default().fg(rule_color),
+        ));
+        rule_spans.push(Span::styled(copy_label, Style::default().fg(Color::DarkGray)));
     } else {
-        " Prompt (/model · /review · /compact · /clear · /brief · /rewind) "
-    };
-    let mut block = RBlock::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(title);
-    if !state.input.is_empty() {
-        block = block.title(
-            Line::from(Span::styled(" [copy] ", Style::default().fg(Color::DarkGray)))
-                .right_aligned(),
-        );
-        if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
+        rule_spans.push(Span::styled("─".repeat(full_w), Style::default().fg(rule_color)));
+    }
+    if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
+        meta.skip_copy = true;
+        if !state.input.is_empty() {
             meta.copy_payload = Some(state.input.clone());
         }
     }
 
+    let marker_color = if focused { Color::Green } else { Color::DarkGray };
+    let mut lines: Vec<Line> = vec![Line::from(rule_spans)];
     for (idx, row) in layout.visible_rows.iter().enumerate() {
         let screen_y = area.y as usize + 1 + idx;
+        let is_first = idx == 0;
+        let prefix = if is_first { "  ❯ " } else { "    " };
         if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
-            // Leading space aligns text with col 1 (after left border `│`) and omits right border.
-            *slot = format!(" {}", row.text);
+            *slot = format!("{prefix}{}", row.text);
         }
         if let Some(meta) = state.visible_row_meta.get_mut(screen_y) {
             let is_logical_start = row.start == 0
                 || state.input.as_bytes().get(row.start - 1) == Some(&b'\n');
             *meta = RowCopyMeta {
-                gutter_cols: 1,
+                gutter_cols: LEFT + 2,
                 wrap_join: if is_logical_start {
                     WrapJoin::Newline
                 } else {
                     WrapJoin::Direct
                 },
-                copy_payload: None,
+                ..RowCopyMeta::default()
             };
         }
+        let marker = if is_first {
+            Span::styled("❯ ", Style::default().fg(marker_color))
+        } else {
+            Span::raw("  ")
+        };
+        lines.push(Line::from(vec![
+            margin_span(LEFT),
+            marker,
+            Span::styled(row.text.as_str(), Style::default()),
+        ]));
     }
+    frame.render_widget(Paragraph::new(lines), area);
 
-    let lines: Vec<Line> = layout
-        .visible_rows
-        .iter()
-        .map(|r| Line::from(r.text.as_str()))
-        .collect();
-    let para = Paragraph::new(lines).block(block);
-    frame.render_widget(para, area);
-
-    if state.focus == FocusMode::Input && matches!(state.overlay, Overlay::None) {
-        let cx = (area.x + 1 + layout.cursor_col).min(area.x + area.width.saturating_sub(2));
-        let cy = (area.y + 1 + layout.cursor_row_in_view).min(area.y + area.height.saturating_sub(2));
+    if focused && matches!(state.overlay, Overlay::None) {
+        let cx = (area.x + 4 + layout.cursor_col).min(area.x + area.width.saturating_sub(2));
+        let cy = (area.y + 1 + layout.cursor_row_in_view).min(area.y + area.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
 }
@@ -969,6 +1183,8 @@ fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &ModelPickerModal
     frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
+/// Character-wrap `s` (honoring embedded newlines) to `max_width` display columns using
+/// `unicode-width`, never starting a wrapped row with closing punctuation (`no_line_start`).
 fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return s.split('\n').map(str::to_string).collect();
@@ -977,41 +1193,11 @@ fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
     for raw in s.split('\n') {
         if raw.is_empty() {
             out.push(String::new());
-            continue;
-        }
-        let mut cur = String::new();
-        let mut cur_w = 0usize;
-        for ch in raw.chars() {
-            // Rough CJK/wide character width estimate (2 cols for non-ASCII wide ranges, 1 otherwise).
-            let w = char_display_width(ch);
-            if cur_w + w > max_width && !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-                cur_w = 0;
-            }
-            cur.push(ch);
-            cur_w += w;
-        }
-        if !cur.is_empty() {
-            out.push(cur);
+        } else {
+            out.extend(markdown::wrap_plain(raw, max_width));
         }
     }
     out
-}
-
-fn char_display_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if (0x1100..=0x115F).contains(&cp)
-        || (0x2E80..=0xA4CF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFE10..=0xFE6F).contains(&cp)
-        || (0xFF00..=0xFF60).contains(&cp)
-        || (0x20000..=0x2FFFD).contains(&cp)
-    {
-        2
-    } else {
-        1
-    }
 }
 
 #[cfg(test)]
@@ -1042,7 +1228,7 @@ mod tests {
         st.cursor_byte = st.input.len();
         st.focus = FocusMode::Browse;
 
-        // Narrow width (14 cols -> inner prompt width 12) forces soft-wrap on line 1.
+        // Narrow width (14 cols -> inner prompt width 8) forces soft-wrap on line 1.
         let backend = TestBackend::new(14, 14);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &mut st)).unwrap();
@@ -1054,32 +1240,223 @@ mod tests {
         st.selection_head = Some((0, 3));
         assert_eq!(st.extract_selected_text().as_deref(), Some("zoe"));
 
-        // 2. Status bar (row right above prompt box) is drag-copyable.
+        // 2. Status bar (row right above the prompt rule) is drag-copyable.
         let status_row = st.last_input_top_row - 1;
         st.selection_anchor = Some((status_row, 1));
         st.selection_head = Some((status_row, 6));
         assert_eq!(st.extract_selected_text().as_deref(), Some("BROWSE"));
 
-        // 3. Prompt top border has one-click copy_payload for the full prompt.
+        // 3. Prompt top rule has one-click copy_payload for the full prompt.
+        let top = st.last_input_top_row;
         assert_eq!(
-            st.visible_row_meta[st.last_input_top_row].copy_payload.as_deref(),
+            st.visible_row_meta[top].copy_payload.as_deref(),
             Some("abcdefghij1234567890\nsecond")
         );
+        assert!(st.visible_row_meta[top].skip_copy);
 
-        // 4. Dragging across soft-wrapped prompt rows strips left border and rejoins cleanly.
-        let p0 = st.last_input_top_row + 1;
-        let p2 = st.last_input_top_row + 3;
+        // 4. Prompt rows start at col 4 behind `  ❯ ` / 4-space continuation.
+        assert_eq!(st.visible_row_texts[top + 1], "  ❯ abcdefgh");
+        assert_eq!(st.visible_row_texts[top + 2], "    ij123456");
+        assert_eq!(st.visible_row_texts[top + 4], "    second");
+
+        // 5. Dragging across soft-wrapped prompt rows strips the gutter and rejoins cleanly.
+        let p0 = top + 1;
+        let p3 = top + 4;
         st.selection_anchor = Some((p0, 0));
-        st.selection_head = Some((p2, 13));
+        st.selection_head = Some((p3, 13));
         assert_eq!(
             st.extract_selected_text().as_deref(),
             Some("abcdefghij1234567890\nsecond")
         );
 
-        // 5. Clicking inside prompt box focuses Input and moves cursor.
-        assert!(st.click_input_at(p0, 4));
+        // 6. Clicking inside the prompt focuses Input and moves the cursor (text at col 4).
+        assert!(st.click_input_at(p0, 7));
         assert_eq!(st.focus, FocusMode::Input);
         assert_eq!(st.cursor_byte, 3);
+        assert!(!st.click_input_at(top, 7), "the top rule is not a text row");
+    }
+
+    fn draw_once(st: &mut AppState, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, st)).unwrap();
+        t.backend().buffer().clone()
+    }
+
+    fn row_of(st: &AppState, pred: impl Fn(&str) -> bool) -> usize {
+        st.visible_row_texts
+            .iter()
+            .position(|r| pred(r))
+            .unwrap_or_else(|| panic!("row not found in {:#?}", st.visible_row_texts))
+    }
+
+    fn finished_tool(st: &mut AppState, id: &str) {
+        use crate::agent::AgentEvent;
+        st.apply_agent_event(AgentEvent::ToolStart {
+            id: id.into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+            input: serde_json::json!({"command": "ls"}),
+        });
+        st.apply_agent_event(AgentEvent::ToolDone {
+            id: id.into(),
+            name: "Bash".into(),
+            is_error: false,
+            output: "ok".into(),
+            snapshot_step: None,
+            diff_summary: None,
+        });
+    }
+
+    #[test]
+    fn sent_prompt_is_normal_weight_and_aligned_with_input() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("hello world".into());
+        st.input = "hello world".into();
+        st.cursor_byte = st.input.len();
+        let buf = draw_once(&mut st, 40, 20);
+
+        let sent = row_of(&st, |r| r.starts_with("  ❯ hello world"));
+        let input_row = st.last_input_top_row + 1;
+        assert_eq!(st.visible_row_texts[input_row], st.visible_row_texts[sent]);
+        assert_eq!(st.visible_row_meta[sent].gutter_cols, 4);
+        assert_eq!(st.visible_row_meta[input_row].gutter_cols, 4);
+        for y in [sent, input_row] {
+            let marker = &buf[(2u16, y as u16)];
+            assert_eq!(marker.symbol(), "❯");
+            assert!(!marker.modifier.contains(Modifier::BOLD));
+            let text = &buf[(4u16, y as u16)];
+            assert_eq!(text.symbol(), "h");
+            assert!(!text.modifier.contains(Modifier::BOLD));
+            assert_eq!(text.fg, Color::Reset, "no forced foreground color");
+        }
+    }
+
+    #[test]
+    fn turn_rule_stub_indent_and_vertical_rhythm() {
+        use crate::agent::AgentEvent;
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("q".into());
+        finished_tool(&mut st, "t1");
+        finished_tool(&mut st, "t2");
+        st.apply_agent_event(AgentEvent::TextDelta("answer".into()));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+        st.scroll_mode = super::super::state::ScrollMode::Bottom;
+        draw_once(&mut st, 50, 30);
+
+        let rule = row_of(&st, |r| r.contains("turn 1"));
+        let text = &st.visible_row_texts[rule];
+        assert!(text.starts_with("  ─"), "rule at col 2: {text:?}");
+        assert!(text.ends_with(" ─"));
+        assert!(text.contains(" · "), "live turn shows HH:MM: {text:?}");
+        assert_eq!(text.width(), 2 + 46, "rule spans convo_width");
+        assert!(st.visible_row_meta[rule].skip_copy);
+
+        assert_eq!(st.visible_row_texts[rule + 1], "  ❯ q");
+        assert_eq!(st.visible_row_texts[rule + 2], format!("    {}", "╌".repeat(12)));
+        assert!(st.visible_row_meta[rule + 2].skip_copy);
+
+        // Output directly under the stub, indented 4, consecutive tools packed tight.
+        let t1 = rule + 3;
+        assert!(st.visible_row_texts[t1].starts_with("    ▸ Bash ls"));
+        assert!(st.visible_row_texts[t1 + 1].starts_with("    ▸ Bash ls"));
+        assert_eq!(st.visible_row_meta[t1].gutter_cols, 4);
+        // Tool -> Assistant: exactly one blank line.
+        assert_eq!(st.visible_row_texts[t1 + 2], "");
+        assert_eq!(st.visible_row_texts[t1 + 3], "    answer");
+        assert_eq!(st.visible_row_meta[t1 + 3].gutter_cols, 4);
+    }
+
+    #[test]
+    fn tool_name_is_not_bold_unless_selected() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("q".into());
+        finished_tool(&mut st, "t1");
+        let buf = draw_once(&mut st, 50, 20);
+        let y = row_of(&st, |r| r.contains("Bash ls")) as u16;
+        assert!(!buf[(6u16, y)].modifier.contains(Modifier::BOLD));
+
+        st.focus = FocusMode::Browse;
+        st.selected_block = Some(1);
+        let buf = draw_once(&mut st, 50, 20);
+        assert!(buf[(6u16, y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn drag_copy_skips_turn_rules_and_stubs() {
+        use crate::agent::AgentEvent;
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("first".into());
+        st.apply_agent_event(AgentEvent::TextDelta("one".into()));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+        st.push_user_turn("second".into());
+        st.apply_agent_event(AgentEvent::TextDelta("two".into()));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+        st.scroll_mode = super::super::state::ScrollMode::Bottom;
+        draw_once(&mut st, 50, 30);
+
+        let r0 = row_of(&st, |r| r.contains("turn 1"));
+        let r1 = row_of(&st, |r| r == "    two");
+        st.selection_anchor = Some((r0, 0));
+        st.selection_head = Some((r1, 49));
+        assert_eq!(
+            st.extract_selected_text().as_deref(),
+            Some("first\none\n\nsecond\ntwo")
+        );
+    }
+
+    #[test]
+    fn held_prompt_pins_long_turn_and_bottom_shows_last_line() {
+        use crate::agent::AgentEvent;
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("the question".into());
+        let body: String = (0..60).map(|i| format!("line {i}\n\n")).collect();
+        st.apply_agent_event(AgentEvent::TextDelta(format!("{body}THE END")));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+        st.scroll_mode = super::super::state::ScrollMode::Bottom;
+        draw_once(&mut st, 50, 24);
+
+        let convo_top = 1usize;
+        assert_eq!(st.visible_row_texts[convo_top], "  ❯ the question");
+        let (seam_row, seam_block) = st.visible_seam.expect("seam drawn");
+        assert_eq!(seam_row, convo_top + 1);
+        assert_eq!(seam_block, 0);
+        assert!(st.visible_row_texts[seam_row].trim_start().starts_with("⋮ "));
+        assert!(st.visible_row_texts[seam_row].ends_with(" rows"));
+        assert!(st.visible_row_meta[seam_row].skip_copy);
+
+        // The final line is still on screen, directly above the status bar.
+        let status_row = st.last_input_top_row - 1;
+        assert_eq!(st.visible_row_texts[status_row - 1], "    THE END");
+        assert_eq!(st.lines_below_viewport(), 0);
+
+        // Hidden-row count matches the scroll geometry: total minus what is visible.
+        let n: usize = st.visible_row_texts[seam_row]
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let viewport = st.last_viewport_height;
+        // turn rule + prompt + stub = 3 rows before the hidden output.
+        assert_eq!(n, st.last_total_lines - (viewport - 2) - 3);
+
+        // Clicking the seam jumps to the prompt; the held prompt then disappears.
+        st.scroll_to_block(seam_block);
+        draw_once(&mut st, 50, 24);
+        assert!(st.visible_seam.is_none());
+        assert!(st.visible_row_texts[convo_top].contains("turn 1"));
+    }
+
+    #[test]
+    fn wrap_text_never_starts_a_row_with_closing_punctuation() {
+        // Width 6 = three CJK chars; the comma would start row 2 without the rule.
+        let rows = wrap_text("你好世，界。", 6);
+        assert_eq!(rows, vec!["你好", "世，", "界。"]);
+        for r in &rows {
+            assert!(!r.starts_with(['，', '。']));
+            assert!(r.width() <= 6);
+        }
+        assert_eq!(wrap_text("abc)", 3), vec!["ab", "c)"]);
     }
 
     #[test]

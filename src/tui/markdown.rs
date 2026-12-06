@@ -123,6 +123,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         gutter_cols: 0,
                         wrap_join,
                         copy_payload: None,
+                        skip_copy: false,
                     },
                 });
             }
@@ -146,6 +147,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         gutter_cols: 2,
                         wrap_join,
                         copy_payload: None,
+                        skip_copy: false,
                     },
                 });
             }
@@ -186,6 +188,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         gutter_cols,
                         wrap_join,
                         copy_payload: None,
+                        skip_copy: false,
                     },
                 });
             }
@@ -202,6 +205,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                     gutter_cols: 0,
                     wrap_join,
                     copy_payload: None,
+                    skip_copy: false,
                 },
             });
         }
@@ -268,6 +272,7 @@ fn render_code_block(
                 gutter_cols: 0,
                 wrap_join: WrapJoin::Newline,
                 copy_payload: raw_payload,
+                skip_copy: false,
             },
         });
     }
@@ -282,6 +287,7 @@ fn render_code_block(
                     gutter_cols: 2,
                     wrap_join: WrapJoin::Newline,
                     copy_payload: None,
+                    skip_copy: false,
                 },
             });
             continue;
@@ -300,6 +306,7 @@ fn render_code_block(
                         WrapJoin::Direct
                     },
                     copy_payload: None,
+                    skip_copy: false,
                 },
             });
         }
@@ -934,6 +941,26 @@ fn wrap_spans(
         .collect()
 }
 
+/// Closing punctuation that must not begin a wrapped visual line (CJK `no_line_start` rule).
+pub(super) fn is_no_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '：' | '；' | '？' | '！' | '）' | '」' | '』' | '】' | '》'
+            | ',' | '.' | ';' | ':' | '!' | '?' | ')'
+    )
+}
+
+/// Index in `cur` where a carried tail should start so that `next` (closing punctuation)
+/// does not begin a line: the last char that is not itself closing punctuation, as long as
+/// at least one char stays on the current line.
+fn carry_start<T>(cur: &[(char, T)], next: char) -> Option<usize> {
+    if !is_no_line_start(next) || cur.len() < 2 {
+        return None;
+    }
+    let k = cur.iter().rposition(|(c, _)| !is_no_line_start(*c))?;
+    (k >= 1).then_some(k)
+}
+
 fn wrap_spans_with_join(
     spans: &[Span<'static>],
     first_width: usize,
@@ -942,79 +969,91 @@ fn wrap_spans_with_join(
     let first_width = first_width.max(1);
     let cont_width = cont_width.max(1);
 
-    let mut lines: Vec<(Vec<Span<'static>>, WrapJoin)> = Vec::new();
-    let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut rows: Vec<(Vec<(char, Style)>, WrapJoin)> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
     let mut cur_join = WrapJoin::Newline;
     let mut cur_w = 0usize;
-    let mut cur_text = String::new();
-    let mut cur_style: Option<Style> = None;
-
-    let flush_span = |cur_text: &mut String,
-                      cur_style: &mut Option<Style>,
-                      cur_line: &mut Vec<Span<'static>>| {
-        if !cur_text.is_empty() {
-            cur_line.push(Span::styled(
-                std::mem::take(cur_text),
-                cur_style.unwrap_or_default(),
-            ));
-        }
-    };
+    let char_w = |c: char| c.width().unwrap_or(0);
 
     for span in spans {
         for ch in span.content.chars() {
             if ch == '\n' {
-                flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
-                lines.push((std::mem::take(&mut cur_line), cur_join));
+                rows.push((std::mem::take(&mut cur), cur_join));
                 cur_w = 0;
                 cur_join = WrapJoin::Newline;
                 continue;
             }
-            let w = ch.width().unwrap_or(0);
-            let limit = if lines.is_empty() { first_width } else { cont_width };
-            if cur_w + w > limit && (cur_w > 0 || !cur_text.is_empty()) {
-                flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
-                lines.push((std::mem::take(&mut cur_line), cur_join));
+            let w = char_w(ch);
+            let limit = if rows.is_empty() { first_width } else { cont_width };
+            if cur_w + w > limit && !cur.is_empty() {
+                let carried: Vec<(char, Style)> = match carry_start(&cur, ch) {
+                    Some(k) => cur.split_off(k),
+                    None => Vec::new(),
+                };
+                rows.push((std::mem::take(&mut cur), cur_join));
                 cur_w = 0;
                 // Skip leading ASCII spaces at the start of a wrapped continuation line,
                 // recording `WrapJoin::Space` so drag-copy restores the elided space.
-                if ch == ' ' {
+                if ch == ' ' && carried.is_empty() {
                     cur_join = WrapJoin::Space;
                     continue;
                 }
                 cur_join = WrapJoin::Direct;
+                cur_w = carried.iter().map(|(c, _)| char_w(*c)).sum();
+                cur = carried;
             }
-            if cur_style != Some(span.style) {
-                flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
-                cur_style = Some(span.style);
-            }
-            cur_text.push(ch);
+            cur.push((ch, span.style));
             cur_w += w;
         }
     }
-
-    flush_span(&mut cur_text, &mut cur_style, &mut cur_line);
-    if !cur_line.is_empty() || lines.is_empty() {
-        lines.push((cur_line, cur_join));
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push((cur, cur_join));
     }
-    lines
+
+    rows.into_iter()
+        .map(|(chars, join)| {
+            let mut line: Vec<Span<'static>> = Vec::new();
+            let mut text = String::new();
+            let mut style: Option<Style> = None;
+            for (ch, st) in chars {
+                if style != Some(st) {
+                    if !text.is_empty() {
+                        line.push(Span::styled(std::mem::take(&mut text), style.unwrap_or_default()));
+                    }
+                    style = Some(st);
+                }
+                text.push(ch);
+            }
+            if !text.is_empty() {
+                line.push(Span::styled(text, style.unwrap_or_default()));
+            }
+            (line, join)
+        })
+        .collect()
 }
 
-fn wrap_plain(s: &str, max_width: usize) -> Vec<String> {
+/// Character-wrap plain text to `max_width` display columns, honoring `no_line_start`.
+pub(super) fn wrap_plain(s: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(1);
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut cur: Vec<(char, usize)> = Vec::new();
     let mut cur_w = 0usize;
     for ch in s.chars() {
         let w = ch.width().unwrap_or(0);
         if cur_w + w > max_width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            cur_w = 0;
+            let carried = match carry_start(&cur, ch) {
+                Some(k) => cur.split_off(k),
+                None => Vec::new(),
+            };
+            out.push(cur.iter().map(|(c, _)| *c).collect());
+            cur_w = carried.iter().map(|(_, w)| *w).sum();
+            cur = carried;
         }
-        cur.push(ch);
+        cur.push((ch, w));
         cur_w += w;
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.push(cur.iter().map(|(c, _)| *c).collect());
     }
     out
 }
@@ -1159,5 +1198,15 @@ let x = 1;
             let rendered = plain_lines(&lines).join("");
             assert_eq!(rendered, expected, "failed for input: {input}");
         }
+    }
+
+    #[test]
+    fn markdown_wrap_respects_no_line_start() {
+        let lines = plain_lines(&render_markdown("你好世，界。", 6));
+        assert_eq!(lines, vec!["你好", "世，", "界。"]);
+        let lines = plain_lines(&render_markdown("- 一二三。", 6));
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('。')), "{lines:?}");
+        let lines = plain_lines(&render_markdown("> 一二三，四", 6));
+        assert!(lines.iter().all(|l| !l.trim_start_matches("▎ ").starts_with('，')), "{lines:?}");
     }
 }

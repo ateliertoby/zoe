@@ -14,6 +14,8 @@ use unicode_width::UnicodeWidthStr;
 pub enum Block {
     User {
         text: String,
+        /// Unix seconds when the prompt was sent (`None` for hydrated history).
+        sent_at: Option<u64>,
     },
     Thinking {
         /// Empty while cold (externalized to `.blobs` and not expanded); see `text_blob`.
@@ -448,6 +450,8 @@ pub struct RowCopyMeta {
     pub wrap_join: WrapJoin,
     /// Optional raw text copied verbatim on a single click (e.g. fenced code block `[copy]`).
     pub copy_payload: Option<String>,
+    /// Decorative row (turn rule, dashed stub, held-prompt seam) excluded from drag-copy.
+    pub skip_copy: bool,
 }
 
 pub enum Overlay {
@@ -498,6 +502,8 @@ pub struct AppState {
     pub visible_row_texts: Vec<String>,
     /// Per-row copy metadata (gutter width, soft-wrap join mode, one-click copy payload).
     pub visible_row_meta: Vec<RowCopyMeta>,
+    /// Held-prompt seam row from the most recent draw: `(screen_row, user_block_idx)`.
+    pub visible_seam: Option<(usize, usize)>,
     /// Mouse drag selection in screen coordinates: `(screen_row, col)`.
     pub selection_anchor: Option<(usize, u16)>,
     pub selection_head: Option<(usize, u16)>,
@@ -585,6 +591,7 @@ impl AppState {
             visible_row_blocks: Vec::new(),
             visible_row_texts: Vec::new(),
             visible_row_meta: Vec::new(),
+            visible_seam: None,
             selection_anchor: None,
             selection_head: None,
             status_notice: None,
@@ -835,7 +842,14 @@ impl AppState {
 
     pub fn push_user_turn(&mut self, prompt: String) {
         let anchor_block = self.blocks.len();
-        self.blocks.push(Block::User { text: prompt });
+        let sent_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        self.blocks.push(Block::User {
+            text: prompt,
+            sent_at,
+        });
         self.streaming = true;
         self.unseen_completion = false;
         self.title_spinner = 0;
@@ -1104,6 +1118,15 @@ impl AppState {
         };
     }
 
+    /// Scroll so `blocks[idx]` starts at the top of the viewport (e.g. held-prompt seam click).
+    pub fn scroll_to_block(&mut self, idx: usize) {
+        if let Some(&start) = self.render_cache.block_starts.get(idx) {
+            self.scroll_top = start;
+            self.scroll_mode = ScrollMode::Manual;
+            self.scroll_pin = None;
+        }
+    }
+
     pub fn jump_bottom(&mut self) {
         self.scroll_mode = ScrollMode::Bottom;
         self.scroll_top = self.last_total_lines.saturating_sub(self.last_viewport_height);
@@ -1299,7 +1322,8 @@ impl AppState {
         let Some(row) = layout.visible_rows.get(rel_row) else {
             return false;
         };
-        let inner_col = col.saturating_sub(1);
+        // Input text starts after the 2-col margin and the `❯ ` marker.
+        let inner_col = col.saturating_sub(4);
         self.cursor_byte = byte_offset_for_col(&self.input, row, inner_col);
         self.focus = FocusMode::Input;
         true
@@ -1351,9 +1375,13 @@ impl AppState {
         let end_row = r1.min(max_row);
 
         let mut out = String::new();
+        let mut emitted = false;
         for row in start_row..=end_row {
             let line = self.visible_row_texts.get(row).map(String::as_str).unwrap_or("");
             let meta = self.visible_row_meta.get(row);
+            if meta.is_some_and(|m| m.skip_copy) {
+                continue;
+            }
             let gutter = meta.map_or(0, |m| m.gutter_cols);
             let wrap_join = meta.map_or(WrapJoin::Newline, |m| m.wrap_join);
 
@@ -1369,7 +1397,7 @@ impl AppState {
                 && self
                     .visible_row_meta
                     .get(row + 1)
-                    .is_some_and(|m| m.wrap_join != WrapJoin::Newline);
+                    .is_some_and(|m| !m.skip_copy && m.wrap_join != WrapJoin::Newline);
 
             let slice = slice_by_display_cols(line, col_start, col_end);
             let piece = if next_is_soft {
@@ -1378,7 +1406,7 @@ impl AppState {
                 slice.trim_end()
             };
 
-            if row > start_row {
+            if emitted {
                 match wrap_join {
                     WrapJoin::Newline => out.push('\n'),
                     WrapJoin::Direct => {}
@@ -1386,6 +1414,7 @@ impl AppState {
                 }
             }
             out.push_str(piece);
+            emitted = true;
         }
 
         if out.is_empty() {
@@ -1802,7 +1831,10 @@ fn hydrate_message(msg: &Message, blocks: &mut Vec<Block>) {
             for b in &msg.content {
                 match b {
                     ContentBlock::Text { text } if !text.is_empty() => {
-                        blocks.push(Block::User { text: text.clone() });
+                        blocks.push(Block::User {
+                            text: text.clone(),
+                            sent_at: None,
+                        });
                     }
                     ContentBlock::ToolResult {
                         tool_use_id,
@@ -2064,7 +2096,7 @@ mod tests {
     fn reading_first_scroll_never_yanks_past_turn_start() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         // Previous turn takes 50 lines (block 0 at line 0, block 1 at line 3)
-        st.blocks.push(Block::User { text: "old".into() });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None });
         st.blocks.push(Block::Assistant { text: "old reply".into() });
         // New turn starts at block 2 (visual line 50)
         st.push_user_turn("new question".into());
@@ -2082,7 +2114,7 @@ mod tests {
     #[test]
     fn sticky_bottom_keeps_last_line_visible_when_input_grows() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "q".into() });
+        st.blocks.push(Block::User { text: "q".into(), sent_at: None });
         st.blocks.push(Block::Assistant { text: "a".into() });
         let starts = vec![0, 2];
 
@@ -2116,7 +2148,7 @@ mod tests {
     #[test]
     fn finished_anchor_turn_at_bottom_stays_pinned_when_viewport_shrinks() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "old".into() });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None });
         st.push_user_turn("q".into());
         st.apply_agent_event(AgentEvent::TextDelta("ans".into()));
         st.apply_agent_event(AgentEvent::TurnFinished);
@@ -2437,9 +2469,9 @@ mod tests {
             "│ echo done".into(),
         ];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
         ];
 
         // Full drag starting at col 0 across all 3 visual rows.
@@ -2464,8 +2496,8 @@ mod tests {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         st.visible_row_texts = vec!["hello".into(), "world".into()];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None },
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false },
         ];
         st.selection_anchor = Some((0, 0));
         st.selection_head = Some((1, 4));
@@ -2677,7 +2709,7 @@ mod tests {
         st.set_all_expanded(false);
         st.push_clear(None, true);
         assert!(matches!(&st.blocks[1], Block::Tool { input, output, .. } if input.is_empty() && output.is_empty()));
-        assert!(matches!(&st.blocks[0], Block::User { text } if text == "go"));
+        assert!(matches!(&st.blocks[0], Block::User { text, .. } if text == "go"));
 
         // A missing sidecar degrades to an inline error instead of panicking.
         st.sessions_dir = Some(tmp.path().join("gone"));
@@ -2760,14 +2792,26 @@ mod tests {
         assert_eq!(st.selected_block, Some(35));
         assert_eq!(format!("{:?}", st.blocks[35]), sel_text);
         let rows_after = draw_rows(&mut st, 60, 12);
-        assert_eq!(rows_after[1..12], rows_before[1..12], "view does not jump");
+        // Turn numbers legitimately shift once earlier turns are prepended.
+        let norm = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .map(|r| {
+                    if r.trim_start().starts_with('─') && r.contains(" turn ") {
+                        "<turn rule>".to_string()
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(norm(&rows_after[1..12]), norm(&rows_before[1..12]), "view does not jump");
 
         // Batch 2 crosses into the parent session; the chain ends there.
         st.scroll_mode = ScrollMode::AnchorTurn { anchor_block: 40 };
         let anchor_text = format!("{:?}", st.blocks[40]);
         assert_eq!(st.load_earlier_history(), 60);
         assert!(!st.blocks.iter().any(|b| matches!(b, Block::LoadEarlier { .. })));
-        assert!(matches!(&st.blocks[0], Block::User { text } if text == "p0"));
+        assert!(matches!(&st.blocks[0], Block::User { text, .. } if text == "p0"));
         assert!(matches!(&st.blocks[59], Block::Assistant { text } if text == "pa29"));
         assert!(matches!(&st.blocks[60], Block::Divider { .. }));
         let ScrollMode::AnchorTurn { anchor_block } = st.scroll_mode else { panic!() };
