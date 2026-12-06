@@ -519,16 +519,58 @@ impl Agent {
         }
     }
 
+    /// Forget the current ACP session so the next prompt opens a fresh one: `respawn` also
+    /// kills the subprocess, otherwise it is reused. No-op on other backends.
+    fn drop_acp_session(&mut self, respawn: bool) {
+        if let Backend::Acp(acp) = &mut self.backend {
+            if respawn {
+                acp.shutdown();
+            } else {
+                acp.reset_session(None);
+            }
+        }
+    }
+
     /// One tool-free-in-spirit request on the external agent session; its stream is discarded.
+    /// On ACP, a transient failure that leaves the session dead (e.g. an in-band `⚠ NOT_FOUND`)
+    /// is retried once on a fresh session reseeded from the zoe context.
     async fn acp_oneshot(&mut self, instruction: &str) -> Result<String> {
         self.seed_acp_session();
         let (sink, _) = mpsc::unbounded_channel();
         let text = match &mut self.backend {
-            Backend::Acp(acp) => acp.prompt(&self.physics, instruction, &sink).await?.text,
+            Backend::Acp(_) => self.acp_oneshot_prompt(instruction, &sink).await?,
             Backend::Claude(c) => c.prompt(&self.physics, instruction, &sink).await?.text,
             Backend::Llm(_) => anyhow::bail!("not on an external agent backend"),
         };
         Ok(text.trim().to_string())
+    }
+
+    async fn acp_oneshot_prompt(
+        &mut self,
+        instruction: &str,
+        sink: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<String> {
+        let mut retried = false;
+        loop {
+            let Backend::Acp(acp) = &mut self.backend else { unreachable!() };
+            let err = match acp.prompt(&self.physics, instruction, sink).await {
+                Ok(turn) => return Ok(turn.text),
+                Err(err) => err,
+            };
+            let needs_reset = acp_needs_session_reset(&err);
+            let retryable = !retried
+                && classify_transient_error(&err, true).is_some()
+                && (needs_reset || !acp.is_session_live());
+            if !retryable {
+                if needs_reset {
+                    acp.reset_session(None);
+                }
+                return Err(err);
+            }
+            retried = true;
+            acp.shutdown();
+            self.seed_acp_session();
+        }
     }
 
     /// Bootstrap `.zoe/brief.md` content from the current context with the active provider.
@@ -586,6 +628,10 @@ impl Agent {
             let summary = self.acp_oneshot(&instruction).await?;
             if summary.is_empty() {
                 anyhow::bail!("compaction returned no text");
+            }
+            // Defense in depth: a backend error banner must never become the compact summary.
+            if let Some(banner) = crate::acp::extract_inband_error(&summary) {
+                anyhow::bail!("compaction failed: {banner}");
             }
             self.session
                 .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
@@ -1027,12 +1073,18 @@ impl Agent {
                     return Err(err);
                 }
                 Err(err) => {
-                    let Some(kind_label) = classify_transient_error(&err, true) else {
+                    let retry_label = match classify_transient_error(&err, true) {
+                        Some(label) if attempt < MAX_HARNESS_RETRIES => Some(label),
+                        _ => None,
+                    };
+                    let Some(kind_label) = retry_label else {
+                        // Never leave the operator's next turn (or `/compact`) wedged on a
+                        // remote session the backend already reported as gone.
+                        if acp_needs_session_reset(&err) {
+                            self.drop_acp_session(attempt >= 2);
+                        }
                         return Err(err);
                     };
-                    if attempt >= MAX_HARNESS_RETRIES {
-                        return Err(err);
-                    }
                     let delay = self.retry_delay(attempt);
                     attempt += 1;
                     let notice = format_retry_notice(kind_label, attempt, delay, &err);
@@ -1046,9 +1098,9 @@ impl Agent {
                         !acp.is_session_live()
                     };
                     if needs_reset {
-                        if let Backend::Acp(acp) = &mut self.backend {
-                            acp.reset_session(None);
-                        }
+                        // First retry: fresh `session/new` on the same subprocess. Later
+                        // retries: respawn the subprocess too, in case it holds stale state.
+                        self.drop_acp_session(attempt >= 2);
                         self.seed_acp_session();
                         prompt_text = "The previous attempt was interrupted by a transient backend \
                              error. Check the current workspace state and continue completing the \
@@ -2399,6 +2451,113 @@ mod tests {
         // One-shot LLM providers refuse ACP profiles with a clear message.
         let err = build_provider(&resolved).err().unwrap();
         assert!(err.to_string().contains("ACP agent backend"), "{err}");
+    }
+
+    /// ACP agent on the mock agent with a 1ms retry base delay, plus the mock's message log.
+    async fn mock_acp_agent(dir: &std::path::Path) -> (Agent, std::path::PathBuf) {
+        let workdir = dir.join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.join("store"), false).await.unwrap();
+        let session = Session::create(&dir.join("sessions"), &workdir, "m").unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_agent(dir);
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = Agent::new_from_resolved(workdir, &resolved, session, physics).unwrap();
+        agent.set_retry_base_delay(std::time::Duration::from_millis(1));
+        (agent, log)
+    }
+
+    fn acp_session_live(agent: &mut Agent) -> bool {
+        let Backend::Acp(acp) = &mut agent.backend else { panic!("not ACP") };
+        acp.is_session_live()
+    }
+
+    fn acp_method_count(log: &std::path::Path, method: &str) -> usize {
+        crate::acp::tests::logged(log).iter().filter(|m| m["method"] == method).count()
+    }
+
+    fn session_file(agent: &Agent) -> String {
+        std::fs::read_to_string(agent.session().path()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn acp_inband_not_found_resets_session_and_retries_without_persisting_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, log) = mock_acp_agent(dir.path()).await;
+        run_turn(&mut agent, "hello").await;
+        // The server evicts s1 after this turn; the next prompt on it gets the in-band banner.
+        run_turn(&mut agent, "POISON the session").await;
+
+        let events = run_turn(&mut agent, "next step").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("retry 1/") && n.contains("NOT_FOUND"))),
+            "{events:?}"
+        );
+
+        let prompts: Vec<Value> = crate::acp::tests::logged(&log)
+            .into_iter()
+            .filter(|m| m["method"] == "session/prompt")
+            .collect();
+        let last = prompts.last().unwrap();
+        assert_eq!(last["params"]["sessionId"], "s2", "retry runs on a fresh session");
+        let seeded = last["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(seeded.contains("User: next step"), "fresh session is seeded with zoe context: {seeded}");
+        assert_eq!(acp_method_count(&log, "initialize"), 1, "first retry reuses the subprocess");
+
+        let ctx = agent.session().context_messages();
+        assert_eq!(ctx.last().unwrap().text_summary(), "Hello\nworld");
+        let file = session_file(&agent);
+        assert!(!file.contains("NOT_FOUND") && !file.contains('\u{26a0}'), "{file}");
+    }
+
+    #[tokio::test]
+    async fn acp_exhausted_not_found_retries_clear_the_dead_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, log) = mock_acp_agent(dir.path()).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = agent.send_turn("ALWAYS404 go", tx).await.unwrap_err();
+        assert!(format!("{err:#}").contains("NOT_FOUND (code 404)"), "{err:#}");
+
+        let mut notices = 0;
+        while let Ok(ev) = rx.try_recv() {
+            notices += matches!(ev, AgentEvent::Notice(_)) as usize;
+        }
+        assert_eq!(notices, MAX_HARNESS_RETRIES);
+        assert_eq!(acp_method_count(&log, "session/prompt"), MAX_HARNESS_RETRIES + 1);
+        // Retry 1 reuses the subprocess; retries 2 and 3 respawn it.
+        assert_eq!(acp_method_count(&log, "initialize"), 3);
+        assert!(!acp_session_live(&mut agent), "the broken session_id must not survive");
+        assert!(!session_file(&agent).contains("NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn acp_compact_recovers_from_inband_not_found_on_a_fresh_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, log) = mock_acp_agent(dir.path()).await;
+        run_turn(&mut agent, "hello").await;
+        run_turn(&mut agent, "POISON the session").await;
+
+        let summary = agent.compact_context(None).await.unwrap();
+        assert_eq!(summary, "Hello world");
+        assert_eq!(acp_method_count(&log, "initialize"), 2, "oneshot retry respawns the agent");
+        let prompts: Vec<Value> = crate::acp::tests::logged(&log)
+            .into_iter()
+            .filter(|m| m["method"] == "session/prompt")
+            .collect();
+        let retry = prompts.last().unwrap()["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(retry.contains("User: POISON the session"), "retry is reseeded: {retry}");
+        assert!(!session_file(&agent).contains("NOT_FOUND"));
+
+        // A backend that keeps failing never yields a banner as the compact boundary, and
+        // the dead session is dropped so the next turn starts clean.
+        let before = agent.session().context_messages().len();
+        let err = agent.compact_context(Some("ALWAYS404")).await.unwrap_err();
+        assert!(format!("{err:#}").contains("NOT_FOUND"), "{err:#}");
+        assert_eq!(agent.session().context_messages().len(), before);
+        assert!(!session_file(&agent).contains("NOT_FOUND"));
+        assert!(!acp_session_live(&mut agent));
+        let events = run_turn(&mut agent, "after").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
     }
 
     #[test]

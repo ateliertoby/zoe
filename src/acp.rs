@@ -341,6 +341,81 @@ pub fn server_request_reply(msg: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } })
 }
 
+/// Longest reply still treated as a bare banner (Case A of [`extract_inband_error`]).
+const INBAND_BANNER_MAX_BYTES: usize = 1024;
+
+/// Lower-cased backend / gRPC failure indicators recognised inside a bare `⚠ ...` banner
+/// (strict `⚠ UPPER_CODE (code N): ...` banners are matched separately by [`is_grpc_banner`]).
+const INBAND_ERROR_INDICATORS: &[&str] = &[
+    "not_found",
+    "requested entity was not found",
+    "code 404",
+    "code 500",
+    "code 502",
+    "code 503",
+    "code 504",
+    "code 429",
+    "internal error",
+    "internal server error",
+    "resource_exhausted",
+    "deadline_exceeded",
+    "session not found",
+    "unknown session",
+    "overloaded",
+    "rate limit",
+    "too many requests",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+];
+
+/// `line` without its leading `⚠ ` / `⚠️ ` warning marker, if it has one.
+fn strip_warning_marker(line: &str) -> Option<&str> {
+    line.strip_prefix("⚠\u{fe0f} ").or_else(|| line.strip_prefix("⚠ "))
+}
+
+/// Strict gRPC-style banner: `⚠ <UPPER_CODE> (code <digits>): <message>`.
+fn is_grpc_banner(line: &str) -> bool {
+    let Some(rest) = strip_warning_marker(line) else {
+        return false;
+    };
+    let Some((status, rest)) = rest.split_once(" (code ") else {
+        return false;
+    };
+    let status_ok = status.starts_with(|c: char| c.is_ascii_uppercase())
+        && status.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+    let Some((digits, _message)) = rest.split_once("):") else {
+        return false;
+    };
+    status_ok && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Detect an `agy` / ACP backend failure reported in-band as assistant text (the agent streams
+/// a `⚠ NOT_FOUND (code 404): ...` banner and then ends the turn with `end_turn` instead of a
+/// JSON-RPC error). Returns the banner to surface as the turn's error.
+///
+/// Matches either a reply that *is* a short `⚠ ...` banner naming a known backend failure, or
+/// a reply whose final line is a strict `⚠ CODE (code N): ...` banner outside a code fence.
+/// Prose that merely discusses such an error is left alone.
+pub(crate) fn extract_inband_error(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    // Case A: the whole reply is a compact warning banner naming a backend failure.
+    if strip_warning_marker(trimmed).is_some() && trimmed.len() <= INBAND_BANNER_MAX_BYTES {
+        let lower = trimmed.to_lowercase();
+        if INBAND_ERROR_INDICATORS.iter().any(|p| lower.contains(p)) {
+            return Some(trimmed.to_string());
+        }
+    }
+    // Case B: partial output followed by a final strict gRPC banner line.
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    let last = lines.pop()?.trim();
+    if !is_grpc_banner(last) {
+        return None;
+    }
+    let open_fences = lines.iter().filter(|l| l.trim_start().starts_with("```")).count();
+    (open_fences % 2 == 0).then(|| last.to_string())
+}
+
 /// Join harness instructions, a one-shot context handoff, and the user's text.
 pub(crate) fn compose_prompt(instructions: Option<&str>, handoff: Option<&str>, text: &str) -> String {
     [instructions, handoff]
@@ -564,6 +639,12 @@ impl AcpClient {
             return Err(TurnCancelled::with_partial(turn.text).into());
         }
         let result = res.map_err(|e| self.annotate("session/prompt", e))?;
+        // `agy` reports some backend failures (e.g. an evicted remote session) as a `⚠ ...`
+        // text banner plus `end_turn`; surface them as errors so callers retry / reset the
+        // session instead of persisting the banner as the assistant's reply.
+        if let Some(banner) = extract_inband_error(&turn.text) {
+            return Err(anyhow!("ACP agent reported a backend error: {banner}"));
+        }
         turn.stop_reason = result["stopReason"].as_str().map(str::to_string);
         if let Some(u) = result.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
@@ -863,6 +944,9 @@ def update(sid, u):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
 sessions = 0
 turns = 0
+# Sessions evicted server-side: further prompts on them get agy's in-band 404 banner.
+dead = set()
+BANNER = "\u26a0 NOT_FOUND (code 404): Requested entity was not found."
 while True:
     msg = recv()
     m, i, p = msg.get("method"), msg.get("id"), msg.get("params", {})
@@ -898,6 +982,15 @@ while True:
                     send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": "cancelled"}})
                     break
             continue
+        if sid in dead or "ALWAYS404" in text:
+            # agy streams the failure as plain text and still ends the turn normally.
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Partial.\n\n"}})
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": BANNER}})
+            send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": "end_turn"}})
+            continue
+        if text.startswith("POISON"):
+            # Only a bare (non-seeded) prompt poisons, so reseeded sessions stay healthy.
+            dead.add(sid)
         turns += 1
         open("acp_out.txt", "w").write("turn %d\n" % turns)
         update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})
@@ -974,6 +1067,57 @@ pub(crate) mod tests {
         let unknown = server_request_reply(&json!({"id": 3, "method": "terminal/create"}));
         assert_eq!(unknown["error"]["code"], -32601);
         assert_eq!(unknown["id"], 3);
+    }
+
+    #[test]
+    fn inband_error_banners_are_detected_but_prose_is_not() {
+        const BANNER: &str = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
+        // Standalone banners (both marker variants, surrounding whitespace).
+        assert_eq!(extract_inband_error(BANNER).as_deref(), Some(BANNER));
+        assert_eq!(extract_inband_error(&format!("\n  {BANNER}\n")).as_deref(), Some(BANNER));
+        let unavailable = "⚠️ UNAVAILABLE (code 503): Service unavailable";
+        assert_eq!(extract_inband_error(unavailable).as_deref(), Some(unavailable));
+        // Case A: loose banners naming a known backend failure.
+        assert!(extract_inband_error("⚠ Session not found").is_some());
+        assert!(extract_inband_error("⚠️ The model is overloaded, try again later.").is_some());
+        assert!(extract_inband_error("⚠ RESOURCE_EXHAUSTED: rate limit hit").is_some());
+
+        // Case B: partial output whose final line is the banner.
+        let partial = format!("I started looking at src/main.rs and\n\n{BANNER}\n");
+        assert_eq!(extract_inband_error(&partial).as_deref(), Some(BANNER));
+        let after_fence = format!("Here:\n```\nlet x = 1;\n```\n{BANNER}");
+        assert_eq!(extract_inband_error(&after_fence).as_deref(), Some(BANNER));
+
+        // Prose discussing the error is not an error.
+        assert_eq!(
+            extract_inband_error(&format!(
+                "When agy prints `{BANNER}` mid-turn, zoe used to persist it. {BANNER} is \
+                 the banner we now detect.\n\nThe fix lives in acp.rs."
+            )),
+            None
+        );
+        assert_eq!(
+            extract_inband_error(&format!("The error looks like this:\n\n```\n{BANNER}\n```\n")),
+            None
+        );
+        assert_eq!(
+            extract_inband_error(&format!("The error looks like this:\n\n```text\n{BANNER}")),
+            None,
+            "an unterminated fence still counts as code"
+        );
+        assert_eq!(extract_inband_error(&format!("{BANNER} Here is a long explanation.\n\n{}", "x".repeat(2000))), None);
+        assert_eq!(extract_inband_error(&format!("> {BANNER}")), None);
+
+        // Ordinary warnings are not errors.
+        assert_eq!(extract_inband_error("⚠ Be careful when editing this file."), None);
+        assert_eq!(extract_inband_error("⚠️ This changes internal APIs; double-check callers."), None);
+        assert_eq!(extract_inband_error("⚠ Feature unavailable in this mode."), None);
+        assert_eq!(extract_inband_error("Done.\n\n⚠ Be careful when editing this file."), None);
+        assert_eq!(extract_inband_error("Done.\n\n⚠ Note (code 404): lowercase status"), None);
+        assert_eq!(extract_inband_error("Done.\n⚠ NOT_FOUND (code abc): nope"), None);
+        assert_eq!(extract_inband_error("NOT_FOUND (code 404): Requested entity was not found."), None);
+        assert_eq!(extract_inband_error(""), None);
+        assert_eq!(extract_inband_error("Hello world"), None);
     }
 
     #[test]
