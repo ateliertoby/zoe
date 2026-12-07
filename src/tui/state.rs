@@ -234,6 +234,12 @@ pub fn help_text() -> String {
         };
         out.push_str(&format!("\n  {usage:<27} {}", c.description));
     }
+    for (usage, description) in [
+        ("! <cmd>", "run a shell command outside the sandbox (not shared with the AI)"),
+        ("!", "open an interactive shell outside the sandbox"),
+    ] {
+        out.push_str(&format!("\n  {usage:<27} {description}"));
+    }
     out
 }
 
@@ -567,6 +573,9 @@ pub struct RowCopyMeta {
     pub copy_payload: Option<String>,
     /// Decorative row (turn rule, dashed stub, held-prompt seam) excluded from drag-copy.
     pub skip_copy: bool,
+    /// Inclusive display columns of a shell code block's `[run]` button, which prefills the
+    /// input with `! <copy_payload>`.
+    pub run_col_range: Option<(u16, u16)>,
 }
 
 /// `/ps` overlay: running subprocesses, with an optional live log tail of the selection.
@@ -734,6 +743,9 @@ pub struct AppState {
     pub procs_popup_rect: Option<(u16, u16, u16, u16)>,
     /// `/ps` kill to perform (off the event loop) on the next scan.
     pub pending_kill: Option<u32>,
+    /// Operator shell escape (`! <cmd>`, empty = interactive) for the event loop to run
+    /// outside the sandbox. Only ever set from an Enter key press.
+    pub pending_shell_cmd: Option<String>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
     /// or while background subprocesses run (quarter circle, every second tick).
     pub title_spinner: usize,
@@ -831,6 +843,7 @@ impl AppState {
             procs_list_rect: None,
             procs_popup_rect: None,
             pending_kill: None,
+            pending_shell_cmd: None,
             title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
@@ -1526,6 +1539,16 @@ impl AppState {
         self.input = text.to_string();
         self.cursor_byte = self.input.len();
         self.input_edited();
+    }
+
+    /// Replace the input with `text` for the operator to review, focused with the cursor at
+    /// the end. Sanitized like a paste: control characters are invisible in the input box, so
+    /// they must not survive into something the operator approves by sight.
+    pub fn prefill_input(&mut self, text: String) {
+        self.take_input();
+        self.paste_text(&text);
+        self.clear_selection();
+        self.focus = FocusMode::Input;
     }
 
     /// Inline slash palette for the current input: commands, `/model ` targets, or
@@ -2550,6 +2573,29 @@ mod tests {
         }
         let requires: Vec<_> = SLASH_COMMANDS.iter().filter(|c| c.requires_arg).map(|c| c.name).collect();
         assert_eq!(requires, ["/effort", "/allow", "/mv", "/cd"]);
+        assert!(help.contains("! <cmd>") && help.contains("outside the sandbox"));
+    }
+
+    #[test]
+    fn prefill_input_replaces_draft_and_clears_transient_state() {
+        let mut s = st();
+        s.set_input("/mo");
+        s.cursor_byte = 1;
+        s.slash_menu_selected = 2;
+        s.slash_menu_dismissed = true;
+        s.input_scroll_row = 3;
+        s.selection_anchor = Some((1, 1));
+        s.selection_head = Some((1, 1));
+        s.focus = FocusMode::Browse;
+
+        s.prefill_input("! echo 你好\r\n\x1b\x08ls".into());
+        assert_eq!(s.input, "! echo 你好\nls");
+        assert_eq!(s.cursor_byte, s.input.len());
+        assert_eq!(s.focus, FocusMode::Input);
+        assert_eq!((s.slash_menu_selected, s.slash_menu_dismissed), (0, false));
+        assert_eq!(s.input_scroll_row, 0);
+        assert_eq!((s.selection_anchor, s.selection_head), (None, None));
+        assert_eq!(s.pending_shell_cmd, None, "never auto-executes");
     }
 
     #[test]
@@ -3482,9 +3528,9 @@ mod tests {
             "│ echo done".into(),
         ];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false, run_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
         ];
 
         // Full drag starting at col 0 across all 3 visual rows.
@@ -3509,8 +3555,8 @@ mod tests {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         st.visible_row_texts = vec!["hello".into(), "world".into()];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false },
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false, run_col_range: None },
         ];
         st.selection_anchor = Some((0, 0));
         st.selection_head = Some((1, 4));

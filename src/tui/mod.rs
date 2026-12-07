@@ -34,8 +34,12 @@ use state::{
     AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
     Overlay, ProcsModal, RewindModal, SlashModelOption,
 };
-use std::io;
+use std::fs::File;
+use std::io::{self, BufRead, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -718,6 +722,13 @@ struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
+        let guard = Self;
+        guard.resume()?;
+        Ok(guard)
+    }
+
+    /// Take over the terminal for the TUI (initially, or again after `suspend`).
+    fn resume(&self) -> Result<()> {
         enable_raw_mode()?;
         execute!(
             io::stdout(),
@@ -732,15 +743,14 @@ impl TerminalGuard {
             io::stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
-        Ok(Self)
+        Ok(())
     }
-}
 
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
+    /// Hand a clean main-screen terminal back (on exit, or to an operator shell).
+    fn suspend(&self) {
         let mut out = io::stdout();
         let _ = execute!(out, PopKeyboardEnhancementFlags);
-        let _ = io::Write::write_all(&mut out, OscProgressState::Clear.sequence());
+        let _ = out.write_all(OscProgressState::Clear.sequence());
         let _ = disable_raw_mode();
         let _ = execute!(
             out,
@@ -748,9 +758,197 @@ impl Drop for TerminalGuard {
             DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
-            LeaveAlternateScreen
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
         );
+        let _ = out.flush();
     }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.suspend();
+    }
+}
+
+/// Make `pgid` the terminal's foreground process group. Async-signal-safe. SIGTTOU is blocked
+/// meanwhile, since the caller is typically still (or again) a background group.
+fn set_foreground_pgrp(fd: RawFd, pgid: libc::pid_t) {
+    // SAFETY: plain libc calls on local, initialized data.
+    unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+        libc::tcsetpgrp(fd, pgid);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+}
+
+fn tty_modes(fd: RawFd) -> Option<libc::termios> {
+    // SAFETY: `tcgetattr` fills the plain C struct.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+    }
+}
+
+fn set_tty_modes(fd: RawFd, modes: &libc::termios) {
+    // SAFETY: `modes` came from `tcgetattr`.
+    unsafe {
+        libc::tcsetattr(fd, libc::TCSADRAIN, modes);
+    }
+}
+
+/// Run `cmd` as a foreground job of `tty` in its own process group.
+///
+/// zoe's agent subprocesses share zoe's process group, so running the shell there would let
+/// Ctrl+C in the shell SIGINT zoe and all of them.
+fn run_foreground(cmd: &mut std::process::Command, tty: Option<&File>) -> io::Result<ExitStatus> {
+    let Some(tty) = tty else {
+        return cmd.status();
+    };
+    let fd = tty.as_raw_fd();
+    let modes = tty_modes(fd);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.process_group(0).pre_exec(move || {
+            set_foreground_pgrp(fd, libc::getpid());
+            Ok(())
+        });
+    }
+    let res = cmd.spawn().and_then(|child| {
+        let pid = child.id() as libc::pid_t;
+        loop {
+            let mut status = 0;
+            // SAFETY: waits on our own direct, not yet reaped child.
+            if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } == -1 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if !libc::WIFSTOPPED(status) {
+                return Ok(ExitStatus::from_raw(status));
+            }
+            // There is no `fg` to come back from Ctrl+Z, so keep the job running.
+            set_foreground_pgrp(fd, pid);
+            // SAFETY: signals the process group created above.
+            unsafe {
+                libc::killpg(pid, libc::SIGCONT);
+            }
+        }
+    });
+    // Also when spawn failed: the child may have claimed the terminal before a failed exec.
+    // A killed program can leave raw/no-echo modes behind.
+    // SAFETY: trivial libc call.
+    set_foreground_pgrp(fd, unsafe { libc::getpgrp() });
+    if let Some(modes) = modes {
+        set_tty_modes(fd, &modes);
+    }
+    res
+}
+
+/// Block until the operator presses Enter. Ctrl+C is disabled meanwhile because it would
+/// SIGINT zoe's whole process group.
+fn wait_for_enter(tty: Option<&File>) {
+    let mut line = Vec::new();
+    let Some(tty) = tty else {
+        let _ = io::stdin().lock().read_until(b'\n', &mut line);
+        return;
+    };
+    let fd = tty.as_raw_fd();
+    let modes = tty_modes(fd);
+    if let Some(mut m) = modes {
+        m.c_lflag &= !libc::ISIG;
+        set_tty_modes(fd, &m);
+    }
+    let _ = io::BufReader::new(tty).read_until(b'\n', &mut line);
+    if let Some(m) = modes {
+        set_tty_modes(fd, &m);
+    }
+}
+
+fn describe_exit(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit {code}"),
+        (None, Some(sig)) => format!("killed by signal {sig}"),
+        (None, None) => status.to_string(),
+    }
+}
+
+/// First line of `cmd`, with `…` if anything was cut.
+fn shell_cmd_preview(cmd: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let first = cmd.lines().next().unwrap_or("");
+    let mut out: String = first.chars().take(MAX_CHARS).collect();
+    if out.len() < cmd.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Operator shell escape: hand the terminal to the operator's `$SHELL`, outside the sandbox
+/// and network guard, until it exits. The result is shown locally and never reaches the
+/// `Session`. The caller must have dropped its `EventStream`.
+fn run_operator_shell<B: ratatui::backend::Backend>(
+    guard: &TerminalGuard,
+    terminal: &mut Terminal<B>,
+    state: &mut AppState,
+    shell_cmd: &str,
+    workdir: &Path,
+) -> Result<()> {
+    guard.suspend();
+
+    let tty = File::options().read(true).write(true).open("/dev/tty").ok();
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    let interactive = shell_cmd.is_empty();
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.current_dir(workdir);
+    let mut out = io::stdout();
+    if interactive {
+        let _ = write!(out, "\n\x1b[2m[zoe shell — type 'exit' or Ctrl-D to return]\x1b[0m\n");
+    } else {
+        cmd.arg("-c").arg(shell_cmd);
+        let _ = write!(out, "\n\x1b[2m$ \x1b[0m{shell_cmd}\n");
+    }
+    let _ = out.flush();
+
+    let res = run_foreground(&mut cmd, tty.as_ref());
+    if let (false, Ok(status)) = (interactive, &res) {
+        let _ = write!(
+            out,
+            "\n\x1b[2m[{} — press Enter to return to zoe]\x1b[0m",
+            describe_exit(*status)
+        );
+        let _ = out.flush();
+        wait_for_enter(tty.as_ref());
+    }
+
+    guard.resume()?;
+    terminal.clear()?;
+
+    match res {
+        Ok(_) if interactive => {
+            state.push_notice("returned from shell", false);
+            state.set_status_notice("returned from shell");
+        }
+        Ok(status) => {
+            let desc = describe_exit(status);
+            state.push_notice(
+                format!("$ {}  ({desc})", shell_cmd_preview(shell_cmd)),
+                !status.success(),
+            );
+            state.set_status_notice(format!("shell command: {desc}"));
+        }
+        Err(e) => state.push_notice(format!("[shell error] {e}"), true),
+    }
+    Ok(())
 }
 
 pub async fn run_tui(
@@ -1332,12 +1530,13 @@ pub async fn run_tui(
         }
     });
 
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut term_events = EventStream::new();
+    // `None` only while an operator shell owns the terminal.
+    let mut term_events = Some(EventStream::new());
     let mut all_expanded = false;
     let mut last_title = String::new();
     let mut last_osc = OscProgressState::Clear;
@@ -1421,12 +1620,22 @@ pub async fn run_tui(
                 );
                 dirty = true;
             }
-            maybe_tev = term_events.next(), if term_open => {
+            maybe_tev = async { term_events.as_mut().expect("guarded by is_some").next().await }, if term_open && term_events.is_some() => {
                 match maybe_tev {
                     Some(Ok(ev)) => {
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                         if std::mem::take(&mut state.procs_rescan) {
                             proc_poll.reset_immediately();
+                        }
+                        if let Some(shell_cmd) = state.pending_shell_cmd.take() {
+                            // Stop polling the terminal so no keystrokes are stolen from the shell.
+                            drop(term_events.take());
+                            run_operator_shell(&guard, &mut terminal, &mut state, &shell_cmd, &live_workdir)?;
+                            // The handoff reset the title and progress: force a re-sync.
+                            last_title.clear();
+                            last_osc = OscProgressState::Clear;
+                            term_events = Some(EventStream::new());
+                            dirty = true;
                         }
                     }
                     Some(Err(_)) => {}
@@ -1467,7 +1676,7 @@ pub async fn run_tui(
 
     drop(cmd_tx);
     let _ = worker_handle.await;
-    drop(_guard);
+    drop(guard);
 
     Ok(state.reload_exit.take().unwrap_or(TuiExit::Quit))
 }
@@ -1986,6 +2195,20 @@ fn handle_term_event(
                     } else if let Some(payload) = state
                         .visible_row_meta
                         .get(anchor_row)
+                        .filter(|m| {
+                            m.run_col_range
+                                .is_some_and(|(c0, c1)| (c0..=c1).contains(&anchor_col))
+                        })
+                        .and_then(|m| m.copy_payload.clone())
+                    {
+                        // `[run]` only prefills; the operator reviews and presses Enter.
+                        state.prefill_input(format!("! {}", payload.trim()));
+                        state.set_status_notice(
+                            "prefilled ! command — review and press Enter to run",
+                        );
+                    } else if let Some(payload) = state
+                        .visible_row_meta
+                        .get(anchor_row)
                         .and_then(|m| m.copy_payload.clone())
                     {
                         // Single click on a code block header or prompt `[copy]` copies verbatim.
@@ -2330,6 +2553,9 @@ fn handle_key(
                 }
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
+                    _ if trimmed.starts_with('!') => {
+                        state.pending_shell_cmd = Some(trimmed[1..].trim().to_string());
+                    }
                     "/help" => state.push_notice(state::help_text(), false),
                     _ if slash_arg(trimmed, "/mv").is_some()
                         || slash_arg(trimmed, "/cd").is_some() =>
@@ -2654,6 +2880,62 @@ mod tests {
         assert!(watch.has_changed(), "replaced binary should trigger");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_escape_queues_only_while_idle_and_never_reaches_the_worker() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let enter = |st: &mut super::AppState, input: &str| {
+            st.set_input(input);
+            let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            super::handle_key(st, key, &cmd_tx, &cancel_tx, &mut false);
+            st.pending_shell_cmd.take()
+        };
+        assert_eq!(enter(&mut st, " ! "), Some(String::new()));
+        assert_eq!(enter(&mut st, "!ls"), Some("ls".into()));
+        assert_eq!(enter(&mut st, "! a \\\n  b\nc"), Some("a \\\n  b\nc".into()));
+        assert!(st.blocks.is_empty());
+        st.streaming = true;
+        assert_eq!(enter(&mut st, "! ls"), None);
+        assert_eq!(st.input, "! ls");
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clicking_run_prefills_input_without_executing() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        st.visible_row_texts = vec!["┌─ sh  [copy]  [run]".into()];
+        st.visible_row_meta = vec![super::state::RowCopyMeta {
+            copy_payload: Some("ls\npwd\n".into()),
+            run_col_range: Some((15, 19)),
+            ..Default::default()
+        }];
+        for column in [15, 19] {
+            st.set_input("draft");
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                let ev = MouseEvent { kind, column, row: 0, modifiers: KeyModifiers::NONE };
+                super::handle_term_event(&mut st, Event::Mouse(ev), &cmd_tx, &cancel_tx, &mut false);
+            }
+            assert_eq!(st.input, "! ls\npwd");
+            assert_eq!(st.pending_shell_cmd, None);
+        }
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn shell_cmd_preview_truncates_to_one_line() {
+        assert_eq!(super::shell_cmd_preview("ls -la"), "ls -la");
+        assert_eq!(super::shell_cmd_preview("ls\npwd"), "ls…");
+        assert_eq!(super::shell_cmd_preview(&"x".repeat(81)), format!("{}…", "x".repeat(80)));
     }
 
     #[test]

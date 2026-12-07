@@ -124,6 +124,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         wrap_join,
                         copy_payload: None,
                         skip_copy: false,
+                        run_col_range: None,
                     },
                 });
             }
@@ -148,6 +149,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         wrap_join,
                         copy_payload: None,
                         skip_copy: false,
+                        run_col_range: None,
                     },
                 });
             }
@@ -189,6 +191,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         wrap_join,
                         copy_payload: None,
                         skip_copy: false,
+                        run_col_range: None,
                     },
                 });
             }
@@ -206,6 +209,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                     wrap_join,
                     copy_payload: None,
                     skip_copy: false,
+                    run_col_range: None,
                 },
             });
         }
@@ -237,6 +241,13 @@ fn is_fence_close(trimmed: &str, fence_ch: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
+/// Fence languages whose blocks get a one-click `[run]` prefill.
+fn is_shell_lang(lang: &str) -> bool {
+    ["bash", "sh", "zsh", "shell", "console"]
+        .iter()
+        .any(|l| lang.eq_ignore_ascii_case(l))
+}
+
 fn render_code_block(
     code_lines: &[&str],
     lang: &str,
@@ -252,6 +263,7 @@ fn render_code_block(
 
     if !lang.is_empty() || raw_payload.is_some() {
         let mut hdr = vec![Span::styled("┌─ ", border)];
+        let mut run_col_range = None;
         if !lang.is_empty() {
             hdr.push(Span::styled(lang.to_string(), Style::default().fg(Color::Cyan)));
             if raw_payload.is_some() {
@@ -265,6 +277,18 @@ fn render_code_block(
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::DIM),
             ));
+            if is_shell_lang(lang) {
+                const RUN: &str = "[run]";
+                hdr.push(Span::raw("  "));
+                let start: usize = hdr.iter().map(|s| s.content.width()).sum();
+                run_col_range = Some((start as u16, (start + RUN.width() - 1) as u16));
+                hdr.push(Span::styled(
+                    RUN,
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::DIM),
+                ));
+            }
         }
         out.push(MarkdownLine {
             line: Line::from(hdr),
@@ -273,6 +297,7 @@ fn render_code_block(
                 wrap_join: WrapJoin::Newline,
                 copy_payload: raw_payload,
                 skip_copy: false,
+                run_col_range,
             },
         });
     }
@@ -288,6 +313,7 @@ fn render_code_block(
                     wrap_join: WrapJoin::Newline,
                     copy_payload: None,
                     skip_copy: false,
+                    run_col_range: None,
                 },
             });
             continue;
@@ -307,6 +333,7 @@ fn render_code_block(
                     },
                     copy_payload: None,
                     skip_copy: false,
+                    run_col_range: None,
                 },
             });
         }
@@ -1268,6 +1295,26 @@ let x = 1;
         // Second logical code line starts a new line.
         assert_eq!(lines[3].meta.gutter_cols, 2);
         assert_eq!(lines[3].meta.wrap_join, WrapJoin::Newline);
+    }
+
+    #[test]
+    fn shell_code_blocks_offer_run_with_exact_columns() {
+        for lang in ["bash", "sh", "zsh", "shell", "console", "BASH"] {
+            let lines = render_markdown_with_meta(&format!("```{lang}\nls -la\n```"), 60);
+            let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(hdr, format!("┌─ {lang}  [copy]  [run]"));
+            let start = hdr[..hdr.find("[run]").unwrap()].width() as u16;
+            assert_eq!(lines[0].meta.run_col_range, Some((start, start + 4)), "{lang}");
+            assert_eq!(lines[0].meta.copy_payload.as_deref(), Some("ls -la"));
+            assert!(lines[1..].iter().all(|l| l.meta.run_col_range.is_none()));
+        }
+        // Non-shell languages, untagged fences, and empty shell blocks have nothing to run.
+        for md in ["```rust\nx\n```", "```python\nx\n```", "```\nx\n```", "```bash\n```"] {
+            for l in render_markdown_with_meta(md, 60) {
+                assert_eq!(l.meta.run_col_range, None, "{md}");
+                assert!(l.line.spans.iter().all(|s| s.content != "[run]"), "{md}");
+            }
+        }
     }
 
     #[test]

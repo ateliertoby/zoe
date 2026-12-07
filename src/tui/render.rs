@@ -420,6 +420,14 @@ fn deco_line(line: Line<'static>) -> CachedLine {
     }
 }
 
+/// Move a row's `[run]` hit range right along with its text.
+fn shift_run_cols(meta: &mut RowCopyMeta, cols: u16) {
+    if let Some((c0, c1)) = &mut meta.run_col_range {
+        *c0 += cols;
+        *c1 += cols;
+    }
+}
+
 /// Prepend `cols` spaces to every line and widen its copy gutter to match.
 fn indent_lines(lines: &mut [CachedLine], cols: usize) {
     if cols == 0 {
@@ -428,6 +436,7 @@ fn indent_lines(lines: &mut [CachedLine], cols: usize) {
     for cl in lines {
         cl.line.spans.insert(0, margin_span(cols));
         cl.meta.gutter_cols += cols;
+        shift_run_cols(&mut cl.meta, cols as u16);
     }
 }
 
@@ -995,7 +1004,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 
     let mut visible_lines: Vec<Line> = Vec::with_capacity(rows.len());
-    for (screen_idx, (line, clickable_block, meta)) in rows.into_iter().enumerate() {
+    for (screen_idx, (line, clickable_block, mut meta)) in rows.into_iter().enumerate() {
         let screen_y = area.y as usize + screen_idx;
         if let Some(slot) = state.visible_row_texts.get_mut(screen_y) {
             *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -1004,6 +1013,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
             *slot = clickable_block;
         }
         if let Some(slot) = state.visible_row_meta.get_mut(screen_y) {
+            shift_run_cols(&mut meta, area.x);
             *slot = meta;
         }
         visible_lines.push(line);
@@ -1979,6 +1989,26 @@ mod tests {
         st.selected_block = Some(1);
         let buf = draw_once(&mut st, 50, 20);
         assert!(buf[(4u16, y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn run_button_columns_match_the_screen() {
+        use crate::agent::AgentEvent;
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("q".into());
+        st.apply_agent_event(AgentEvent::TextDelta("hi\n\n```bash\nls\n```\n".into()));
+        st.apply_agent_event(AgentEvent::TurnFinished);
+        // The second frame is served from the render cache: the shift must not accumulate.
+        for _ in 0..2 {
+            let buf = draw_once(&mut st, 50, 30);
+            let row = row_of(&st, |r| r.contains("[run]"));
+            let (c0, c1) = st.visible_row_meta[row].run_col_range.expect("run range");
+            let on_screen: String =
+                (c0..=c1).map(|x| buf[(x, row as u16)].symbol().to_string()).collect();
+            assert_eq!(on_screen, "[run]");
+            let text = &st.visible_row_texts[row];
+            assert_eq!(c0 as usize, text[..text.find("[run]").unwrap()].width());
+        }
     }
 
     #[test]
