@@ -961,61 +961,169 @@ fn carry_start<T>(cur: &[(char, T)], next: char) -> Option<usize> {
     (k >= 1).then_some(k)
 }
 
+/// Opening punctuation that should not be left orphaned at the end of a wrapped visual line
+/// (CJK `no_line_end` rule).
+pub(super) fn is_no_line_end(ch: char) -> bool {
+    matches!(ch, '（' | '「' | '『' | '【' | '《' | '(')
+}
+
+/// Wide CJK ideographs, kana, hangul, CJK symbols and fullwidth forms: a line may break
+/// before or after any of them without a separating space.
+pub(super) fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+            | 0x2E80..=0x2FDF // CJK radicals, Kangxi radicals
+            | 0x3000..=0x303F // CJK symbols and punctuation
+            | 0x3040..=0x30FF // Hiragana, Katakana
+            | 0x3100..=0x31FF // Bopomofo, Hangul compatibility Jamo, Katakana ext.
+            | 0x3200..=0x4DBF // Enclosed CJK, compatibility, CJK ext. A
+            | 0x4E00..=0x9FFF // CJK unified ideographs
+            | 0xA960..=0xA97F // Hangul Jamo ext. A
+            | 0xAC00..=0xD7FF // Hangul syllables, Jamo ext. B
+            | 0xF900..=0xFAFF // CJK compatibility ideographs
+            | 0xFE30..=0xFE4F // CJK compatibility forms
+            | 0xFF00..=0xFFEF // Halfwidth and fullwidth forms
+            | 0x20000..=0x3FFFF // CJK ext. B and beyond
+    )
+}
+
+/// Whether a line may break between `a` and `b` (`prev` is the char before `a` on the same
+/// row, if any).
+fn is_break_between(prev: Option<char>, a: char, b: char) -> bool {
+    if b == ' ' || is_no_line_start(b) || is_no_line_end(a) {
+        return false;
+    }
+    if a == ' ' || is_cjk_breakable(a) || is_cjk_breakable(b) {
+        return true;
+    }
+    // Soft break after `/` or `-` inside a path or flag (`src/|tui/`, `--force-|with`),
+    // but never inside a run like `://` or `--`.
+    matches!(a, '/' | '-')
+        && !matches!(b, '/' | '-')
+        && prev.is_some_and(|p| !matches!(p, ' ' | '/' | '-'))
+}
+
+/// One wrapped visual row: unit range `start..end` plus how it joins the previous row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WrapRow {
+    pub start: usize,
+    pub end: usize,
+    pub join: WrapJoin,
+}
+
+/// Greedy word-aware wrap over `(char, display_width)` units (a grapheme is represented by
+/// its first char). Rows never exceed their width unless a single unit is wider than it.
+///
+/// Breaks prefer, from the right: after an ASCII space, around CJK chars (honoring
+/// `no_line_start` / `no_line_end`), and after `/` or `-` inside a token. A word is only
+/// carried to the next row if it fits there; otherwise (or with no break opportunity) the
+/// row is character-wrapped. `'\n'` units force a `WrapJoin::Newline` row break.
+///
+/// With `elide_spaces`, the single space at a wrap boundary is dropped and recorded as
+/// `WrapJoin::Space`; without it, rows are a contiguous partition of the units (spaces stay
+/// at the end of the row they follow, one of them possibly hanging one column past the
+/// limit) and every soft row joins with `WrapJoin::Direct`.
+pub(super) fn word_wrap_rows(
+    units: &[(char, usize)],
+    first_width: usize,
+    cont_width: usize,
+    elide_spaces: bool,
+) -> Vec<WrapRow> {
+    let first_width = first_width.max(1);
+    let cont_width = cont_width.max(1);
+    let mut rows: Vec<WrapRow> = Vec::new();
+    let mut start = 0usize;
+    let mut join = WrapJoin::Newline;
+    let mut cur_w = 0usize;
+
+    for (i, &(c, w)) in units.iter().enumerate() {
+        if c == '\n' {
+            rows.push(WrapRow { start, end: i, join });
+            start = i + 1;
+            join = WrapJoin::Newline;
+            cur_w = 0;
+            continue;
+        }
+        let limit = if rows.is_empty() { first_width } else { cont_width };
+        if cur_w + w > limit && i > start {
+            if c == ' ' {
+                if !elide_spaces && cur_w == limit {
+                    // Keep-spaces mode: a single space may hang one column past the limit
+                    // (like a textarea), so the next word starts its row at column 0.
+                    cur_w += w;
+                    continue;
+                }
+                // Overflowing right on a space: break here.
+                rows.push(WrapRow { start, end: i, join });
+                cur_w = 0;
+                if elide_spaces {
+                    start = i + 1;
+                    join = WrapJoin::Space;
+                    continue;
+                }
+                start = i;
+                join = WrapJoin::Direct;
+            } else {
+                let k = word_break_at(units, start, i, cont_width).unwrap_or_else(|| {
+                    carry_start(&units[start..i], c).map_or(i, |k| start + k)
+                });
+                let mut end = k;
+                let mut next_join = WrapJoin::Direct;
+                // Elide exactly one separating space (never a run of spaces, never the
+                // whole row) so drag-copy can restore it losslessly via `WrapJoin::Space`.
+                if elide_spaces && k >= start + 2 && units[k - 1].0 == ' ' && units[k - 2].0 != ' ' {
+                    end = k - 1;
+                    next_join = WrapJoin::Space;
+                }
+                rows.push(WrapRow { start, end, join });
+                start = k;
+                join = next_join;
+                cur_w = units[k..i].iter().map(|u| u.1).sum();
+            }
+        }
+        cur_w += w;
+    }
+    if start < units.len() || rows.is_empty() {
+        rows.push(WrapRow { start, end: units.len(), join });
+    }
+    rows
+}
+
+/// Rightmost break opportunity `k` in `start + 1..=i` (row `start..k`, carried tail `k..i`)
+/// for overflowing unit `i`, provided the carried tail plus unit `i` fits in `cont_width`.
+fn word_break_at(units: &[(char, usize)], start: usize, i: usize, cont_width: usize) -> Option<usize> {
+    for k in (start + 1..=i).rev() {
+        let prev = (k >= start + 2).then(|| units[k - 2].0);
+        if is_break_between(prev, units[k - 1].0, units[k].0) {
+            let carried: usize = units[k..=i].iter().map(|u| u.1).sum();
+            return (carried <= cont_width).then_some(k);
+        }
+    }
+    None
+}
+
 fn wrap_spans_with_join(
     spans: &[Span<'static>],
     first_width: usize,
     cont_width: usize,
 ) -> Vec<(Vec<Span<'static>>, WrapJoin)> {
-    let first_width = first_width.max(1);
-    let cont_width = cont_width.max(1);
+    let chars: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
+        .collect();
+    let units: Vec<(char, usize)> = chars
+        .iter()
+        .map(|&(c, _)| (c, c.width().unwrap_or(0)))
+        .collect();
 
-    let mut rows: Vec<(Vec<(char, Style)>, WrapJoin)> = Vec::new();
-    let mut cur: Vec<(char, Style)> = Vec::new();
-    let mut cur_join = WrapJoin::Newline;
-    let mut cur_w = 0usize;
-    let char_w = |c: char| c.width().unwrap_or(0);
-
-    for span in spans {
-        for ch in span.content.chars() {
-            if ch == '\n' {
-                rows.push((std::mem::take(&mut cur), cur_join));
-                cur_w = 0;
-                cur_join = WrapJoin::Newline;
-                continue;
-            }
-            let w = char_w(ch);
-            let limit = if rows.is_empty() { first_width } else { cont_width };
-            if cur_w + w > limit && !cur.is_empty() {
-                let carried: Vec<(char, Style)> = match carry_start(&cur, ch) {
-                    Some(k) => cur.split_off(k),
-                    None => Vec::new(),
-                };
-                rows.push((std::mem::take(&mut cur), cur_join));
-                cur_w = 0;
-                // Skip leading ASCII spaces at the start of a wrapped continuation line,
-                // recording `WrapJoin::Space` so drag-copy restores the elided space.
-                if ch == ' ' && carried.is_empty() {
-                    cur_join = WrapJoin::Space;
-                    continue;
-                }
-                cur_join = WrapJoin::Direct;
-                cur_w = carried.iter().map(|(c, _)| char_w(*c)).sum();
-                cur = carried;
-            }
-            cur.push((ch, span.style));
-            cur_w += w;
-        }
-    }
-    if !cur.is_empty() || rows.is_empty() {
-        rows.push((cur, cur_join));
-    }
-
-    rows.into_iter()
-        .map(|(chars, join)| {
+    word_wrap_rows(&units, first_width, cont_width, true)
+        .into_iter()
+        .map(|row| {
             let mut line: Vec<Span<'static>> = Vec::new();
             let mut text = String::new();
             let mut style: Option<Style> = None;
-            for (ch, st) in chars {
+            for &(ch, st) in &chars[row.start..row.end] {
                 if style != Some(st) {
                     if !text.is_empty() {
                         line.push(Span::styled(std::mem::take(&mut text), style.unwrap_or_default()));
@@ -1027,8 +1135,19 @@ fn wrap_spans_with_join(
             if !text.is_empty() {
                 line.push(Span::styled(text, style.unwrap_or_default()));
             }
-            (line, join)
+            (line, row.join)
         })
+        .collect()
+}
+
+/// Word-wrap plain text to `max_width` display columns (same rules as Markdown prose),
+/// returning each row with the `WrapJoin` that restores the original text on drag-copy.
+pub(super) fn wrap_plain_words(s: &str, max_width: usize) -> Vec<(String, WrapJoin)> {
+    let chars: Vec<char> = s.chars().collect();
+    let units: Vec<(char, usize)> = chars.iter().map(|&c| (c, c.width().unwrap_or(0))).collect();
+    word_wrap_rows(&units, max_width, max_width, true)
+        .into_iter()
+        .map(|row| (chars[row.start..row.end].iter().collect(), row.join))
         .collect()
 }
 
@@ -1208,5 +1327,171 @@ let x = 1;
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('。')), "{lines:?}");
         let lines = plain_lines(&render_markdown("> 一二三，四", 6));
         assert!(lines.iter().all(|l| !l.trim_start_matches("▎ ").starts_with('，')), "{lines:?}");
+    }
+
+    /// Rejoin wrapped rows the way drag-copy does.
+    fn rejoin(rows: &[(String, WrapJoin)]) -> String {
+        let mut out = String::new();
+        for (i, (text, join)) in rows.iter().enumerate() {
+            if i > 0 {
+                match join {
+                    WrapJoin::Newline => out.push('\n'),
+                    WrapJoin::Direct => {}
+                    WrapJoin::Space => out.push(' '),
+                }
+            }
+            out.push_str(text);
+        }
+        out
+    }
+
+    fn texts(rows: &[(String, WrapJoin)]) -> Vec<&str> {
+        rows.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[test]
+    fn english_word_wrap_keeps_words_whole_and_restores_spaces() {
+        let rows = wrap_plain_words("the quick brown fox jumps", 10);
+        assert_eq!(texts(&rows), vec!["the quick", "brown fox", "jumps"]);
+        assert_eq!(rows[1].1, WrapJoin::Space);
+        assert_eq!(rows[2].1, WrapJoin::Space);
+        assert_eq!(rejoin(&rows), "the quick brown fox jumps");
+
+        // Overflowing exactly on a space drops it and records `WrapJoin::Space`.
+        let rows = wrap_plain_words("hello world", 5);
+        assert_eq!(rows, vec![("hello".into(), WrapJoin::Newline), ("world".into(), WrapJoin::Space)]);
+
+        // Runs of spaces are never collapsed: copy stays lossless.
+        let input = "a  b  c  d  e";
+        assert_eq!(rejoin(&wrap_plain_words(input, 4)), input);
+
+        // Markdown prose uses the same rules and copy metadata.
+        let lines = render_markdown_with_meta("the quick brown fox", 10);
+        assert_eq!(plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>()), vec!["the quick", "brown fox"]);
+        assert_eq!(lines[0].meta.wrap_join, WrapJoin::Newline);
+        assert_eq!(lines[1].meta.wrap_join, WrapJoin::Space);
+    }
+
+    #[test]
+    fn mixed_cjk_english_wrap_honors_line_start_and_end_rules() {
+        let rows = wrap_plain_words("我們用Rust寫程式，很好。", 10);
+        assert_eq!(texts(&rows), vec!["我們用Rust", "寫程式，很", "好。"]);
+        assert!(rows[1..].iter().all(|(_, j)| *j == WrapJoin::Direct));
+        assert_eq!(rejoin(&rows), "我們用Rust寫程式，很好。");
+
+        // `no_line_start`: closing punctuation never begins a row.
+        let rows = wrap_plain_words("你好世，界。", 6);
+        assert_eq!(texts(&rows), vec!["你好", "世，", "界。"]);
+
+        // `no_line_end`: opening punctuation moves down with the char it opens.
+        let rows = wrap_plain_words("請看（設定）檔案", 6);
+        assert_eq!(texts(&rows), vec!["請看", "（設", "定）檔", "案"]);
+        assert!(rows.iter().all(|(t, _)| !t.ends_with('（')));
+
+        // An English word next to CJK text is not split.
+        let rows = wrap_plain_words("中文English", 8);
+        assert_eq!(texts(&rows), vec!["中文", "English"]);
+    }
+
+    #[test]
+    fn long_paths_and_flags_soft_break_after_slash_or_dash() {
+        let rows = wrap_plain_words("edit src/tui/markdown.rs now", 12);
+        assert_eq!(texts(&rows), vec!["edit src/", "tui/", "markdown.rs", "now"]);
+        assert_eq!(rows[1].1, WrapJoin::Direct);
+        assert_eq!(rows[2].1, WrapJoin::Direct);
+        assert_eq!(rejoin(&rows), "edit src/tui/markdown.rs now");
+
+        let rows = wrap_plain_words("git push --force-with-lease origin", 14);
+        assert_eq!(texts(&rows), vec!["git push", "--force-with-", "lease origin"]);
+        assert_eq!(rows[2].1, WrapJoin::Direct);
+
+        // Never inside `://` or a leading `--`.
+        let rows = wrap_plain_words("see https://example.com/aaaaaaaaaaaaaaaaaa ok", 12);
+        assert!(rows.iter().all(|(t, _)| !t.ends_with("https:/") && t != "/"), "{rows:?}");
+        assert_eq!(rejoin(&rows), "see https://example.com/aaaaaaaaaaaaaaaaaa ok");
+    }
+
+    #[test]
+    fn overlong_token_falls_back_to_char_wrap_losslessly() {
+        let rows = wrap_plain_words("abcdefghijklmnop", 5);
+        assert_eq!(texts(&rows), vec!["abcde", "fghij", "klmno", "p"]);
+        assert!(rows[1..].iter().all(|(_, j)| *j == WrapJoin::Direct));
+
+        let rows = wrap_plain_words("ab 0123456789abcdef", 8);
+        assert_eq!(texts(&rows), vec!["ab", "01234567", "89abcdef"]);
+        assert_eq!(rejoin(&rows), "ab 0123456789abcdef");
+
+        // A tail that would not fit on the (narrower) continuation row is not carried:
+        // the row character-wraps instead.
+        let units: Vec<(char, usize)> = "a bcdefghij".chars().map(|c| (c, 1)).collect();
+        let rows = word_wrap_rows(&units, 10, 4, true);
+        assert_eq!(
+            rows,
+            vec![
+                WrapRow { start: 0, end: 10, join: WrapJoin::Newline },
+                WrapRow { start: 10, end: 11, join: WrapJoin::Direct },
+            ]
+        );
+
+        // Width 1 with wide chars and tiny widths never panic or drop text (an overflowing
+        // space at the very end of a line is trailing whitespace and may be elided).
+        for w in 0..6 {
+            for s in ["你好，世界。", "a-b/c d", "x", "", "  ", "(（a）)"] {
+                assert_eq!(rejoin(&wrap_plain_words(s, w)).trim_end(), s.trim_end(), "{s:?} @{w}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_fit_width_and_round_trip() {
+        let samples = [
+            "The quick brown fox jumps over the lazy dog, then runs to src/tui/render.rs.",
+            "混合 English 與中文的句子，包含「引號」和（括號）。Also --some-long-flag here!",
+            "https://example.com/a/b/c?d=e-f-g plus 一二三四五六七八九十",
+        ];
+        for s in samples {
+            for w in 4..30 {
+                let rows = wrap_plain_words(s, w);
+                assert_eq!(rejoin(&rows), s, "@{w}");
+                for (i, (t, _)) in rows.iter().enumerate() {
+                    assert!(t.width() <= w, "{t:?} wider than {w}");
+                    if i > 0 {
+                        let c = t.chars().next().unwrap();
+                        assert!(!is_no_line_start(c) || t.chars().all(is_no_line_start), "{t:?} @{w}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn styled_word_crossing_wrap_keeps_its_style() {
+        let lines = render_markdown_with_meta("hello **bold world** end", 12);
+        assert_eq!(lines.len(), 2);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let row0: Vec<(&str, bool)> = lines[0]
+            .line
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style == bold))
+            .collect();
+        assert_eq!(row0, vec![("hello ", false), ("bold", true)]);
+        let row1: Vec<(&str, bool)> = lines[1]
+            .line
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style == bold))
+            .collect();
+        assert_eq!(row1, vec![("world", true), (" end", false)]);
+        assert_eq!(lines[1].meta.wrap_join, WrapJoin::Space);
+    }
+
+    #[test]
+    fn fenced_code_blocks_still_character_wrap() {
+        let lines = render_markdown_with_meta("```\nabc defghij\n```", 7);
+        let rendered = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
+        assert_eq!(rendered[1..], ["│ abc d", "│ efghi", "│ j"]);
+        assert_eq!(lines[2].meta.wrap_join, WrapJoin::Direct);
+        assert_eq!(wrap_plain("abc defghij", 5), vec!["abc d", "efghi", "j"]);
     }
 }

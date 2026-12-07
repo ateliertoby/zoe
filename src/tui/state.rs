@@ -1953,60 +1953,55 @@ pub fn compute_input_layout(
     let mut line_start = 0usize;
     for logical in text.split('\n') {
         let line_end = line_start + logical.len();
-        let mut row_start = line_start;
-        let mut row_text = String::new();
-        let mut col = 0usize;
-
-        for (rel_off, g) in logical.grapheme_indices(true) {
-            let abs_off = line_start + rel_off;
-            let gw = grapheme_display_width(g);
-
-            if col > 0 && col + gw > w_limit {
-                all_rows.push(InputRow {
-                    start: row_start,
-                    end: abs_off,
-                    text: std::mem::take(&mut row_text),
-                });
-                row_start = abs_off;
-                col = 0;
-            }
-
-            if !cursor_placed && cursor_byte <= abs_off {
-                abs_cursor_row = all_rows.len();
-                cursor_col = col;
-                cursor_placed = true;
-            }
-
-            if g == "\t" {
-                row_text.push(' ');
-            } else {
-                row_text.push_str(g);
-            }
-            col += gw;
+        // Word-wrap the logical line without eliding spaces, so rows stay a contiguous
+        // partition of its bytes and drag-copy joins them back with `WrapJoin::Direct`.
+        let graphemes: Vec<(usize, &str)> = logical.grapheme_indices(true).collect();
+        let units: Vec<(char, usize)> = graphemes
+            .iter()
+            .map(|(_, g)| (g.chars().next().unwrap_or(' '), grapheme_display_width(g)))
+            .collect();
+        let first_row = all_rows.len();
+        for wr in super::markdown::word_wrap_rows(&units, w_limit, w_limit, false) {
+            let byte_at = |u: usize| graphemes.get(u).map_or(line_end, |(off, _)| line_start + off);
+            let text: String = graphemes[wr.start..wr.end]
+                .iter()
+                .map(|(_, g)| if *g == "\t" { " " } else { *g })
+                .collect();
+            all_rows.push(InputRow {
+                start: byte_at(wr.start),
+                end: byte_at(wr.end),
+                text,
+            });
         }
 
         if !cursor_placed && cursor_byte <= line_end {
-            if col >= w_limit {
-                // Row is completely full: push it and place cursor at col 0 of the next visual row
-                // so the hardware cursor sits cleanly where the next typed character will appear.
+            // A cursor on a row boundary belongs to the start of the later row.
+            let r = (first_row..all_rows.len())
+                .rev()
+                .find(|&r| all_rows[r].start <= cursor_byte)
+                .unwrap_or(first_row);
+            let row = &all_rows[r];
+            let col: usize = text[row.start..row.end]
+                .grapheme_indices(true)
+                .take_while(|(off, _)| row.start + off < cursor_byte)
+                .map(|(_, g)| grapheme_display_width(g))
+                .sum();
+            if cursor_byte == line_end && col >= w_limit {
+                // Row is completely full: place the cursor at col 0 of a fresh visual row
+                // so the hardware cursor sits where the next typed character will appear.
                 all_rows.push(InputRow {
-                    start: row_start,
+                    start: line_end,
                     end: line_end,
-                    text: std::mem::take(&mut row_text),
+                    text: String::new(),
                 });
-                row_start = line_end;
-                col = 0;
+                abs_cursor_row = all_rows.len() - 1;
+                cursor_col = 0;
+            } else {
+                abs_cursor_row = r;
+                cursor_col = col;
             }
-            abs_cursor_row = all_rows.len();
-            cursor_col = col;
             cursor_placed = true;
         }
-
-        all_rows.push(InputRow {
-            start: row_start,
-            end: line_end,
-            text: row_text,
-        });
 
         line_start = line_end + 1; // skip '\n'
     }
@@ -2039,7 +2034,9 @@ pub fn compute_input_layout(
         visible_rows,
         scroll_row,
         abs_cursor_row,
-        cursor_col: cursor_col.min(w_limit.saturating_sub(1)) as u16,
+        // `w_limit` itself is reachable only on a hanging wrap-boundary space, which renders
+        // inside the input box's right margin.
+        cursor_col: cursor_col.min(w_limit) as u16,
         cursor_row_in_view,
     }
 }
@@ -2048,14 +2045,22 @@ fn byte_offset_for_col(text: &str, row: &InputRow, target_col: u16) -> usize {
     let slice = &text[row.start..row.end];
     let mut col = 0usize;
     let target = target_col as usize;
+    let mut last_off = None;
     for (rel_off, g) in slice.grapheme_indices(true) {
         let gw = grapheme_display_width(g);
         if col + gw > target {
             return row.start + rel_off;
         }
         col += gw;
+        last_off = Some(row.start + rel_off);
     }
-    row.end
+    // Past the end of a soft-wrapped row, `row.end` would render at col 0 of the *next*
+    // row; land on the row's last grapheme instead so clicks and Up/Down stay on this row.
+    let soft_wrapped = row.end < text.len() && text.as_bytes()[row.end] != b'\n';
+    match last_off {
+        Some(off) if soft_wrapped => off,
+        _ => row.end,
+    }
 }
 
 pub fn slice_by_display_cols(line: &str, col_start: usize, col_end_inclusive: usize) -> String {
@@ -2890,6 +2895,108 @@ mod tests {
         let mid = compute_input_layout(text, "你".len(), 10, 6, 0);
         assert_eq!(mid.cursor_row_in_view, 0);
         assert_eq!(mid.cursor_col, 2);
+    }
+
+    fn input_texts(l: &InputLayout) -> Vec<&str> {
+        l.all_rows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn input_layout_word_wraps_and_places_cursor_around_carried_words() {
+        let text = "hello world foo";
+        let at = |b: usize| {
+            let l = compute_input_layout(text, b, 8, 9, 0);
+            (l.abs_cursor_row, l.cursor_col)
+        };
+        let l = compute_input_layout(text, 0, 8, 9, 0);
+        // Spaces are kept at the end of their row: rows partition the bytes.
+        assert_eq!(input_texts(&l), vec!["hello ", "world ", "foo"]);
+        assert_eq!((l.all_rows[1].start, l.all_rows[1].end), (6, 12));
+        // Inside the carried word "world": row 1, col 2.
+        assert_eq!(at(8), (1, 2));
+        // At the wrap boundary (start of "world"): col 0 of the later row.
+        assert_eq!(at(6), (1, 0));
+        // On the trailing space of row 0.
+        assert_eq!(at(5), (0, 5));
+        // End of line.
+        assert_eq!(at(text.len()), (2, 3));
+
+        // A single overflowing space hangs at col == width instead of starting a row.
+        let l = compute_input_layout("hello world", 5, 5, 9, 0);
+        assert_eq!(input_texts(&l), vec!["hello ", "world"]);
+        assert_eq!((l.abs_cursor_row, l.cursor_col), (0, 5));
+        // A full last row still moves an end-of-line cursor to a fresh row.
+        let l = compute_input_layout("hello world", 11, 5, 9, 0);
+        assert_eq!(input_texts(&l), vec!["hello ", "world", ""]);
+        assert_eq!((l.abs_cursor_row, l.cursor_col), (2, 0));
+    }
+
+    #[test]
+    fn input_layout_wraps_mixed_cjk_and_english() {
+        let text = "ab 你好世界 cd，ef";
+        let l = compute_input_layout(text, text.len(), 6, 9, 0);
+        // The last row is exactly full, so the end-of-line cursor gets a fresh row.
+        assert_eq!(input_texts(&l), vec!["ab 你", "好世界 ", "cd，ef", ""]);
+        assert_eq!((l.abs_cursor_row, l.cursor_col), (3, 0));
+        // Cursor just after "好" (inside a wide-char row).
+        let b = "ab 你好".len();
+        let l = compute_input_layout(text, b, 6, 9, 0);
+        assert_eq!((l.abs_cursor_row, l.cursor_col), (1, 2));
+        // `no_line_start` holds in the input box too.
+        let l = compute_input_layout("你好世，界", 0, 6, 9, 0);
+        assert_eq!(input_texts(&l), vec!["你好", "世，界"]);
+    }
+
+    #[test]
+    fn input_layout_rows_partition_bytes_and_cursor_round_trips() {
+        let samples = [
+            "the quick brown fox jumps over src/tui/state.rs --force-with-lease",
+            "混合 English 與中文，「引號」和（括號）。done\nsecond   line  x",
+            "aaaaaaaaaaaaaaaaaaaaaaaa b",
+        ];
+        for text in samples {
+            for w in 3..16u16 {
+                let l = compute_input_layout(text, 0, w, usize::MAX, 0);
+                // Contiguous partition of each logical line.
+                let mut rebuilt = String::new();
+                for (i, r) in l.all_rows.iter().enumerate() {
+                    if i > 0 && l.all_rows[i - 1].end != r.start {
+                        rebuilt.push('\n');
+                        assert_eq!(&text[l.all_rows[i - 1].end..r.start], "\n");
+                    }
+                    rebuilt.push_str(&text[r.start..r.end]);
+                    let body = r.text.trim_end_matches(' ');
+                    assert!(body.width() <= w as usize, "{:?} wider than {w}", r.text);
+                    assert!(r.text.width() <= w as usize + 1, "at most one hanging space");
+                }
+                assert_eq!(rebuilt, text, "@{w}");
+                // Every cursor position maps to a cell that clicks back to the same byte.
+                for (b, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                    let l = compute_input_layout(text, b, w, usize::MAX, 0);
+                    assert!(l.cursor_col as usize <= w as usize);
+                    let row = &l.all_rows[l.abs_cursor_row];
+                    assert_eq!(byte_offset_for_col(text, row, l.cursor_col), b, "{text:?} @{w} b={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_down_onto_shorter_wrapped_row_stays_on_that_row() {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.last_input_width = 10;
+        st.input = "abcdefghi ab cdefghijkl".into();
+        // Rows: "abcdefghi ", "ab ", "cdefghijkl".
+        let l = compute_input_layout(&st.input, 0, 10, 9, 0);
+        assert_eq!(input_texts(&l), vec!["abcdefghi ", "ab ", "cdefghijkl"]);
+        st.cursor_byte = 8; // row 0, col 8
+        st.move_cursor_down();
+        let l = compute_input_layout(&st.input, st.cursor_byte, 10, 9, 0);
+        assert_eq!(l.abs_cursor_row, 1, "must not skip to row 2");
+        assert_eq!(st.cursor_byte, 12); // the trailing space of "ab "
+        st.move_cursor_down();
+        let l = compute_input_layout(&st.input, st.cursor_byte, 10, 9, 0);
+        assert_eq!(l.abs_cursor_row, 2);
     }
 
     #[test]

@@ -408,14 +408,6 @@ fn margin_span(cols: usize) -> Span<'static> {
     Span::raw(" ".repeat(cols))
 }
 
-fn wrap_join_for(w_idx: usize) -> WrapJoin {
-    if w_idx == 0 {
-        WrapJoin::Newline
-    } else {
-        WrapJoin::Direct
-    }
-}
-
 /// Decorative, non-copyable row.
 fn deco_line(line: Line<'static>) -> CachedLine {
     CachedLine {
@@ -466,9 +458,7 @@ fn dashed_stub() -> String {
 fn user_prompt_rows(text: &str, text_width: usize) -> Vec<(String, WrapJoin)> {
     let mut rows = Vec::new();
     for raw_line in text.lines() {
-        for (w_idx, wrapped) in wrap_text(raw_line, text_width).into_iter().enumerate() {
-            rows.push((wrapped, wrap_join_for(w_idx)));
-        }
+        rows.extend(wrap_prose(raw_line, text_width));
     }
     if rows.is_empty() {
         rows.push((String::new(), WrapJoin::Newline));
@@ -551,10 +541,7 @@ fn render_block(
             });
             if *expanded {
                 for raw_line in text.lines() {
-                    for (w_idx, wrapped) in wrap_text(raw_line, out_width.saturating_sub(4))
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (wrapped, wrap_join) in wrap_prose(raw_line, out_width.saturating_sub(4)) {
                         lines.push(CachedLine {
                             line: Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
@@ -563,7 +550,7 @@ fn render_block(
                             clickable: true,
                             meta: RowCopyMeta {
                                 gutter_cols: 4,
-                                wrap_join: wrap_join_for(w_idx),
+                                wrap_join,
                                 ..RowCopyMeta::default()
                             },
                         });
@@ -674,10 +661,7 @@ fn render_block(
             });
             if let (Some(sum), true) = (summary, *expanded) {
                 for raw_line in sum.lines() {
-                    for (w_idx, wrapped) in wrap_text(raw_line, out_width.saturating_sub(4))
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (wrapped, wrap_join) in wrap_prose(raw_line, out_width.saturating_sub(4)) {
                         lines.push(CachedLine {
                             line: Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(Color::Magenta)),
@@ -686,7 +670,7 @@ fn render_block(
                             clickable: true,
                             meta: RowCopyMeta {
                                 gutter_cols: 4,
-                                wrap_join: wrap_join_for(w_idx),
+                                wrap_join,
                                 ..RowCopyMeta::default()
                             },
                         });
@@ -697,12 +681,12 @@ fn render_block(
         Block::Notice { text, is_error } => {
             let color = if *is_error { Color::Red } else { Color::Yellow };
             for raw_line in text.split('\n') {
-                for (w_idx, wrapped) in wrap_text(raw_line, out_width).into_iter().enumerate() {
+                for (wrapped, wrap_join) in wrap_prose(raw_line, out_width) {
                     lines.push(CachedLine {
                         line: Line::from(Span::styled(wrapped, Style::default().fg(color))),
                         clickable: false,
                         meta: RowCopyMeta {
-                            wrap_join: wrap_join_for(w_idx),
+                            wrap_join,
                             ..RowCopyMeta::default()
                         },
                     });
@@ -1604,6 +1588,23 @@ fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
     out
 }
 
+/// Word-wrap prose `s` (honoring embedded newlines) to `max_width` display columns with the
+/// shared CJK + English rules, returning each row with its drag-copy `WrapJoin`.
+fn wrap_prose(s: &str, max_width: usize) -> Vec<(String, WrapJoin)> {
+    if max_width == 0 {
+        return s.split('\n').map(|l| (l.to_string(), WrapJoin::Newline)).collect();
+    }
+    let mut out = Vec::new();
+    for raw in s.split('\n') {
+        if raw.is_empty() {
+            out.push((String::new(), WrapJoin::Newline));
+        } else {
+            out.extend(markdown::wrap_plain_words(raw, max_width));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1911,7 +1912,9 @@ mod tests {
             && !st.visible_row_texts[input + n].is_empty()
         {
             let (a, b) = (&st.visible_row_texts[sent + n], &st.visible_row_texts[input + n]);
-            assert_eq!(a, b, "wrapped row {n} matches");
+            // The input keeps the wrap-boundary space (contiguous byte rows); the sent
+            // prompt elides it. Both render identically.
+            assert_eq!(a.trim_end(), b.trim_end(), "wrapped row {n} matches");
             assert_eq!(st.visible_row_meta[sent + n].gutter_cols, 2);
             assert_eq!(st.visible_row_meta[input + n].gutter_cols, 2);
             assert!(a.width() <= w as usize - 2, "2-col right margin: {a:?}");
@@ -2131,5 +2134,85 @@ mod tests {
         assert_eq!(draw_at(&mut st, 60).1, base + 6);
         assert!(st.visible_row_texts.iter().any(|r| r.contains("[ok]")));
         assert!(st.visible_row_texts.iter().any(|r| r.contains("file.txt")));
+    }
+
+    #[test]
+    fn wrap_prose_word_wraps_and_honors_newlines() {
+        let rows = wrap_prose("hello brave new world\n\n你好世界", 11);
+        let texts: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, vec!["hello brave", "new world", "", "你好世界"]);
+        let joins: Vec<WrapJoin> = rows.iter().map(|(_, j)| *j).collect();
+        assert_eq!(
+            joins,
+            vec![WrapJoin::Newline, WrapJoin::Space, WrapJoin::Newline, WrapJoin::Newline]
+        );
+        // `wrap_text` (used by `/ps`) is still a plain character wrap.
+        assert_eq!(wrap_text("hello brave new", 11), vec!["hello brave", " new"]);
+    }
+
+    /// Drag-select every row from `first` through `last` and return the copied text.
+    fn drag_copy(st: &mut AppState, first: usize, last: usize) -> String {
+        st.selection_anchor = Some((first, 0));
+        st.selection_head = Some((last, 200));
+        st.extract_selected_text().unwrap_or_default()
+    }
+
+    #[test]
+    fn prose_blocks_word_wrap_and_drag_copy_restores_spaces() {
+        let w: u16 = 20; // out_width 16; Thinking/Divider body width 12
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn("alpha beta gamma delta epsilon".into());
+        st.blocks.push(Block::Thinking {
+            text: "think about words carefully".into(),
+            text_blob: None,
+            text_chars: None,
+            expanded: true,
+        });
+        st.blocks.push(Block::Divider {
+            label: "compacted".into(),
+            summary: Some("summary keeps words intact".into()),
+            expanded: true,
+        });
+        st.push_notice("notice text wraps on word boundaries", false);
+        draw_once(&mut st, w, 40);
+
+        // User prompt (text width 16).
+        let p0 = row_of(&st, |r| r.starts_with("❯ alpha"));
+        assert_eq!(st.visible_row_texts[p0], "❯ alpha beta gamma");
+        assert_eq!(st.visible_row_texts[p0 + 1], "  delta epsilon");
+        assert_eq!(st.visible_row_meta[p0 + 1].wrap_join, WrapJoin::Space);
+        assert_eq!(drag_copy(&mut st, p0, p0 + 1), "alpha beta gamma delta epsilon");
+
+        // Expanded thinking.
+        let t0 = row_of(&st, |r| r.contains("│ think"));
+        let rows: Vec<&str> = (t0..t0 + 3).map(|r| st.visible_row_texts[r].trim_start()).collect();
+        assert_eq!(rows, vec!["│ think about", "│ words", "│ carefully"]);
+        assert_eq!(drag_copy(&mut st, t0, t0 + 2), "think about words carefully");
+
+        // Expanded boundary summary.
+        let d0 = row_of(&st, |r| r.contains("│ summary"));
+        assert_eq!(st.visible_row_texts[d0].trim_start(), "│ summary");
+        assert_eq!(drag_copy(&mut st, d0, d0 + 2), "summary keeps words intact");
+
+        // Notice (full out_width 16).
+        let n0 = row_of(&st, |r| r.contains("notice text"));
+        assert_eq!(st.visible_row_texts[n0].trim(), "notice text");
+        assert_eq!(st.visible_row_texts[n0 + 1].trim(), "wraps on word");
+        assert_eq!(drag_copy(&mut st, n0, n0 + 2), "notice text wraps on word boundaries");
+    }
+
+    #[test]
+    fn input_box_word_wraps_and_drag_copy_is_lossless() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.input = "hello world foo 你好世界".into();
+        st.cursor_byte = 0;
+        st.focus = FocusMode::Browse;
+        draw_once(&mut st, 12, 14); // inner input width 8
+        let top = st.last_input_top_row;
+        assert_eq!(st.visible_row_texts[top + 1], "❯ hello ");
+        assert_eq!(st.visible_row_texts[top + 2], "  world ");
+        assert_eq!(st.visible_row_texts[top + 3], "  foo 你好");
+        assert_eq!(st.visible_row_texts[top + 4], "  世界");
+        assert_eq!(drag_copy(&mut st, top + 1, top + 4), "hello world foo 你好世界");
     }
 }
