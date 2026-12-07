@@ -124,13 +124,21 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let input_lines = input_layout.visible_rows.len().clamp(1, max_rows) as u16;
     let input_height = input_lines + 1;
 
+    // Only expand bars to 2 rows when the terminal is tall enough that 1–2 extra rows of
+    // chrome won't starve the conversation viewport.
+    let max_bar_rows = if area.height >= 16 { 2 } else { 1 };
+    let header_rows = build_header_rows(state, area.width as usize, max_bar_rows);
+    let est_status_rows = build_status_rows(state, area.width as usize, max_bar_rows).0.len();
+    let header_height = header_rows.len().max(1) as u16;
+    let status_height = est_status_rows.max(1) as u16;
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),            // Header
-            Constraint::Min(5),               // Conversation viewport
-            Constraint::Length(1),            // Status / scroll hint line
-            Constraint::Length(input_height), // Input box
+            Constraint::Length(header_height), // Header (1 row wide, up to 2 rows narrow)
+            Constraint::Min(5),                // Conversation viewport
+            Constraint::Length(status_height), // Status / scroll hint (1 row wide, up to 2 rows narrow)
+            Constraint::Length(input_height),  // Input box
         ])
         .split(area);
 
@@ -144,9 +152,17 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.visible_seam = None;
     state.last_input_top_row = chunks[3].y as usize;
 
-    draw_header(frame, chunks[0], state);
+    draw_bar(frame, chunks[0], state, header_rows);
     draw_conversation(frame, chunks[1], state);
-    draw_status_bar(frame, chunks[2], state);
+    // Build the status bar *after* `draw_conversation` so `lines_below_viewport()` is fresh
+    // on the current frame (no 1-frame lag).
+    let (status_rows, procs_pill_rel) =
+        build_status_rows(state, chunks[2].width as usize, chunks[2].height.max(1) as usize);
+    state.procs_pill_span = procs_pill_rel.and_then(|(row_idx, c0, c1)| {
+        (row_idx < chunks[2].height as usize)
+            .then_some((chunks[2].y as usize + row_idx, c0, c1))
+    });
+    draw_bar(frame, chunks[2], state, status_rows);
     draw_input(frame, chunks[3], state, &input_layout);
     if let Some(menu) = state.active_slash_menu() {
         draw_slash_menu(frame, chunks[0], chunks[3], state, &menu);
@@ -192,7 +208,85 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState) {
+/// One atomic segment placed into a 1- or 2-row header/status bar.
+struct BarItem {
+    spans: Vec<Span<'static>>,
+    /// Separator inserted before this item when it is not first on its row.
+    sep: &'static str,
+    /// When true, drop the item instead of overflowing past `max_rows` (used for hint text).
+    optional: bool,
+    /// Record this item's `(row_idx, start_col, end_col)` for mouse click hit-testing.
+    is_procs_pill: bool,
+}
+
+impl BarItem {
+    fn new(spans: Vec<Span<'static>>, sep: &'static str) -> Self {
+        Self {
+            spans,
+            sep,
+            optional: false,
+            is_procs_pill: false,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.spans.iter().map(|s| s.content.width()).sum()
+    }
+}
+
+/// Greedily pack atomic bar items into `1..=max_rows` visual lines without splitting an item
+/// mid-token. Optional items (such as keyboard hints) are omitted once the last row is full.
+fn pack_bar_rows(
+    items: Vec<BarItem>,
+    max_width: usize,
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Option<(usize, u16, u16)>) {
+    let max_rows = max_rows.max(1);
+    let mut rows: Vec<(Vec<Span<'static>>, usize)> = vec![(Vec::new(), 0)];
+    let mut procs_pill = None;
+
+    for item in items {
+        let item_w = item.width();
+        let sep_w = item.sep.width();
+        let cur_w = rows.last().map_or(0, |(_, w)| *w);
+
+        let place_on_current = cur_w == 0 || cur_w + sep_w + item_w <= max_width;
+        if !place_on_current {
+            if rows.len() < max_rows {
+                rows.push((Vec::new(), 0));
+            } else if item.optional {
+                continue;
+            }
+        }
+
+        let row_idx = rows.len() - 1;
+        let (row_spans, row_w) = rows.last_mut().expect("at least one row");
+        if *row_w > 0 && !item.sep.is_empty() {
+            row_spans.push(Span::raw(item.sep));
+            *row_w += sep_w;
+        }
+        let start = *row_w;
+        row_spans.extend(item.spans);
+        *row_w += item_w;
+        if item.is_procs_pill && item_w > 0 {
+            procs_pill = Some((row_idx, start as u16, (*row_w).saturating_sub(1) as u16));
+        }
+    }
+
+    let lines = rows.into_iter().map(|(spans, _)| Line::from(spans)).collect();
+    (lines, procs_pill)
+}
+
+fn draw_bar(frame: &mut Frame, area: Rect, state: &mut AppState, rows: Vec<Line<'static>>) {
+    for (idx, line) in rows.iter().take(area.height as usize).enumerate() {
+        if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize + idx) {
+            *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        }
+    }
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn build_header_rows(state: &AppState, max_width: usize, max_rows: usize) -> Vec<Line<'static>> {
     let shield = if state.sandbox_active {
         Span::styled("shield:on", Style::default().fg(Color::Green))
     } else {
@@ -202,58 +296,53 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Some(e) if !e.is_empty() => format!("{} ({e})", state.model),
         _ => state.model.clone(),
     };
-    let mut spans = vec![
-        Span::styled(
-            " zoe ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut brand = vec![Span::styled(
+        " zoe ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
     if !state.profile.is_empty() && state.profile != state.model {
-        spans.push(Span::styled(
+        brand.push(Span::styled(
             format!("  {}", state.profile),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::raw(model));
+        brand.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        brand.push(Span::raw(model));
     } else {
-        spans.push(Span::raw(format!("  {model}")));
+        brand.push(Span::raw(format!("  {model}")));
     }
+
+    let mut items = vec![BarItem::new(brand, "")];
     if state.last_input_tokens > 0 {
         let ctx =
             super::state::format_ctx_usage(state.last_input_tokens, state.last_cached_tokens);
-        spans.push(Span::styled(
-            format!("  {ctx}"),
-            Style::default().fg(Color::Cyan),
+        items.push(BarItem::new(
+            vec![Span::styled(ctx, Style::default().fg(Color::Cyan))],
+            "  ",
         ));
     } else if state.estimated_input_tokens > 0 {
         let ctx = super::state::format_ctx_estimate(state.estimated_input_tokens);
-        spans.push(Span::styled(
-            format!("  {ctx}"),
-            Style::default().fg(Color::DarkGray),
+        items.push(BarItem::new(
+            vec![Span::styled(ctx, Style::default().fg(Color::DarkGray))],
+            "  ",
         ));
     }
     if let Some(pill) = keepwarm_pill(state.keepwarm) {
-        spans.push(Span::raw(" "));
-        spans.push(pill);
+        items.push(BarItem::new(vec![pill], " "));
     }
-    spans.push(Span::raw("  "));
-    spans.push(shield);
+    items.push(BarItem::new(vec![shield], "  "));
     if let Some(q) = state.quota_info.as_deref() {
-        spans.push(Span::styled(
-            format!("  {q}"),
-            Style::default().fg(Color::DarkGray),
+        items.push(BarItem::new(
+            vec![Span::styled(q.to_string(), Style::default().fg(Color::DarkGray))],
+            "  ",
         ));
     }
-    let line = Line::from(spans);
-    if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize) {
-        *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    }
-    frame.render_widget(Paragraph::new(line), area);
+
+    pack_bar_rows(items, max_width, max_rows).0
 }
 
 /// Compact prompt-cache keepwarm indicator: green `warm`, yellow `cold`, nothing when off.
@@ -1030,101 +1119,142 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     frame.render_widget(para, area);
 }
 
-fn draw_status_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
+fn build_status_rows(
+    state: &AppState,
+    max_width: usize,
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Option<(usize, u16, u16)>) {
     let below = state.lines_below_viewport();
-    let mut spans: Vec<Span> = Vec::new();
+    let mut items: Vec<BarItem> = Vec::new();
 
     if state.streaming {
-        spans.push(Span::styled(
-            " ● streaming ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw(" "));
         let (hint, color) = if state.cancelling {
-            ("cancelling…  ", Color::Red)
+            ("cancelling…", Color::Red)
         } else {
-            ("Esc cancel  ", Color::Yellow)
+            ("Esc cancel", Color::Yellow)
         };
-        spans.push(Span::styled(hint, Style::default().fg(color).add_modifier(Modifier::BOLD)));
-    } else if state.focus == FocusMode::Browse {
-        spans.push(Span::styled(
-            " BROWSE ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+        items.push(BarItem::new(
+            vec![
+                Span::styled(
+                    " ● streaming ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    hint,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ],
+            "  ",
         ));
-        spans.push(Span::raw(" "));
+    } else if state.focus == FocusMode::Browse {
+        items.push(BarItem::new(
+            vec![Span::styled(
+                " BROWSE ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            " ",
+        ));
     }
 
-    state.procs_pill_span = None;
-    if let Some(pill) = procs_pill_text(&state.subprocesses) {
-        let start: usize = spans.iter().map(|s| s.content.width()).sum();
-        let end = start + pill.width();
-        state.procs_pill_span = Some((area.y as usize, start as u16, end.saturating_sub(1) as u16));
-        spans.push(Span::styled(
-            pill,
-            Style::default().fg(Color::Black).bg(Color::Cyan),
-        ));
-        spans.push(Span::raw(" "));
+    if let Some(pill) = procs_pill_text(&state.subprocesses, max_width) {
+        let mut item = BarItem::new(
+            vec![Span::styled(
+                pill,
+                Style::default().fg(Color::Black).bg(Color::Cyan),
+            )],
+            " ",
+        );
+        item.is_procs_pill = true;
+        items.push(item);
     }
 
     if state.new_build_available {
-        spans.push(Span::styled(
-            " ↑ new build · /reload ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+        items.push(BarItem::new(
+            vec![Span::styled(
+                " ↑ new build · /reload ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            " ",
         ));
-        spans.push(Span::raw(" "));
     }
 
     if let Some(notice) = state.active_status_notice() {
-        spans.push(Span::styled(
-            format!(" {notice} "),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+        items.push(BarItem::new(
+            vec![Span::styled(
+                format!(" {notice} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            " ",
         ));
-        spans.push(Span::raw(" "));
     }
 
     if below > 0 {
-        spans.push(Span::styled(
-            format!("↓ {below} more lines [End/PgDn]  "),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+        items.push(BarItem::new(
+            vec![Span::styled(
+                format!("↓ {below} more lines [End/PgDn]"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            "  ",
         ));
     }
 
-    let hints = match state.focus {
-        FocusMode::Input => {
-            "Enter:send  Shift+Enter/Ctrl+J:newline  Drag:copy  Ctrl+O:toggle  Esc:browse  Ctrl+R:rewind  Ctrl+C:quit"
-        }
-        FocusMode::Browse => {
-            "↑/↓:select block  Enter/Space:toggle  PgUp/PgDn:scroll  End:bottom  Esc/i:input"
-        }
+    let hint_style = Style::default().fg(Color::DarkGray);
+    let hints: &[&str] = match state.focus {
+        FocusMode::Input => &[
+            "Enter:send",
+            "Shift+Enter/Ctrl+J:newline",
+            "Drag:copy",
+            "Ctrl+O:toggle",
+            "Esc:browse",
+            "Ctrl+R:rewind",
+            "Ctrl+C:quit",
+        ],
+        FocusMode::Browse => &[
+            "↑/↓:select block",
+            "Enter/Space:toggle",
+            "PgUp/PgDn:scroll",
+            "End:bottom",
+            "Esc/i:input",
+        ],
     };
-    spans.push(Span::styled(hints, Style::default().fg(Color::DarkGray)));
-    let line = Line::from(spans);
-    if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize) {
-        *slot = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    for &h in hints {
+        let mut item = BarItem::new(vec![Span::styled(h, hint_style)], "  ");
+        item.optional = true;
+        items.push(item);
     }
-    frame.render_widget(Paragraph::new(line), area);
+
+    pack_bar_rows(items, max_width, max_rows)
 }
 
 /// Status-bar pill for running subprocesses (`None` when there are none).
-fn procs_pill_text(procs: &[crate::procs::SubprocessInfo]) -> Option<String> {
+fn procs_pill_text(procs: &[crate::procs::SubprocessInfo], max_width: usize) -> Option<String> {
     const PILL_LABEL_CHARS: usize = 40;
     let first = procs.first()?;
-    let label = if first.label.chars().count() > PILL_LABEL_CHARS {
-        let cut: String = first.label.chars().take(PILL_LABEL_CHARS - 1).collect();
+    let overhead = if procs.len() == 1 {
+        " ⚙  ·  ".width() + first.elapsed.width()
+    } else {
+        format!(" ⚙ {} procs ( · {}) · /ps ", procs.len(), first.elapsed).width()
+    };
+    let cap = max_width
+        .saturating_sub(overhead)
+        .clamp(8, PILL_LABEL_CHARS);
+    let label = if first.label.chars().count() > cap {
+        let cut: String = first.label.chars().take(cap.saturating_sub(1)).collect();
         format!("{}…", cut.trim_end())
     } else {
         first.label.clone()
@@ -2305,9 +2435,9 @@ mod tests {
         let arrow_col = seam_text[..seam_text.find('↑').unwrap()].width() as u16;
         assert_eq!(buf[(arrow_col, seam_row as u16)].fg, Color::Cyan);
 
-        // The final line is still on screen, directly above the status bar.
-        let status_row = st.last_input_top_row - 1;
-        assert_eq!(st.visible_row_texts[status_row - 1], "  THE END");
+        // The final line is still on screen, directly above the (1- or 2-row) status bar.
+        let status_start = row_of(&st, |r| r.starts_with("Enter:send"));
+        assert_eq!(st.visible_row_texts[status_start - 1], "  THE END");
         assert_eq!(st.lines_below_viewport(), 0);
 
         // Hidden-row count matches the scroll geometry: total minus what is visible.
@@ -2483,5 +2613,68 @@ mod tests {
         assert_eq!(st.visible_row_texts[top + 3], "  foo 你好");
         assert_eq!(st.visible_row_texts[top + 4], "  世界");
         assert_eq!(drag_copy(&mut st, top + 1, top + 4), "hello world foo 你好世界");
+    }
+
+    #[test]
+    fn header_and_status_bar_wrap_to_two_rows_on_narrow_tall_windows() {
+        let mut st = AppState::new(
+            "gemini-4-neon".into(),
+            "s1".into(),
+            "/tmp".into(),
+            0,
+            true,
+            &[],
+        );
+        st.profile = "neon".into();
+        st.effort = Some("medium".into());
+        st.last_input_tokens = 135_200;
+        st.last_cached_tokens = 124_000;
+        st.keepwarm = KeepwarmState::Warm;
+        st.quota_info = Some("5h: 12%".into());
+        st.streaming = true;
+        st.new_build_available = true;
+        st.subprocesses = vec![crate::procs::SubprocessInfo {
+            pid: 99,
+            ppid: 1,
+            elapsed: "12s".into(),
+            label: "cargo build --release".into(),
+            command: "cargo build --release".into(),
+            log_path: None,
+        }];
+
+        // Wide window: 1-row header + 1-row status bar (unchanged).
+        draw_once(&mut st, 160, 30);
+        assert!(st.visible_row_texts[0].contains("shield:on"));
+        assert!(st.visible_row_texts[0].contains("5h: 12%"));
+        assert_eq!(st.last_input_top_row, 28); // 30 - 2 input rows
+
+        // Narrow-and-tall window: header and status bar each expand to 2 rows.
+        let buf = draw_once(&mut st, 64, 30);
+        let hdr = format!("{}\n{}", st.visible_row_texts[0], st.visible_row_texts[1]);
+        assert!(hdr.contains("zoe") && hdr.contains("neon · gemini-4-neon (medium)"));
+        assert!(hdr.contains("shield:on") && hdr.contains("5h: 12%"));
+        assert!(!st.visible_row_texts[0].contains("5h: 12%"), "wrapped onto row 2");
+        assert!(st.visible_row_texts[1].contains("5h: 12%"));
+
+        // Status bar wraps onto 2 rows and procs_pill_span matches exact screen coords.
+        let (pill_row, c0, c1) = st.procs_pill_span.expect("procs pill span");
+        let on_screen: String = (c0..=c1)
+            .map(|x| buf[(x, pill_row as u16)].symbol().to_string())
+            .collect();
+        assert!(on_screen.starts_with(" ⚙ cargo build") && on_screen.ends_with("12s "), "{on_screen:?}");
+        let status_start = st.last_input_top_row - 2;
+        assert!(pill_row == status_start || pill_row == status_start + 1);
+        let status_joined = format!(
+            "{}\n{}",
+            st.visible_row_texts[status_start],
+            st.visible_row_texts[status_start + 1]
+        );
+        assert!(status_joined.contains("● streaming") && status_joined.contains("/reload"));
+
+        // Short window (< 14 rows): stays 1 row each so conversation viewport isn't starved.
+        draw_once(&mut st, 64, 12);
+        assert_eq!(st.last_input_top_row, 10);
+        assert!(st.visible_row_texts[0].contains("zoe"));
+        assert!(!st.visible_row_texts[1].contains("5h: 12%"));
     }
 }
