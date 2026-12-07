@@ -1,7 +1,7 @@
 use super::markdown;
 use super::state::{
     AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, ProcsModal,
-    RowCopyMeta, SlashMenu, WrapJoin, compute_input_layout,
+    RowCopyMeta, ShellModal, SlashMenu, WrapJoin, compute_input_layout,
 };
 use super::tool_view;
 use ratatui::Frame;
@@ -154,6 +154,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     state.procs_list_rect = None;
     state.procs_popup_rect = None;
+    state.shell_popup_rect = None;
     match &state.overlay {
         Overlay::None => {}
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
@@ -162,11 +163,16 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
             let m = m.clone();
             draw_procs_overlay(frame, area, state, &m);
         }
+        Overlay::Shell(m) => {
+            let mut m = *m;
+            draw_shell_overlay(frame, area, state, &mut m);
+            state.overlay = Overlay::Shell(m);
+        }
     }
 
     // Highlight the active mouse drag selection across the full screen (header, output, status,
-    // prompt) — after overlays, so a drag inside `/ps` is visible on top of the popup.
-    if matches!(state.overlay, Overlay::None | Overlay::Procs(_))
+    // prompt) — after overlays, so a drag inside `/ps` or a shell panel is visible on top of the popup.
+    if matches!(state.overlay, Overlay::None | Overlay::Procs(_) | Overlay::Shell(_))
         && let Some(((r0, c0), (r1, c1))) = state.selection_bounds()
     {
         let buf = frame.buffer_mut();
@@ -1507,7 +1513,7 @@ fn draw_procs_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &P
             }
             if p.log_path.is_none() {
                 body.push(Line::from(Span::styled(
-                    "  (no live log — only zoe delegate/review stream logs)",
+                    "  (no live log — only ! commands and zoe delegate/review stream logs)",
                     muted,
                 )));
             } else if m.log_lines.is_empty() {
@@ -1543,6 +1549,154 @@ fn draw_procs_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &P
     state.procs_list_rect = Some((list.x, list.y, list.width, list.height, scroll));
     state.procs_popup_rect = Some((popup.x, popup.y, popup.width, popup.height));
     capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
+}
+
+/// Expand tabs to 8-column stops (a raw tab has no width in the cell buffer).
+fn expand_tabs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0;
+    for ch in s.chars() {
+        if ch == '\t' {
+            let n = 8 - col % 8;
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else {
+            out.push(ch);
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// Live output panel of a `! <cmd>` job.
+fn draw_shell_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &mut ShellModal) {
+    let popup = centered_rect(88, 75, area);
+    frame.render_widget(Clear, popup);
+    state.shell_popup_rect = Some(popup);
+
+    let muted = Style::default().fg(Color::DarkGray);
+    let outer = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Shell (outside sandbox) ");
+    let inner = outer.inner(popup);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Header
+            Constraint::Length(1), // Gap
+            Constraint::Min(1),    // Output
+            Constraint::Length(1), // Footer
+        ])
+        .horizontal_margin(1)
+        .split(inner);
+    let (header, body, footer) = (chunks[0], chunks[2], chunks[3]);
+    let width = body.width as usize;
+
+    let mut rows: Vec<(String, WrapJoin, Style)> = Vec::new();
+    let mut header_line = Line::default();
+    let mut running = false;
+    match state.shell_job(m.job_id) {
+        None => rows.push(("(output no longer available)".into(), WrapJoin::Newline, muted)),
+        Some(job) => {
+            running = job.is_running();
+            let desc = job.exit_desc.as_deref().unwrap_or("exited");
+            let elapsed = crate::procs::format_elapsed(job.elapsed().as_secs());
+            let (status, color) = match job.exit_ok {
+                _ if running => (format!("● running · {elapsed}"), Color::Cyan),
+                Some(true) => (format!("✓ {desc} · {elapsed}"), Color::Green),
+                _ => (format!("✗ {desc} · {elapsed}"), Color::Red),
+            };
+            let status_w = UnicodeWidthStr::width(status.as_str());
+            let cmd_w = (header.width as usize).saturating_sub(status_w + 2);
+            let first: String = expand_tabs(job.command.lines().next().unwrap_or(""));
+            let mut cmd = format!("$ {first}");
+            if UnicodeWidthStr::width(cmd.as_str()) > cmd_w || job.command.lines().count() > 1 {
+                cmd = truncate_with_ellipsis(&cmd, cmd_w);
+            }
+            let gap = (header.width as usize)
+                .saturating_sub(UnicodeWidthStr::width(cmd.as_str()) + status_w);
+            header_line = Line::from(vec![
+                Span::styled(
+                    cmd,
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(status, Style::default().fg(color)),
+            ]);
+
+            if job.truncated_lines > 0 {
+                let banner = format!("(… {} earlier lines trimmed)", job.truncated_lines);
+                rows.push((banner, WrapJoin::Newline, muted));
+            }
+            for line in &job.lines {
+                let line = expand_tabs(line);
+                if line.len() <= width {
+                    // Display width never exceeds the byte length.
+                    rows.push((line, WrapJoin::Newline, Style::default()));
+                    continue;
+                }
+                for (i, row) in wrap_text(&line, width).into_iter().enumerate() {
+                    let join = if i == 0 { WrapJoin::Newline } else { WrapJoin::Direct };
+                    rows.push((row, join, Style::default()));
+                }
+            }
+            if rows.is_empty() {
+                let text = if running { "(running…)" } else { "(no output)" };
+                rows.push((text.into(), WrapJoin::Newline, muted));
+            }
+        }
+    }
+
+    m.sync_layout(rows.len(), body.height as usize);
+    let below = m.max_scroll - m.scroll;
+    let outer = if below > 0 {
+        outer.title_bottom(Line::from(format!(" ↓ {below} more · End to follow ")).right_aligned())
+    } else {
+        outer
+    };
+    frame.render_widget(outer, popup);
+    frame.render_widget(Paragraph::new(header_line), header);
+    let visible: Vec<(String, WrapJoin, Style)> =
+        rows.into_iter().skip(m.scroll).take(m.page).collect();
+    let lines: Vec<Line<'_>> = visible
+        .iter()
+        .map(|(text, _, style)| Line::from(Span::styled(text.as_str(), *style)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), body);
+    let hint = if running {
+        "Esc hide (keeps running) · k / Ctrl+C stop · c copy · ↑↓/wheel scroll · drag copy"
+    } else {
+        "Esc close · c copy · ↑↓/wheel scroll · drag copy"
+    };
+    frame.render_widget(Paragraph::new(Span::styled(hint, muted)), footer);
+
+    // Drag-copy yields the output verbatim: no borders, no text beside the popup, no soft wraps.
+    capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
+    let gutter = (body.x - area.x) as usize;
+    for y in popup.y..popup.y + popup.height {
+        let row = (y - area.y) as usize;
+        let (Some(text), Some(meta)) =
+            (state.visible_row_texts.get_mut(row), state.visible_row_meta.get_mut(row))
+        else {
+            break;
+        };
+        let body_row = y.checked_sub(body.y).and_then(|i| visible.get(i as usize));
+        if let Some((line, join, _)) = body_row {
+            *text = format!("{}{line}", " ".repeat(gutter));
+            meta.gutter_cols = gutter;
+            meta.wrap_join = *join;
+        } else if y == header.y {
+            *text = super::state::slice_by_display_cols(
+                text,
+                0,
+                gutter + (header.width as usize).saturating_sub(1),
+            );
+            meta.gutter_cols = gutter;
+        } else {
+            meta.skip_copy = true;
+        }
+    }
 }
 
 /// Re-read screen rows `y0..y1` from the frame buffer into `visible_row_texts` (plain text,
@@ -1752,7 +1906,7 @@ mod tests {
         };
         find(" details · PID 4242 ");
         find("PID 4242 · PPID 7 · 1m12s");
-        find("(no live log — only zoe delegate/review stream logs)");
+        find("(no live log — only ! commands and zoe delegate/review stream logs)");
         find("c copy");
         // The full command is wrapped (not truncated) inside the detail pane.
         let first = find("/usr/bin/python3 -m pytest");
@@ -1789,6 +1943,91 @@ mod tests {
         st.clear_selection();
         terminal.draw(|f| draw(f, &mut st)).unwrap();
         assert!(st.procs_list_rect.is_none() && st.procs_popup_rect.is_none());
+    }
+
+    #[test]
+    fn shell_overlay_renders_states_and_drag_copies_verbatim() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut render = |st: &mut AppState| {
+            terminal.draw(|f| draw(f, st)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..30).map(|y| screen_row(&buf, y)).collect::<Vec<_>>()
+        };
+        let has = |rows: &[String], s: &str| rows.iter().any(|r| r.contains(s));
+
+        // Conversation text beside the popup must not leak into copies.
+        st.push_notice("N".repeat(3_000), false);
+        let id = st.start_shell_job("make all\necho two".into(), Some(4242));
+        let rows = render(&mut st);
+        let popup = st.shell_popup_rect.expect("popup rect");
+        for s in ["$ make all…", "● running · 0s", "(running…)", "Esc hide (keeps running) · k / Ctrl+C stop"] {
+            assert!(has(&rows, s), "{s:?} not in {rows:#?}");
+        }
+
+        let long = "abcdefghij ".repeat(20);
+        let long = long.trim_end();
+        st.push_shell_output(id, vec!["a\tb".into(), "  你好 x".into(), long.into(), "end".into()]);
+        render(&mut st);
+        let pos = |st: &AppState, s: &str| {
+            st.visible_row_texts.iter().position(|r| r.contains(s)).unwrap()
+        };
+        let (r0, r1) = (pos(&st, "a       b"), pos(&st, "end"));
+        st.selection_anchor = Some((r0, 0));
+        st.selection_head = Some((r1, 119));
+        assert_eq!(
+            st.extract_selected_text().unwrap(),
+            format!("a       b\n  你好 x\n{long}\nend")
+        );
+        // The highlight is drawn on top of the popup.
+        assert_highlighted(&mut st, r0 as u16, popup.x + 2);
+        st.clear_selection();
+
+        // Follows the tail; scrolling up shows an indicator and holds still.
+        st.push_shell_output(id, (0..5_000).map(|i| format!("line{i}")).collect());
+        let rows = render(&mut st);
+        assert!(has(&rows, "line4999") && !has(&rows, "more · End"));
+        let Overlay::Shell(m) = &mut st.overlay else { panic!() };
+        m.scroll_by(-3);
+        let rows = render(&mut st);
+        assert!(!has(&rows, "line4999") && has(&rows, "line4996") && has(&rows, "↓ 3 more"));
+        let Overlay::Shell(m) = &mut st.overlay else { panic!() };
+        m.scroll_by(-100_000);
+        let rows = render(&mut st);
+        assert!(has(&rows, "(… 1004 earlier lines trimmed)") && has(&rows, "line1000 "));
+
+        st.finish_shell_job(id, "exit 2".into(), false, "n".into());
+        let rows = render(&mut st);
+        assert!(has(&rows, "✗ exit 2 · 0s") && has(&rows, "Esc close · c copy"));
+
+        let quiet = st.start_shell_job("true".into(), None);
+        st.finish_shell_job(quiet, "exit 0".into(), true, "n".into());
+        let rows = render(&mut st);
+        assert!(has(&rows, "✓ exit 0 · 0s") && has(&rows, "(no output)"));
+
+        // Tiny terminals must not panic.
+        for (w, h) in [(1, 1), (5, 3), (12, 9), (30, 10)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw(f, &mut st)).unwrap();
+        }
+        st.shell_popup_rect = Some(popup);
+        st.shell_click(popup.y as usize, popup.x);
+        assert!(matches!(st.overlay, Overlay::Shell(_)));
+        st.shell_click(0, 0);
+        assert!(matches!(st.overlay, Overlay::None));
+        render(&mut st);
+        assert!(st.shell_popup_rect.is_none());
+    }
+
+    fn assert_highlighted(st: &mut AppState, y: u16, x: u16) {
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut t = ratatui::Terminal::new(backend).unwrap();
+        t.draw(|f| draw(f, st)).unwrap();
+        let cell = t.backend().buffer().cell((x, y)).unwrap().clone();
+        assert!(cell.modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

@@ -39,9 +39,11 @@ use std::io::{self, BufRead, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// Outcome of a TUI session: normal exit or in-place reload into a fresh binary, possibly in a
@@ -890,6 +892,13 @@ fn shell_cmd_preview(cmd: &str) -> String {
     out
 }
 
+fn operator_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
 /// Operator shell escape: hand the terminal to the operator's `$SHELL`, outside the sandbox
 /// and network guard, until it exits. The result is shown locally and never reaches the
 /// `Session`. The caller must have dropped its `EventStream`.
@@ -903,12 +912,8 @@ fn run_operator_shell<B: ratatui::backend::Backend>(
     guard.suspend();
 
     let tty = File::options().read(true).write(true).open("/dev/tty").ok();
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string());
     let interactive = shell_cmd.is_empty();
-    let mut cmd = std::process::Command::new(&shell);
+    let mut cmd = std::process::Command::new(operator_shell());
     cmd.current_dir(workdir);
     let mut out = io::stdout();
     if interactive {
@@ -949,6 +954,370 @@ fn run_operator_shell<B: ratatui::backend::Backend>(
         Err(e) => state.push_notice(format!("[shell error] {e}"), true),
     }
     Ok(())
+}
+
+/// Progress of a background `! <cmd>` job.
+#[derive(Debug)]
+enum ShellEvent {
+    Output {
+        job_id: u64,
+        lines: Vec<String>,
+    },
+    Exited {
+        job_id: u64,
+        status: Result<ExitStatus, String>,
+    },
+}
+
+/// A longer output line is split, so a command that never prints `\n` cannot grow the buffer.
+const SHELL_LINE_MAX_BYTES: usize = 16 * 1024;
+/// The `/tmp` log of a job restarts past this size.
+const SHELL_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// How often a `\r`-animated progress line is sampled into the output.
+const SHELL_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Remove ANSI/VT escape sequences and control characters (tabs stay) and apply backspaces.
+fn strip_ansi(s: &str) -> String {
+    /// Skip a control-sequence body up to and including its final byte.
+    fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        while let Some(&c) = chars.peek() {
+            match c {
+                '\x20'..='\x3f' => {}
+                // A malformed sequence must not swallow the text after it.
+                '\x40'..='\x7e' => {
+                    chars.next();
+                    return;
+                }
+                _ => return,
+            }
+            chars.next();
+        }
+    }
+    /// Skip a string sequence (OSC, DCS, ...) up to and including `BEL` / `ST`.
+    fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        while let Some(c) = chars.next() {
+            match c {
+                '\x07' | '\u{9c}' => return,
+                '\x1b' => {
+                    chars.next_if_eq(&'\\');
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string(&mut chars);
+                }
+                Some('\x20'..='\x7e') => {
+                    // `ESC <intermediates> <final>`, e.g. `ESC ( B`, `ESC 7`.
+                    while chars.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
+                    chars.next_if(|c| ('\x30'..='\x7e').contains(c));
+                }
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+            '\x08' => {
+                out.pop();
+            }
+            '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Splits raw command output into clean lines. `\r\n` counts as `\n`; text overwritten by a
+/// standalone `\r` is dropped, except for a periodic sample so progress bars stay live.
+#[derive(Default)]
+struct LineSplitter {
+    buf: Vec<u8>,
+    pending_cr: bool,
+    /// Latest `\r`-terminated text of the current line.
+    progress: Option<Vec<u8>>,
+}
+
+impl LineSplitter {
+    fn clean(bytes: &[u8]) -> String {
+        strip_ansi(&String::from_utf8_lossy(bytes))
+    }
+
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<String>) {
+        for &b in chunk {
+            if std::mem::take(&mut self.pending_cr) && b != b'\n' && !self.buf.is_empty() {
+                self.progress = Some(std::mem::take(&mut self.buf));
+            }
+            match b {
+                b'\n' => out.push(self.end_line()),
+                b'\r' => self.pending_cr = true,
+                _ => {
+                    // Never split inside a UTF-8 sequence.
+                    if self.buf.len() >= SHELL_LINE_MAX_BYTES && b & 0xc0 != 0x80 {
+                        out.push(self.end_line());
+                    }
+                    self.buf.push(b);
+                }
+            }
+        }
+    }
+
+    fn end_line(&mut self) -> String {
+        let line = Self::clean(&std::mem::take(&mut self.buf));
+        match self.progress.take() {
+            // `100%\r\x1b[K\n` and the like: the progress text is all there was.
+            Some(p) if line.trim().is_empty() => Self::clean(&p),
+            _ => line,
+        }
+    }
+
+    /// Take the current progress text, if any.
+    fn sample_progress(&mut self) -> Option<String> {
+        self.progress
+            .take()
+            .map(|p| Self::clean(&p))
+            .filter(|l| !l.trim().is_empty())
+    }
+
+    /// Unterminated final line.
+    fn finish(&mut self) -> Option<String> {
+        let blank = self.buf.is_empty() && self.progress.is_none();
+        (!blank).then(|| self.end_line()).filter(|l| !l.is_empty())
+    }
+}
+
+/// Forward one output pipe of a job to the TUI and its `/ps` log until EOF.
+async fn pump_shell_output(
+    mut pipe: impl AsyncRead + Unpin,
+    job_id: u64,
+    log: &crate::procs::ProcLog,
+    tx: &mpsc::UnboundedSender<ShellEvent>,
+) {
+    let mut splitter = LineSplitter::default();
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut last_line = Instant::now();
+    loop {
+        let n = pipe.read(&mut chunk).await.unwrap_or(0);
+        let mut lines = Vec::new();
+        splitter.push(&chunk[..n], &mut lines);
+        if n == 0 {
+            lines.extend(splitter.finish());
+        } else if lines.is_empty() && last_line.elapsed() >= SHELL_PROGRESS_INTERVAL {
+            lines.extend(splitter.sample_progress());
+        }
+        if !lines.is_empty() {
+            last_line = Instant::now();
+            for line in &lines {
+                log.write_line(line);
+            }
+            log.restart_if_larger_than(SHELL_LOG_MAX_BYTES);
+            let _ = tx.send(ShellEvent::Output { job_id, lines });
+        }
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+/// `killpg`; signal 0 only probes whether the group still has members.
+fn signal_group(pid: u32, sig: libc::c_int) -> io::Result<()> {
+    // `killpg(0)` / `killpg(1)` would hit zoe's own group or everything.
+    let pgid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 1)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: plain syscall on a validated group ID.
+    if unsafe { libc::killpg(pgid, sig) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Ask a job's whole process group to stop, waking stopped members so they see the signal.
+fn terminate_group(pid: u32) -> io::Result<()> {
+    signal_group(pid, libc::SIGTERM)?;
+    let _ = signal_group(pid, libc::SIGCONT);
+    Ok(())
+}
+
+/// Start `! <cmd>` in the background, outside the sandbox and network guard, and open its
+/// output panel. Output stays local and never reaches the `Session`.
+fn spawn_shell_job(
+    state: &mut AppState,
+    shell_cmd: String,
+    workdir: &Path,
+    tx: &mpsc::UnboundedSender<ShellEvent>,
+    tasks: &mut JoinSet<()>,
+) {
+    // Forget finished tasks.
+    while tasks.try_join_next().is_some() {}
+    let mut cmd = tokio::process::Command::new(operator_shell());
+    cmd.arg("-c")
+        .arg(&shell_cmd)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: `setsid` is async-signal-safe; it creates a new session and process group
+    // (`pgid == pid`, so `killpg(pid, ...)` still stops the whole job) and detaches `/dev/tty`
+    // so interactive password prompts (`sudo`, `ssh`) fail cleanly instead of drawing over the TUI.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawned = cmd.spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            state.push_notice(format!("[shell error] {e}"), true);
+            return;
+        }
+    };
+    let pid = child.id();
+    let job_id = state.start_shell_job(shell_cmd, pid);
+    let (Some(pid), Some(stdout), Some(stderr)) = (pid, child.stdout.take(), child.stderr.take())
+    else {
+        unreachable!("not yet waited on, both pipes requested");
+    };
+    let log = crate::procs::ProcLog::create_for_pid(pid);
+    let tx = tx.clone();
+    tasks.spawn(async move {
+        let status = {
+            let readers = async {
+                tokio::join!(
+                    pump_shell_output(stdout, job_id, &log, &tx),
+                    pump_shell_output(stderr, job_id, &log, &tx),
+                )
+            };
+            tokio::pin!(readers);
+            let mut drained = false;
+            let status = loop {
+                tokio::select! {
+                    status = child.wait() => break status,
+                    _ = &mut readers, if !drained => drained = true,
+                }
+            };
+            // `cmd &` leaves group members writing to the pipes: the job lasts as long as they
+            // do. A daemon that left the group but kept the pipes does not hold it open.
+            while !drained {
+                let group_gone = signal_group(pid, 0)
+                    .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH));
+                let grace = Duration::from_millis(if group_gone { 500 } else { 200 });
+                drained = tokio::time::timeout(grace, &mut readers).await.is_ok() || group_gone;
+            }
+            status
+        };
+        drop(log);
+        let _ = tx.send(ShellEvent::Exited {
+            job_id,
+            status: status.map_err(|e| e.to_string()),
+        });
+    });
+}
+
+/// Apply a job event; returns whether it changed what is on screen.
+fn handle_shell_event(state: &mut AppState, ev: ShellEvent) -> bool {
+    match ev {
+        ShellEvent::Output { job_id, lines } => state.push_shell_output(job_id, lines),
+        ShellEvent::Exited { job_id, status } => {
+            let Some(job) = state.shell_job(job_id) else {
+                return false;
+            };
+            let preview = shell_cmd_preview(&job.command);
+            let (desc, ok) = match status {
+                Ok(s) => (describe_exit(s), s.success()),
+                Err(e) => (format!("error: {e}"), false),
+            };
+            let notice = format!("$ {preview}  ({desc})");
+            state.finish_shell_job(job_id, desc, ok, notice);
+            true
+        }
+    }
+}
+
+/// Stop every running job when the TUI goes away (quit or reload): their output pipes die with
+/// this process image, and nothing could show or stop them afterwards.
+async fn stop_shell_jobs(
+    state: &mut AppState,
+    rx: &mut mpsc::UnboundedReceiver<ShellEvent>,
+    mut tasks: JoinSet<()>,
+) {
+    while let Ok(ev) = rx.try_recv() {
+        handle_shell_event(state, ev);
+    }
+    for pid in state.shell_jobs.iter().filter(|j| j.is_running()).filter_map(|j| j.pid) {
+        let _ = terminate_group(pid);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    // Dropping a task also removes its `/tmp` log.
+    tasks.shutdown().await;
+}
+
+/// Keys of the shell output panel.
+fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
+    let Overlay::Shell(modal) = &mut state.overlay else {
+        return;
+    };
+    let ctrl_c =
+        key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+    if !ctrl_c && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return;
+    }
+    let page = modal.page.saturating_sub(1).max(1) as isize;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
+        KeyCode::Up => modal.scroll_by(-1),
+        KeyCode::Down => modal.scroll_by(1),
+        KeyCode::PageUp => modal.scroll_by(-page),
+        KeyCode::PageDown => modal.scroll_by(page),
+        KeyCode::Home | KeyCode::Char('g') => modal.scroll_by(isize::MIN),
+        KeyCode::End | KeyCode::Char('G') => modal.scroll_by(isize::MAX),
+        KeyCode::Char('c') if !ctrl_c => {
+            let Some(job) = state.visible_shell_job() else {
+                return;
+            };
+            if job.lines.is_empty() {
+                state.set_status_notice("no output to copy");
+                return;
+            }
+            let text = job.lines.join("\n");
+            let chars = text.chars().count();
+            let label = match clip::copy(&text, &mut io::stdout()) {
+                clip::Copied::Local => format!("copied output ({chars} chars)"),
+                clip::Copied::Osc52 => format!("sent output ({chars} chars) to clipboard"),
+            };
+            state.set_status_notice(label);
+        }
+        KeyCode::Char('k') | KeyCode::Char('c') => {
+            let running = state.visible_shell_job().filter(|j| j.is_running());
+            if let Some(pid) = running.and_then(|j| j.pid) {
+                let msg = match terminate_group(pid) {
+                    Ok(()) => format!("sent SIGTERM to pid {pid}"),
+                    Err(e) => format!("stop pid {pid} failed: {e}"),
+                };
+                state.set_status_notice(msg);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub async fn run_tui(
@@ -1547,6 +1916,9 @@ pub async fn run_tui(
     let mut proc_poll = tokio::time::interval(PROC_POLL_INTERVAL);
     proc_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut proc_scan: Option<tokio::task::JoinHandle<ProcScan>> = None;
+    // Background `! <cmd>` jobs.
+    let (shell_ev_tx, mut shell_ev_rx) = mpsc::unbounded_channel::<ShellEvent>();
+    let mut shell_tasks: JoinSet<()> = JoinSet::new();
 
     // Redraw only when something changed: input and discrete state changes draw at once,
     // streaming-delta bursts are coalesced to at most one frame per `STREAM_FRAME_INTERVAL`.
@@ -1566,6 +1938,7 @@ pub async fn run_tui(
     }
     loop {
         sync_terminal_indicators(&state, &mut last_title, &mut last_osc);
+        dirty |= state.flush_shell_notices();
         if dirty {
             terminal.draw(|f| render::draw(f, &mut state))?;
             last_draw = Instant::now();
@@ -1604,6 +1977,27 @@ pub async fn run_tui(
                     pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
                 }
             }
+            Some(ev) = shell_ev_rx.recv() => {
+                // Bounded drain: a flooding command must not starve the other branches.
+                let mut visible = false;
+                let mut exited = false;
+                let mut next = Some(ev);
+                let mut budget = 64;
+                while let Some(ev) = next {
+                    exited |= matches!(ev, ShellEvent::Exited { .. });
+                    visible |= handle_shell_event(&mut state, ev);
+                    budget -= 1;
+                    next = if budget > 0 { shell_ev_rx.try_recv().ok() } else { None };
+                }
+                if exited {
+                    proc_poll.reset_immediately();
+                }
+                if exited || (visible && last_draw.elapsed() >= STREAM_FRAME_INTERVAL) {
+                    dirty = true;
+                } else if visible {
+                    pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
+                }
+            }
             maybe_call = ws_bridge_rx.recv(), if ws_bridge_open => {
                 let Some(call) = maybe_call else {
                     ws_bridge_open = false;
@@ -1626,6 +2020,11 @@ pub async fn run_tui(
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                         if std::mem::take(&mut state.procs_rescan) {
                             proc_poll.reset_immediately();
+                        }
+                        if let Some(shell_cmd) = state.pending_bg_shell_cmd.take() {
+                            spawn_shell_job(&mut state, shell_cmd, &live_workdir, &shell_ev_tx, &mut shell_tasks);
+                            proc_poll.reset_immediately();
+                            dirty = true;
                         }
                         if let Some(shell_cmd) = state.pending_shell_cmd.take() {
                             // Stop polling the terminal so no keystrokes are stolen from the shell.
@@ -1650,6 +2049,8 @@ pub async fn run_tui(
             }
             _ = proc_poll.tick(), if proc_scan.is_none() => {
                 proc_scan = Some(spawn_proc_scan(&mut state));
+                // Tick the elapsed time in the shell panel.
+                dirty |= state.visible_shell_job().is_some_and(|j| j.is_running());
             }
             res = async { proc_scan.as_mut().expect("guarded by is_some").await }, if proc_scan.is_some() => {
                 proc_scan = None;
@@ -1674,6 +2075,7 @@ pub async fn run_tui(
         }
     }
 
+    stop_shell_jobs(&mut state, &mut shell_ev_rx, shell_tasks).await;
     drop(cmd_tx);
     let _ = worker_handle.await;
     drop(guard);
@@ -2102,6 +2504,7 @@ fn handle_term_event(
                 state.clear_selection();
                 match &mut state.overlay {
                     Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
+                    Overlay::Shell(m) => m.scroll_by(-3),
                     Overlay::Procs(m) => {
                         m.move_by(&state.subprocesses, -1);
                         state.procs_rescan |= m.log_open;
@@ -2123,6 +2526,7 @@ fn handle_term_event(
                         r.diff_scroll =
                             (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
                     }
+                    Overlay::Shell(m) => m.scroll_by(3),
                     Overlay::Procs(m) => {
                         m.move_by(&state.subprocesses, 1);
                         state.procs_rescan |= m.log_open;
@@ -2138,7 +2542,7 @@ fn handle_term_event(
                 }
             }
             MouseEventKind::Down(MouseButton::Left)
-                if matches!(state.overlay, Overlay::None | Overlay::Procs(_)) =>
+                if matches!(state.overlay, Overlay::None | Overlay::Procs(_) | Overlay::Shell(_)) =>
             {
                 let row = m.row as usize;
                 if row < state.visible_row_texts.len() {
@@ -2149,14 +2553,16 @@ fn handle_term_event(
                 }
             }
             MouseEventKind::Drag(MouseButton::Left)
-                if matches!(state.overlay, Overlay::None | Overlay::Procs(_)) =>
+                if matches!(state.overlay, Overlay::None | Overlay::Procs(_) | Overlay::Shell(_)) =>
             {
                 if state.selection_anchor.is_some() && !state.visible_row_texts.is_empty() {
                     let row = (m.row as usize).min(state.visible_row_texts.len() - 1);
                     state.selection_head = Some((row, m.column));
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) if matches!(state.overlay, Overlay::Procs(_)) => {
+            MouseEventKind::Up(MouseButton::Left)
+                if matches!(state.overlay, Overlay::Procs(_) | Overlay::Shell(_)) =>
+            {
                 if let Some((anchor_row, anchor_col)) = state.selection_anchor {
                     if state.selection_head != state.selection_anchor {
                         if let Some(selected) = state.extract_selected_text() {
@@ -2167,6 +2573,8 @@ fn handle_term_event(
                             };
                             state.set_status_notice(label);
                         }
+                    } else if matches!(state.overlay, Overlay::Shell(_)) {
+                        state.shell_click(anchor_row, anchor_col);
                     } else {
                         state.procs_click(anchor_row, anchor_col);
                     }
@@ -2270,6 +2678,15 @@ fn handle_key(
     all_expanded: &mut bool,
 ) {
     if key.kind == KeyEventKind::Release {
+        return;
+    }
+
+    // In a shell panel Ctrl+C stops that job (and never quits zoe, even if it just exited).
+    if matches!(state.overlay, Overlay::Shell(_))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.code == KeyCode::Char('c')
+    {
+        handle_shell_key(state, key);
         return;
     }
 
@@ -2399,6 +2816,12 @@ fn handle_key(
             }
             _ => {}
         }
+        return;
+    }
+
+    // 1d. Active shell output panel (`k` is stop, as in `/ps`)
+    if matches!(state.overlay, Overlay::Shell(_)) {
+        handle_shell_key(state, key);
         return;
     }
 
@@ -2554,7 +2977,16 @@ fn handle_key(
                 match trimmed {
                     "/quit" | "/exit" => state.should_quit = true,
                     _ if trimmed.starts_with('!') => {
-                        state.pending_shell_cmd = Some(trimmed[1..].trim().to_string());
+                        // `!! <cmd>` / bare `!` take over the terminal; `! <cmd>` does not.
+                        let (tty, cmd) = match trimmed.strip_prefix("!!") {
+                            Some(rest) => (true, rest.trim()),
+                            None => (false, trimmed[1..].trim()),
+                        };
+                        if tty || cmd.is_empty() {
+                            state.pending_shell_cmd = Some(cmd.to_string());
+                        } else {
+                            state.pending_bg_shell_cmd = Some(cmd.to_string());
+                        }
                     }
                     "/help" => state.push_notice(state::help_text(), false),
                     _ if slash_arg(trimmed, "/mv").is_some()
@@ -2892,14 +3324,20 @@ mod tests {
             st.set_input(input);
             let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             super::handle_key(st, key, &cmd_tx, &cancel_tx, &mut false);
-            st.pending_shell_cmd.take()
+            (st.pending_shell_cmd.take(), st.pending_bg_shell_cmd.take())
         };
-        assert_eq!(enter(&mut st, " ! "), Some(String::new()));
-        assert_eq!(enter(&mut st, "!ls"), Some("ls".into()));
-        assert_eq!(enter(&mut st, "! a \\\n  b\nc"), Some("a \\\n  b\nc".into()));
+        let tty = |s: &str| (Some(s.to_string()), None);
+        let bg = |s: &str| (None, Some(s.to_string()));
+        for input in ["!", " ! ", "!!", " !!  "] {
+            assert_eq!(enter(&mut st, input), tty(""), "{input:?}");
+        }
+        assert_eq!(enter(&mut st, "!! vim x"), tty("vim x"));
+        assert_eq!(enter(&mut st, "!!top"), tty("top"));
+        assert_eq!(enter(&mut st, "!ls"), bg("ls"));
+        assert_eq!(enter(&mut st, "! a \\\n  b\nc"), bg("a \\\n  b\nc"));
         assert!(st.blocks.is_empty());
         st.streaming = true;
-        assert_eq!(enter(&mut st, "! ls"), None);
+        assert_eq!(enter(&mut st, "! ls"), (None, None));
         assert_eq!(st.input, "! ls");
         assert!(cmd_rx.try_recv().is_err());
     }
@@ -2926,9 +3364,120 @@ mod tests {
                 super::handle_term_event(&mut st, Event::Mouse(ev), &cmd_tx, &cancel_tx, &mut false);
             }
             assert_eq!(st.input, "! ls\npwd");
-            assert_eq!(st.pending_shell_cmd, None);
+            assert_eq!((&st.pending_shell_cmd, &st.pending_bg_shell_cmd), (&None, &None));
         }
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn strip_ansi_removes_escapes_and_controls() {
+        let strip = super::strip_ansi;
+        assert_eq!(strip("\x1b[1;31mred\x1b[0m \x1b[38:2::1:2:3mx\x1b[K"), "red x");
+        assert_eq!(strip("\x1b]0;title\x07a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"), "alink");
+        assert_eq!(strip("\x1bPq#0\x1b\\b\x1b(Bc\x1b7d\u{9b}1me"), "bcde");
+        assert_eq!(strip("a\x08ab\x00\x07\tc"), "ab\tc");
+        assert_eq!(strip("你好\x1b[2m，世界"), "你好，世界");
+        // Truncated or malformed sequences.
+        assert_eq!(strip("a\x1b"), "a");
+        assert_eq!(strip("a\x1b[12"), "a");
+        assert_eq!(strip("a\x1b[1幫"), "a幫");
+    }
+
+    #[test]
+    fn line_splitter_normalizes_newlines_and_progress() {
+        // Chunk boundaries must not matter.
+        let split = |input: &[u8], size: usize| {
+            let mut s = super::LineSplitter::default();
+            let mut out = Vec::new();
+            input.chunks(size).for_each(|c| s.push(c, &mut out));
+            out.extend(s.finish());
+            out
+        };
+        for size in [1, 2, 3, 100] {
+            assert_eq!(split("a\r\n\n你好\x1b[0m\nb".as_bytes(), size), ["a", "", "你好", "b"]);
+            assert_eq!(split(b"1%\r50%\r100%\nend\n", size), ["100%", "end"]);
+            assert_eq!(split(b"1%\r100%\r\x1b[K\nx\r\r\n", size), ["100%", "x"]);
+            assert_eq!(split(b"1%\r2%\r", size), ["2%"]);
+        }
+        let mut s = super::LineSplitter::default();
+        s.push(b"1%\r2%\r3", &mut Vec::new());
+        assert_eq!(s.sample_progress().as_deref(), Some("2%"));
+        assert_eq!(s.sample_progress(), None);
+
+        let big = "幫".repeat(10_000);
+        let parts = split(big.as_bytes(), 1_000);
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), big);
+    }
+
+    /// Feed job events into `st` until every job has finished.
+    async fn run_jobs(
+        st: &mut super::AppState,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::ShellEvent>,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while st.shell_jobs.iter().any(|j| j.is_running()) {
+                let ev = rx.recv().await.unwrap();
+                super::handle_shell_event(st, ev);
+            }
+        })
+        .await
+        .expect("jobs finish");
+    }
+
+    #[tokio::test]
+    async fn background_shell_jobs_run_concurrently_and_stop_as_a_group() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+
+        for cmd in ["printf '\\033[31mout\\033[0m\\n'; pwd; echo err >&2; exit 3", "sleep 300 & sleep 300; true"] {
+            super::spawn_shell_job(&mut st, cmd.into(), dir.path(), &tx, &mut tasks);
+        }
+        let pid = st.shell_jobs[1].pid.unwrap();
+        let log = crate::procs::proc_log_path(pid);
+        assert!(log.exists(), "log available while running");
+
+        // Ctrl+C in the panel stops the visible job's whole group and does not quit zoe.
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
+        assert_eq!(st.active_status_notice(), Some(format!("sent SIGTERM to pid {pid}").as_str()));
+        run_jobs(&mut st, &mut rx).await;
+        super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
+        assert!(!st.should_quit);
+        assert!(!log.exists(), "log removed on exit");
+        assert!(super::signal_group(pid, 0).is_err(), "no survivors");
+        assert_eq!(st.shell_jobs[1].exit_ok, Some(false));
+
+        let job = &st.shell_jobs[0];
+        assert_eq!((job.exit_desc.as_deref(), job.exit_ok), (Some("exit 3"), Some(false)));
+        let wd = dir.path().canonicalize().unwrap();
+        for line in ["out", "err"] {
+            assert!(job.lines.iter().any(|l| l == line), "{line:?} not in {:?}", job.lines);
+        }
+        assert!(job.lines.iter().any(|l| std::path::Path::new(l).canonicalize().is_ok_and(|p| p == wd)));
+        assert_eq!(st.blocks.len(), 2, "one local notice per job");
+
+        let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
+        assert!(matches!(st.overlay, super::Overlay::None));
+    }
+
+    #[tokio::test]
+    async fn quitting_stops_running_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        super::spawn_shell_job(&mut st, "sleep 300".into(), dir.path(), &tx, &mut tasks);
+        let pid = st.shell_jobs[0].pid.unwrap();
+        super::stop_shell_jobs(&mut st, &mut rx, tasks).await;
+        assert!(super::signal_group(pid, 0).is_err());
+        assert!(!crate::procs::proc_log_path(pid).exists());
     }
 
     #[test]

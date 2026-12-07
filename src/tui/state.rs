@@ -6,6 +6,7 @@ use super::render::ConversationCache;
 use crate::session::{
     BlobRef, BoundaryKind, ContentBlock, Message, Role, Session, TimelineEntry, read_blob,
 };
+use ratatui::layout::Rect;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -235,8 +236,9 @@ pub fn help_text() -> String {
         out.push_str(&format!("\n  {usage:<27} {}", c.description));
     }
     for (usage, description) in [
-        ("! <cmd>", "run a shell command outside the sandbox (not shared with the AI)"),
-        ("!", "open an interactive shell outside the sandbox"),
+        ("! <cmd>", "run outside the sandbox in a live overlay; Esc hides to background"),
+        ("!! <cmd>", "run outside the sandbox with full TTY"),
+        ("!", "interactive shell outside the sandbox"),
     ] {
         out.push_str(&format!("\n  {usage:<27} {description}"));
     }
@@ -654,11 +656,97 @@ impl OscProgressState {
     }
 }
 
+/// Max output lines kept per [`ShellJob`].
+pub const SHELL_JOB_MAX_LINES: usize = 4_000;
+/// Max finished [`ShellJob`]s kept.
+const SHELL_JOB_HISTORY: usize = 16;
+
+/// One `! <cmd>` background job. Operator-local: never part of the `Session`.
+#[derive(Debug, Clone)]
+pub struct ShellJob {
+    pub id: u64,
+    /// Process (and process group) ID.
+    pub pid: Option<u32>,
+    pub command: String,
+    pub started_at: Instant,
+    pub finished_at: Option<Instant>,
+    pub exit_desc: Option<String>,
+    pub exit_ok: Option<bool>,
+    pub lines: Vec<String>,
+    /// Oldest lines dropped to stay within [`SHELL_JOB_MAX_LINES`].
+    pub truncated_lines: usize,
+}
+
+impl ShellJob {
+    pub fn is_running(&self) -> bool {
+        self.finished_at.is_none()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.finished_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started_at)
+    }
+
+    /// Append output, returning how many old lines were dropped.
+    pub fn push_lines(&mut self, lines: Vec<String>) -> usize {
+        self.lines.extend(lines);
+        let excess = self.lines.len().saturating_sub(SHELL_JOB_MAX_LINES);
+        self.lines.drain(..excess);
+        self.truncated_lines += excess;
+        excess
+    }
+}
+
+/// Live output panel of one [`ShellJob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellModal {
+    pub job_id: u64,
+    /// First visible wrapped row (kept at the bottom while `follow`).
+    pub scroll: usize,
+    pub follow: bool,
+    /// Largest valid `scroll` as of the most recent draw.
+    pub max_scroll: usize,
+    /// Visible body rows as of the most recent draw.
+    pub page: usize,
+}
+
+impl ShellModal {
+    pub fn new(job_id: u64) -> Self {
+        Self {
+            job_id,
+            scroll: 0,
+            follow: true,
+            max_scroll: 0,
+            page: 0,
+        }
+    }
+
+    /// Scrolling up stops following; reaching the bottom resumes it.
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll = self.scroll.saturating_add_signed(delta).min(self.max_scroll);
+        self.follow = delta >= 0 && self.scroll >= self.max_scroll;
+    }
+
+    /// Re-clamp after layout found `rows` wrapped rows in a `page`-row viewport.
+    pub fn sync_layout(&mut self, rows: usize, page: usize) {
+        self.page = page;
+        self.max_scroll = rows.saturating_sub(page);
+        self.follow |= self.max_scroll == 0;
+        self.scroll = if self.follow {
+            self.max_scroll
+        } else {
+            self.scroll.min(self.max_scroll)
+        };
+    }
+}
+
 pub enum Overlay {
     None,
     Rewind(RewindModal),
     ModelPicker(ModelPickerModal),
     Procs(ProcsModal),
+    Shell(ShellModal),
 }
 
 pub struct AppState {
@@ -743,9 +831,18 @@ pub struct AppState {
     pub procs_popup_rect: Option<(u16, u16, u16, u16)>,
     /// `/ps` kill to perform (off the event loop) on the next scan.
     pub pending_kill: Option<u32>,
-    /// Operator shell escape (`! <cmd>`, empty = interactive) for the event loop to run
-    /// outside the sandbox. Only ever set from an Enter key press.
+    /// Full-TTY operator shell escape (`!! <cmd>`, empty = interactive) for the event loop to
+    /// run outside the sandbox. Only ever set from an Enter key press.
     pub pending_shell_cmd: Option<String>,
+    /// Background operator shell command (`! <cmd>`), same rules as `pending_shell_cmd`.
+    pub pending_bg_shell_cmd: Option<String>,
+    /// `! <cmd>` jobs, oldest first.
+    pub shell_jobs: Vec<ShellJob>,
+    next_shell_job_id: u64,
+    /// Job notices held back while a turn streams, so they do not split the assistant's text.
+    deferred_shell_notices: Vec<(String, bool)>,
+    /// `Overlay::Shell` popup outer area from the most recent draw.
+    pub shell_popup_rect: Option<Rect>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
     /// or while background subprocesses run (quarter circle, every second tick).
     pub title_spinner: usize,
@@ -844,6 +941,11 @@ impl AppState {
             procs_popup_rect: None,
             pending_kill: None,
             pending_shell_cmd: None,
+            pending_bg_shell_cmd: None,
+            shell_jobs: Vec::new(),
+            next_shell_job_id: 0,
+            deferred_shell_notices: Vec::new(),
+            shell_popup_rect: None,
             title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
@@ -1150,6 +1252,96 @@ impl AppState {
             return;
         }
         if self.procs_popup_rect.is_some_and(|r| !inside(r)) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    /// Register a started `! <cmd>` job and open its output panel. Returns the job ID.
+    pub fn start_shell_job(&mut self, command: String, pid: Option<u32>) -> u64 {
+        self.next_shell_job_id += 1;
+        let id = self.next_shell_job_id;
+        self.shell_jobs.push(ShellJob {
+            id,
+            pid,
+            command,
+            started_at: Instant::now(),
+            finished_at: None,
+            exit_desc: None,
+            exit_ok: None,
+            lines: Vec::new(),
+            truncated_lines: 0,
+        });
+        self.overlay = Overlay::Shell(ShellModal::new(id));
+        id
+    }
+
+    pub fn shell_job(&self, id: u64) -> Option<&ShellJob> {
+        self.shell_jobs.iter().find(|j| j.id == id)
+    }
+
+    /// Job shown by the open `Overlay::Shell`.
+    pub fn visible_shell_job(&self) -> Option<&ShellJob> {
+        match &self.overlay {
+            Overlay::Shell(m) => self.shell_job(m.job_id),
+            _ => None,
+        }
+    }
+
+    /// Append job output; returns whether it is on screen.
+    pub fn push_shell_output(&mut self, id: u64, lines: Vec<String>) -> bool {
+        let Some(job) = self.shell_jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        let dropped = job.push_lines(lines);
+        match &mut self.overlay {
+            Overlay::Shell(m) if m.job_id == id => {
+                if !m.follow {
+                    // Keep roughly the same text in view (exact for unwrapped lines).
+                    m.scroll = m.scroll.saturating_sub(dropped);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record a job's exit, with `notice` as its conversation line, and trim old history.
+    pub fn finish_shell_job(&mut self, id: u64, desc: String, ok: bool, notice: String) {
+        let Some(job) = self.shell_jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        job.finished_at = Some(Instant::now());
+        job.exit_desc = Some(desc.clone());
+        job.exit_ok = Some(ok);
+        self.set_status_notice(format!("shell command: {desc}"));
+        self.deferred_shell_notices.push((notice, !ok));
+        self.flush_shell_notices();
+
+        let shown = self.visible_shell_job().map(|j| j.id);
+        let finished = self.shell_jobs.iter().filter(|j| !j.is_running()).count();
+        let mut excess = finished.saturating_sub(SHELL_JOB_HISTORY);
+        self.shell_jobs.retain(|j| {
+            let evict = excess > 0 && !j.is_running() && Some(j.id) != shown;
+            excess -= evict as usize;
+            !evict
+        });
+    }
+
+    /// Push held-back job notices unless a turn is streaming; returns whether any were pushed.
+    pub fn flush_shell_notices(&mut self) -> bool {
+        if self.streaming || self.deferred_shell_notices.is_empty() {
+            return false;
+        }
+        for (text, is_error) in std::mem::take(&mut self.deferred_shell_notices) {
+            self.push_notice(text, is_error);
+        }
+        true
+    }
+
+    /// Plain (non-drag) left click while `Overlay::Shell` is open: outside the popup hides it.
+    pub fn shell_click(&mut self, row: usize, col: u16) {
+        let pos = ratatui::layout::Position::new(col, row.min(u16::MAX as usize) as u16);
+        if self.shell_popup_rect.is_some_and(|r| !r.contains(pos)) {
             self.overlay = Overlay::None;
         }
     }
@@ -2573,7 +2765,71 @@ mod tests {
         }
         let requires: Vec<_> = SLASH_COMMANDS.iter().filter(|c| c.requires_arg).map(|c| c.name).collect();
         assert_eq!(requires, ["/effort", "/allow", "/mv", "/cd"]);
-        assert!(help.contains("! <cmd>") && help.contains("outside the sandbox"));
+        for usage in ["\n  ! <cmd> ", "\n  !! <cmd> ", "\n  ! "] {
+            assert!(help.contains(usage), "{usage:?}");
+        }
+        assert!(help.contains("outside the sandbox"));
+    }
+
+    #[test]
+    fn shell_jobs_cap_lines_and_finished_history() {
+        let mut s = st();
+        let id = s.start_shell_job("seq".into(), Some(7));
+        let numbered = |r: std::ops::Range<usize>| r.map(|i| i.to_string()).collect::<Vec<_>>();
+        assert!(s.push_shell_output(id, numbered(0..3_999)));
+        assert!(s.push_shell_output(id, numbered(3_999..4_010)));
+        let job = s.shell_job(id).unwrap();
+        assert_eq!((job.lines.len(), job.truncated_lines), (4_000, 10));
+        assert_eq!((job.lines[0].as_str(), job.lines[3_999].as_str()), ("10", "4009"));
+
+        // Hidden jobs keep collecting; the running one and the one on screen are never evicted.
+        s.overlay = Overlay::None;
+        assert!(!s.push_shell_output(id, vec!["x".into()]));
+        let first = s.start_shell_job("a".into(), None);
+        for _ in 0..20 {
+            let j = s.start_shell_job("b".into(), None);
+            s.overlay = Overlay::Shell(ShellModal::new(first));
+            s.finish_shell_job(first, "exit 0".into(), true, "n".into());
+            s.finish_shell_job(j, "exit 1".into(), false, "n".into());
+        }
+        assert!(s.shell_job(id).is_some_and(ShellJob::is_running));
+        assert!(s.shell_job(first).is_some());
+        assert_eq!(s.shell_jobs.len(), 1 + SHELL_JOB_HISTORY);
+    }
+
+    #[test]
+    fn shell_exit_notice_waits_for_streaming_to_end() {
+        let mut s = st();
+        let id = s.start_shell_job("make".into(), Some(7));
+        s.streaming = true;
+        s.apply_agent_event(AgentEvent::TextDelta("hel".into()));
+        s.finish_shell_job(id, "exit 2".into(), false, "$ make  (exit 2)".into());
+        s.apply_agent_event(AgentEvent::TextDelta("lo".into()));
+        assert!(!s.flush_shell_notices());
+        assert!(matches!(s.blocks.as_slice(), [Block::Assistant { text }] if text == "hello"));
+        s.streaming = false;
+        assert!(s.flush_shell_notices() && !s.flush_shell_notices());
+        assert!(matches!(
+            s.blocks.last(),
+            Some(Block::Notice { text, is_error: true }) if text == "$ make  (exit 2)"
+        ));
+        assert!(s.visible_shell_job().is_some(), "panel stays open after exit");
+    }
+
+    #[test]
+    fn shell_modal_scroll_and_follow() {
+        let mut m = ShellModal::new(1);
+        m.sync_layout(100, 20);
+        assert_eq!((m.scroll, m.follow), (80, true));
+        m.scroll_by(-3);
+        assert_eq!((m.scroll, m.follow), (77, false));
+        m.sync_layout(110, 20);
+        assert_eq!((m.scroll, m.follow), (77, false), "output does not move the view");
+        m.scroll_by(100);
+        assert_eq!((m.scroll, m.follow), (90, true));
+        m.scroll_by(-1);
+        m.sync_layout(5, 20);
+        assert_eq!((m.scroll, m.follow), (0, true), "everything fits");
     }
 
     #[test]

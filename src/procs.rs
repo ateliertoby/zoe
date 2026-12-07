@@ -4,7 +4,8 @@
 //! Discovery shells out to `ps` from the unsandboxed parent, walks the parent→children tree
 //! from a root PID, and folds harness plumbing (`sandbox-exec`, `agy acp`, the persistent
 //! Claude Code client, `sh -c` wrappers) so only the meaningful commands remain. `zoe delegate`
-//! / `zoe review` tee their progress into a per-PID [`ProcLog`] that `/ps` can tail live.
+//! / `zoe review` (and the TUI, for `! <cmd>` jobs) tee output into a per-PID [`ProcLog`] that
+//! `/ps` can tail live.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -26,7 +27,7 @@ pub struct SubprocessInfo {
     pub label: String,
     /// Full command line as reported by `ps`.
     pub command: String,
-    /// Live log written by a `zoe delegate` / `zoe review` child, when present.
+    /// Live log of this process or of the nearest ancestor below the root that has one.
     pub log_path: Option<PathBuf>,
 }
 
@@ -61,13 +62,33 @@ pub fn scan_descendants(root_pid: u32) -> Vec<SubprocessInfo> {
         return Vec::new();
     };
     let mut procs = parse_ps_table(&raw, root_pid);
+    let parents: HashMap<u32, u32> = parse_rows(&raw).iter().map(|r| (r.pid, r.ppid)).collect();
     for p in &mut procs {
-        let path = proc_log_path(p.pid);
-        if is_own_regular_file(&path) {
-            p.log_path = Some(path);
-        }
+        p.log_path = find_log_path(p.pid, root_pid, &parents, |pid| {
+            let path = proc_log_path(pid);
+            is_own_regular_file(&path).then_some(path)
+        });
     }
     procs
+}
+
+/// Log of `pid` itself or of its nearest ancestor strictly below `root_pid`: a command's log is
+/// often keyed by the PID of the folded `sh -c` wrapper above it.
+fn find_log_path(
+    pid: u32,
+    root_pid: u32,
+    parents: &HashMap<u32, u32>,
+    log_of: impl Fn(u32) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut cur = pid;
+    while cur != root_pid && seen.insert(cur) {
+        if let Some(path) = log_of(cur) {
+            return Some(path);
+        }
+        cur = *parents.get(&cur)?;
+    }
+    None
 }
 
 /// `ps` format shared by every scan (`stat` lets zombies be filtered out).
@@ -444,7 +465,7 @@ fn parse_etime(s: &str) -> Option<u64> {
 }
 
 /// Compact elapsed display: `18s`, `1m12s`, `1h05m`, `1d02h`.
-fn format_elapsed(secs: u64) -> String {
+pub(crate) fn format_elapsed(secs: u64) -> String {
     match secs {
         s if s < 60 => format!("{s}s"),
         s if s < 3_600 => format!("{}m{:02}s", s / 60, s % 60),
@@ -487,7 +508,7 @@ fn is_own_regular_file(path: &Path) -> bool {
     }
 }
 
-/// Per-process live progress log at [`proc_log_path`]`(std::process::id())`, removed on drop.
+/// Per-process live progress log at [`proc_log_path`], removed on drop.
 /// Every operation is best-effort: a log that cannot be created silently becomes a no-op.
 pub struct ProcLog {
     path: PathBuf,
@@ -497,6 +518,11 @@ pub struct ProcLog {
 impl ProcLog {
     pub fn create() -> Self {
         Self::create_at(proc_log_path(std::process::id()))
+    }
+
+    /// Log for a child process whose output the caller tees.
+    pub fn create_for_pid(pid: u32) -> Self {
+        Self::create_at(proc_log_path(pid))
     }
 
     fn create_at(path: PathBuf) -> Self {
@@ -523,6 +549,17 @@ impl ProcLog {
         if let Some(mut f) = self.file.as_ref() {
             let _ = f.write_all(format!("{}\n", line.trim_end_matches('\n')).as_bytes());
             let _ = f.flush();
+        }
+    }
+
+    /// Start the log over once it exceeds `max_bytes` (only its tail is ever read), so a chatty
+    /// long-running command cannot fill the disk.
+    pub fn restart_if_larger_than(&self, max_bytes: u64) {
+        if let Some(mut f) = self.file.as_ref()
+            && f.metadata().is_ok_and(|m| m.len() > max_bytes)
+            && f.set_len(0).is_ok()
+        {
+            let _ = f.seek(SeekFrom::Start(0));
         }
     }
 }
@@ -795,6 +832,74 @@ mod tests {
         let p = proc_log_path(4242);
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("zoe-proc-") && name.ends_with("-4242.log"), "{name}");
+    }
+
+    #[test]
+    fn log_path_falls_back_to_nearest_ancestor_below_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |pid: u32| dir.path().join(format!("{pid}.log"));
+        let log_of = |pid: u32| Some(file(pid)).filter(|p| is_own_regular_file(p));
+        let parents: HashMap<u32, u32> =
+            parse_rows(&table()).iter().map(|r| (r.pid, r.ppid)).collect();
+        let find = |pid| find_log_path(pid, ROOT, &parents, log_of);
+
+        // The root's own log never leaks into its children.
+        std::fs::write(file(ROOT), "").unwrap();
+        assert_eq!(find(121), None);
+        // 121 (`cargo`) is surfaced; its `zsh -c` wrapper 120 owns the log.
+        std::fs::write(file(120), "").unwrap();
+        assert_eq!(find(121), Some(file(120)));
+        assert_eq!(find(142), None, "unrelated subtree");
+        // Its own log wins.
+        std::fs::write(file(121), "").unwrap();
+        assert_eq!(find(121), Some(file(121)));
+        // Cycles and unknown parents terminate.
+        let cyclic = HashMap::from([(1, 2), (2, 1)]);
+        assert_eq!(find_log_path(1, ROOT, &cyclic, |_| None), None);
+        assert_eq!(find_log_path(9, ROOT, &cyclic, |_| None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_surfaces_wrapper_log_on_child_command() {
+        use std::os::unix::process::CommandExt;
+        if run_ps().is_none() {
+            return; // `ps` is unavailable inside some sandboxes.
+        }
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30; true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let log = ProcLog::create_for_pid(sh.id());
+        let mut found = None;
+        for _ in 0..100 {
+            found = scan_descendants(std::process::id())
+                .into_iter()
+                .find(|p| p.ppid == sh.id());
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // SAFETY: signals the process group created above, whose leader is not yet reaped.
+        unsafe { libc::killpg(sh.id() as libc::pid_t, libc::SIGKILL) };
+        sh.wait().unwrap();
+        assert_eq!(found.expect("child listed").log_path.as_deref(), Some(log.path()));
+    }
+
+    #[test]
+    fn proc_log_restarts_past_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = ProcLog::create_at(dir.path().join("x.log"));
+        log.write_line("0123456789");
+        log.restart_if_larger_than(100);
+        log.write_line("more");
+        log.restart_if_larger_than(10);
+        log.write_line("new");
+        assert_eq!(std::fs::read_to_string(log.path()).unwrap(), "new\n");
     }
 
     #[test]
