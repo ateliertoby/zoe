@@ -622,7 +622,7 @@ async fn run_chat_plain(
         }
         if let Some(rest) = input.strip_prefix("/rewind") {
             match rest.trim().parse::<usize>() {
-                Ok(step) => match agent.physics_mut().snapshots_mut().rewind(step) {
+                Ok(step) => match agent.rewind(step) {
                     Ok(rep) => eprintln!(
                         "[zoe] rewound disk to step #{} (restored={}, removed={}, {}ms)",
                         rep.target_step, rep.restored, rep.removed, rep.duration_ms

@@ -211,6 +211,21 @@ pub struct SessionModelState {
     pub reasoning_effort: Option<String>,
 }
 
+/// Remote ACP session holding this conversation, so `/reload` and `--resume` can reattach
+/// to it with `session/resume` instead of replaying a truncated text handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAcpState {
+    pub session_id: String,
+    /// Agent command line the session belongs to (`AcpClient::agent_key`).
+    pub agent_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEntry {
@@ -253,6 +268,20 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// Remote ACP session state after a turn; no `session_id` invalidates any prior one.
+    AcpSession {
+        ts_unix_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +306,7 @@ pub struct Session {
     message_timestamps: Vec<Option<u64>>,
     boundaries: Vec<Boundary>,
     last_model: Option<SessionModelState>,
+    last_acp_session: Option<SessionAcpState>,
     workdir: PathBuf,
     parent_session_id: Option<String>,
 }
@@ -309,6 +339,7 @@ impl Session {
             message_timestamps: Vec::new(),
             boundaries: Vec::new(),
             last_model,
+            last_acp_session: None,
             workdir: workdir.to_path_buf(),
             parent_session_id: None,
         };
@@ -339,6 +370,7 @@ impl Session {
                 model: model.to_string(),
                 reasoning_effort: None,
             }),
+            last_acp_session: None,
             workdir: PathBuf::new(),
             parent_session_id: None,
         }
@@ -358,6 +390,7 @@ impl Session {
         let mut message_timestamps = Vec::new();
         let mut boundaries = Vec::new();
         let mut last_model = None;
+        let mut last_acp_session = None;
         let mut workdir = PathBuf::new();
         let mut parent_session_id = None;
 
@@ -414,14 +447,37 @@ impl Session {
                     messages.truncate(keep_messages);
                     message_timestamps.truncate(keep_messages);
                     truncate_boundaries(&mut boundaries, keep_messages);
+                    // The remote session still holds the rewound turns.
+                    last_acp_session = None;
                 }
                 SessionEntry::ContextBoundary {
                     boundary, summary, ..
-                } => boundaries.push(Boundary {
-                    at: messages.len(),
-                    kind: boundary,
-                    summary,
-                }),
+                } => {
+                    boundaries.push(Boundary {
+                        at: messages.len(),
+                        kind: boundary,
+                        summary,
+                    });
+                    last_acp_session = None;
+                }
+                SessionEntry::AcpSession {
+                    session_id,
+                    agent_key,
+                    workdir,
+                    context_tokens,
+                    cached_tokens,
+                    ..
+                } => {
+                    last_acp_session = session_id.zip(agent_key).map(|(session_id, agent_key)| {
+                        SessionAcpState {
+                            session_id,
+                            agent_key,
+                            workdir,
+                            context_tokens,
+                            cached_tokens,
+                        }
+                    });
+                }
             }
         }
 
@@ -446,6 +502,7 @@ impl Session {
             message_timestamps,
             boundaries,
             last_model,
+            last_acp_session,
             workdir,
             parent_session_id,
         })
@@ -473,6 +530,29 @@ impl Session {
             reasoning_effort,
         })?;
         self.last_model = Some(state);
+        Ok(())
+    }
+
+    /// Remote ACP session to resume, unless a later rewind / boundary invalidated it.
+    pub fn last_acp_session(&self) -> Option<&SessionAcpState> {
+        self.last_acp_session.as_ref()
+    }
+
+    /// Persist the remote ACP session (`None` invalidates it). Unchanged state is not re-logged.
+    pub fn record_acp_session(&mut self, state: Option<SessionAcpState>) -> Result<()> {
+        if self.last_acp_session == state {
+            return Ok(());
+        }
+        let s = state.as_ref();
+        self.append_entry(&SessionEntry::AcpSession {
+            ts_unix_ms: now_unix_ms(),
+            session_id: s.map(|s| s.session_id.clone()),
+            agent_key: s.map(|s| s.agent_key.clone()),
+            workdir: s.and_then(|s| s.workdir.clone()),
+            context_tokens: s.and_then(|s| s.context_tokens),
+            cached_tokens: s.and_then(|s| s.cached_tokens),
+        })?;
+        self.last_acp_session = state;
         Ok(())
     }
 
@@ -537,7 +617,7 @@ impl Session {
                         SessionEntry::ModelChange { model: m, .. } => model = m,
                         SessionEntry::Message { message, .. } => msgs.push(message),
                         SessionEntry::Rewind { keep_messages, .. } => msgs.truncate(keep_messages),
-                        SessionEntry::ContextBoundary { .. } => {}
+                        SessionEntry::ContextBoundary { .. } | SessionEntry::AcpSession { .. } => {}
                     }
                 }
             }
@@ -717,6 +797,7 @@ impl Session {
             boundary: kind,
             summary: summary.clone(),
         })?;
+        self.last_acp_session = None;
         let at = self.messages.len();
         self.boundaries.push(Boundary { at, kind, summary });
         // Pre-boundary turns are out of the model's view: drop their in-memory copies of
@@ -813,6 +894,7 @@ impl Session {
         self.messages.clear();
         self.message_timestamps.clear();
         self.boundaries = vec![Boundary { at: 0, kind, summary }];
+        self.last_acp_session = None;
         Ok(Some(self.id.clone()))
     }
 
@@ -888,6 +970,7 @@ impl Session {
         self.messages.truncate(keep);
         self.message_timestamps.truncate(keep);
         truncate_boundaries(&mut self.boundaries, keep);
+        self.last_acp_session = None;
         Ok(())
     }
 
@@ -1267,6 +1350,79 @@ mod tests {
 
         let list = Session::list(&sdir).unwrap();
         assert_eq!(list[0].model, "claude-opus-5-5");
+    }
+
+    fn acp_state(id: &str) -> SessionAcpState {
+        SessionAcpState {
+            session_id: id.into(),
+            agent_key: r#"["agy",["acp"]]"#.into(),
+            workdir: Some(PathBuf::from("/w")),
+            context_tokens: Some(42_000),
+            cached_tokens: Some(40_000),
+        }
+    }
+
+    #[test]
+    fn acp_session_persists_and_latest_record_wins() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = Session::create(&dir, tmp.path(), "m").unwrap();
+        assert_eq!(s.last_acp_session(), None);
+        s.push(Message::user_text("hi")).unwrap();
+        s.record_acp_session(Some(acp_state("r1"))).unwrap();
+        // Absent optional fields round-trip as `None`.
+        let bare = SessionAcpState { workdir: None, context_tokens: None, cached_tokens: None, ..acp_state("r2") };
+        s.record_acp_session(Some(bare.clone())).unwrap();
+        assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), Some(&bare));
+        s.record_acp_session(Some(acp_state("r3"))).unwrap();
+
+        let reopened = Session::open(s.path()).unwrap();
+        assert_eq!(reopened.last_acp_session(), Some(&acp_state("r3")));
+        assert_eq!(s.last_acp_session(), reopened.last_acp_session());
+        assert_eq!(reopened.messages().len(), 1, "ACP entries are not messages");
+        assert_eq!(Session::list(&dir).unwrap()[0].message_count, 1);
+
+        // Unchanged state does not grow the log.
+        let len = fs::metadata(s.path()).unwrap().len();
+        s.record_acp_session(Some(acp_state("r3"))).unwrap();
+        assert_eq!(fs::metadata(s.path()).unwrap().len(), len);
+
+        // An id without its agent is unusable and must not be resumed.
+        s.append_entry(&SessionEntry::AcpSession {
+            ts_unix_ms: 1,
+            session_id: Some("r4".into()),
+            agent_key: None,
+            workdir: None,
+            context_tokens: None,
+            cached_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), None);
+    }
+
+    #[test]
+    fn acp_session_is_invalidated_by_rewind_boundaries_rollover_and_none() {
+        let cases: [(&str, fn(&mut Session)); 5] = [
+            ("rewind", |s| s.rewind(1, 0).unwrap()),
+            ("clear", |s| s.push_boundary(BoundaryKind::Clear, None).unwrap()),
+            ("compact", |s| s.push_boundary(BoundaryKind::Compact, Some("sum".into())).unwrap()),
+            ("rollover", |s| {
+                s.rollover_if_needed(0, BoundaryKind::Clear, None).unwrap().unwrap();
+            }),
+            ("none", |s| s.record_acp_session(None).unwrap()),
+        ];
+        for (name, invalidate) in cases {
+            let tmp = TempDir::new().unwrap();
+            let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+            s.push(Message::user_text("hi")).unwrap();
+            s.record_acp_session(Some(acp_state("r1"))).unwrap();
+            invalidate(&mut s);
+            assert_eq!(s.last_acp_session(), None, "{name}: in memory");
+            assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), None, "{name}: reopened");
+            // The same remote state recorded afterwards counts again.
+            s.record_acp_session(Some(acp_state("r1"))).unwrap();
+            assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), Some(&acp_state("r1")), "{name}");
+        }
     }
 
     #[test]

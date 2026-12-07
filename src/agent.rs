@@ -2,8 +2,9 @@ use crate::acp::AcpClient;
 use crate::claude::ClaudeClient;
 use crate::config::{ProviderKind, ResolvedModel};
 use crate::physics::PhysicsRuntime;
+use crate::physics::snapshot::RewindReport;
 use crate::provider::{CompletionRequest, LlmProvider, StreamEvent, Usage, build_provider};
-use crate::session::{BoundaryKind, ContentBlock, Message, Role, Session};
+use crate::session::{BoundaryKind, ContentBlock, Message, Role, Session, SessionAcpState};
 use crate::tools::{execute_tool, summarize_call, tool_definitions};
 use anyhow::Result;
 use serde_json::Value;
@@ -166,6 +167,8 @@ pub struct Agent {
     max_tool_rounds: usize,
     /// Prompt size of the most recent request in the current context (0 after a boundary).
     last_input_tokens: u64,
+    /// Cached share of the most recent request, reset together with the context.
+    last_cached_tokens: u64,
     /// Skip the end-of-turn soft-threshold auto-compact; the caller hands off instead
     /// (e.g. a brief-backed auto-clear). The mid-turn hard ceiling still compacts.
     defer_soft_compact: bool,
@@ -212,11 +215,37 @@ impl Agent {
             compact_buffer_tokens: DEFAULT_COMPACT_BUFFER_TOKENS,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             last_input_tokens: 0,
+            last_cached_tokens: 0,
             defer_soft_compact: false,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         };
         agent.refresh_prompts();
+        agent.restore_acp_session();
         agent
+    }
+
+    /// Queue the persisted remote ACP session for `session/resume` if it belongs to this agent
+    /// and workdir. Otherwise invalidate it: turns taken from here on would be missing from it.
+    fn restore_acp_session(&mut self) {
+        let Some(saved) = self.session.last_acp_session().cloned() else {
+            return;
+        };
+        match &mut self.backend {
+            Backend::Acp(acp)
+                if saved.agent_key == acp.agent_key()
+                    && saved.workdir.as_deref() == Some(self.workdir.as_path()) =>
+            {
+                acp.set_resume_session_id(Some(saved.session_id));
+                self.last_input_tokens = saved.context_tokens.unwrap_or(0);
+                self.last_cached_tokens = saved.cached_tokens.unwrap_or(0);
+            }
+            _ => self.forget_acp_session(),
+        }
+    }
+
+    /// Invalidate the persisted ACP session so a later reload never resumes it.
+    fn forget_acp_session(&mut self) {
+        let _ = self.session.record_acp_session(None);
     }
 
     /// Rebuild the system prompt (LLM) / first-prompt instructions (ACP) for the backend.
@@ -299,6 +328,11 @@ impl Agent {
         self.last_input_tokens
     }
 
+    /// Cached prompt tokens reported with the most recent request.
+    pub fn last_cached_tokens(&self) -> u64 {
+        self.last_cached_tokens
+    }
+
     /// Leave the end-of-turn soft-threshold handoff to the caller (see `over_soft_limit`).
     pub fn set_defer_soft_compact(&mut self, defer: bool) {
         self.defer_soft_compact = defer;
@@ -365,6 +399,8 @@ impl Agent {
     /// `Active model:` line reflects the new model and effort on the next turn.
     pub fn set_provider(&mut self, provider: Box<dyn LlmProvider>) {
         self.backend = Backend::Llm(provider);
+        self.forget_acp_session();
+        self.last_cached_tokens = 0;
         self.refresh_prompts();
     }
 
@@ -382,7 +418,11 @@ impl Agent {
             Backend::Claude(c) if resolved.provider == ProviderKind::ClaudeCode && c.same_agent(resolved) => {
                 c.reconfigure(&resolved.model, resolved.reasoning_effort.clone());
             }
-            _ => self.backend = Backend::from_resolved(resolved)?,
+            _ => {
+                self.backend = Backend::from_resolved(resolved)?;
+                self.forget_acp_session();
+                self.last_cached_tokens = 0;
+            }
         }
         self.resolved = Some(resolved.clone());
         let selector = format!("{}/{}", resolved.name, resolved.model);
@@ -494,8 +534,22 @@ impl Agent {
             handoff,
         )?;
         self.last_input_tokens = 0;
+        self.last_cached_tokens = 0;
         self.reset_acp_session();
         Ok(())
+    }
+
+    /// Restore the workspace to snapshot `step` (`/rewind`). An ACP agent's remote session
+    /// still remembers the undone changes, so it is dropped and never resumed.
+    pub fn rewind(&mut self, step: usize) -> Result<RewindReport> {
+        let report = self.physics.snapshots_mut().rewind(step)?;
+        if self.is_acp() {
+            self.forget_acp_session();
+            self.last_input_tokens = 0;
+            self.last_cached_tokens = 0;
+            self.reset_acp_session();
+        }
+        Ok(report)
     }
 
     /// Queue a concise 3-layer handoff for the next fresh external agent session (e.g. when
@@ -515,7 +569,11 @@ impl Agent {
     fn seed_acp_session(&mut self) {
         if self.backend.external_needs_seed() {
             let context = render_context(&self.session.context_messages());
-            self.backend.reset_external_session(context);
+            match &mut self.backend {
+                // Keeps a queued `session/resume`; the context only backs a fresh session.
+                Backend::Acp(acp) => acp.set_fallback_handoff(context),
+                other => other.reset_external_session(context),
+            }
         }
     }
 
@@ -528,6 +586,7 @@ impl Agent {
             } else {
                 acp.reset_session(None);
             }
+            self.forget_acp_session();
         }
     }
 
@@ -563,12 +622,12 @@ impl Agent {
                 && (needs_reset || !acp.is_session_live());
             if !retryable {
                 if needs_reset {
-                    acp.reset_session(None);
+                    self.drop_acp_session(false);
                 }
                 return Err(err);
             }
             retried = true;
-            acp.shutdown();
+            self.drop_acp_session(true);
             self.seed_acp_session();
         }
     }
@@ -636,6 +695,7 @@ impl Agent {
             self.session
                 .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
             self.last_input_tokens = 0;
+            self.last_cached_tokens = 0;
             self.reset_acp_session();
             return Ok(summary);
         }
@@ -660,6 +720,7 @@ impl Agent {
         self.session
             .push_boundary(BoundaryKind::Compact, Some(summary.clone()))?;
         self.last_input_tokens = 0;
+        self.last_cached_tokens = 0;
         Ok(summary)
     }
 
@@ -765,7 +826,7 @@ impl Agent {
             round += 1;
             let context = self.session.context_messages();
 
-            let (thinking, thinking_sig, reasoning_items, text, tool_calls, input_tokens) = {
+            let (thinking, thinking_sig, reasoning_items, text, tool_calls, usage_tokens) = {
                 let mut attempt = 0usize;
                 loop {
                     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -785,7 +846,7 @@ impl Agent {
                         let mut text = String::new();
                         let mut tool_calls: Vec<(String, String, Value, Option<Value>)> =
                             Vec::new();
-                        let mut input_tokens: Option<u64> = None;
+                        let mut usage_tokens: Option<(u64, u64)> = None;
 
                         while let Some(ev) = rx.recv().await {
                             match ev {
@@ -817,7 +878,7 @@ impl Agent {
                                     tool_calls.push((id, name, input, extra_content));
                                 }
                                 StreamEvent::Usage(u) => {
-                                    input_tokens = Some(u.input_tokens);
+                                    usage_tokens = Some((u.input_tokens, u.cached_tokens));
                                     let _ = events_fwd.send(AgentEvent::Usage(u));
                                 }
                                 StreamEvent::QuotaInfo(q) => {
@@ -831,7 +892,7 @@ impl Agent {
                             reasoning_items,
                             text,
                             tool_calls,
-                            input_tokens,
+                            usage_tokens,
                         )
                     });
 
@@ -871,8 +932,9 @@ impl Agent {
                     }
                 }
             };
-            if let Some(n) = input_tokens {
-                self.last_input_tokens = n;
+            if let Some((input, cached)) = usage_tokens {
+                self.last_input_tokens = input;
+                self.last_cached_tokens = cached;
             }
 
             // Assemble and persist the assistant message.
@@ -1069,6 +1131,11 @@ impl Agent {
                 }
                 Err(err) if is_turn_cancelled(&err) => {
                     // The Law 1 snapshot above already recorded any partial disk mutations.
+                    // A killed agent restarts on a new session, so a reload must not go back
+                    // to the old one.
+                    if self.backend.external_needs_seed() {
+                        self.forget_acp_session();
+                    }
                     self.record_cancelled_turn(TurnCancelled::cancelled_partial_text(&err))?;
                     return Err(err);
                 }
@@ -1122,6 +1189,26 @@ impl Agent {
         };
 
         let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
+        // When ACP reports `usage_update.used`, `result.usage.cached_tokens` sums across all
+        // internal tool rounds and is not comparable to `used` (matching live `ContextUsage`).
+        let cached = if turn.context_used.is_some() {
+            None
+        } else {
+            turn.usage.as_ref().map(|u| u.cached_tokens)
+        };
+        self.last_cached_tokens = cached.unwrap_or(0);
+        // Before `finish_external_turn`, whose auto-compact may invalidate it again.
+        if let Backend::Acp(acp) = &self.backend
+            && let Some(sid) = acp.session_id()
+        {
+            let _ = self.session.record_acp_session(Some(SessionAcpState {
+                session_id: sid.to_string(),
+                agent_key: acp.agent_key(),
+                workdir: Some(self.workdir.clone()),
+                context_tokens: used,
+                cached_tokens: cached,
+            }));
+        }
         self.finish_external_turn(turn.into_content_blocks(), used, &events)
             .await
     }
@@ -1204,6 +1291,7 @@ impl Agent {
         };
 
         let used = turn.context_used.or(turn.usage.as_ref().map(|u| u.input_tokens));
+        self.last_cached_tokens = turn.usage.as_ref().map_or(0, |u| u.cached_tokens);
         self.finish_external_turn(turn.into_content_blocks(), used, &events)
             .await
     }
@@ -2558,6 +2646,145 @@ mod tests {
         assert!(!acp_session_live(&mut agent));
         let events = run_turn(&mut agent, "after").await;
         assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)));
+    }
+
+    /// Start zoe's agent in `dir/<repo>`, as a process reload would: reopens `session` if given.
+    async fn boot_acp(
+        dir: &std::path::Path,
+        repo: &str,
+        resolved: &ResolvedModel,
+        session: Option<&std::path::Path>,
+    ) -> Agent {
+        let workdir = dir.join(repo);
+        std::fs::create_dir_all(&workdir).unwrap();
+        let store = dir.join(format!("store-{repo}"));
+        let physics = PhysicsRuntime::start(&workdir, &store, false).await.unwrap();
+        let session = match session {
+            Some(p) => Session::open(p).unwrap(),
+            None => Session::create(&dir.join("sessions"), &workdir, "m").unwrap(),
+        };
+        let mut agent = Agent::new_from_resolved(workdir, resolved, session, physics).unwrap();
+        agent.set_retry_base_delay(std::time::Duration::from_millis(1));
+        agent
+    }
+
+    /// `(sessionId, text)` of the last `session/prompt`.
+    fn last_acp_prompt(log: &std::path::Path) -> (String, String) {
+        let msgs = crate::acp::tests::logged(log);
+        let p = &msgs.iter().rev().find(|m| m["method"] == "session/prompt").unwrap()["params"];
+        (
+            p["sessionId"].as_str().unwrap().to_string(),
+            p["prompt"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn acp_reload_resumes_the_remote_session_and_context_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        // Make the first live session `s2`, which a fresh process would never hand out first.
+        run_turn(&mut agent, "warmup").await;
+        agent.clear_context(None).unwrap();
+        run_turn(&mut agent, "hello").await;
+        assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (1234, 0));
+        let path = agent.session().path().to_path_buf();
+        drop(agent);
+
+        // Twice, so the state re-recorded by a resumed turn is itself resumable.
+        for prompt in ["after reload", "after second reload"] {
+            let mut agent = boot_acp(dir.path(), "repo", &resolved, Some(&path)).await;
+            assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (1234, 0));
+            run_turn(&mut agent, prompt).await;
+            assert_eq!(last_acp_prompt(&log), ("s2".into(), prompt.into()));
+        }
+        assert_eq!(acp_method_count(&log, "session/resume"), 2);
+        assert_eq!(acp_method_count(&log, "session/new"), 2, "only the pre-reload sessions");
+    }
+
+    #[tokio::test]
+    async fn acp_reload_falls_back_to_a_seeded_session_when_resume_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "fail");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        run_turn(&mut agent, "hello").await;
+        let path = agent.session().path().to_path_buf();
+        drop(agent);
+
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, Some(&path)).await;
+        run_turn(&mut agent, "after reload").await;
+        assert_eq!(acp_method_count(&log, "session/resume"), 1);
+        let (_, text) = last_acp_prompt(&log);
+        assert!(text.starts_with("[zoe harness]"), "{text}");
+        assert!(text.contains("[Prior conversation in this zoe session]\nUser: hello"), "{text}");
+        assert!(text.ends_with("\n\n---\n\nafter reload"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn acp_reload_does_not_resume_an_invalidated_session() {
+        for case in ["clear", "compact", "rewind", "workdir", "backend", "provider", "offline-backend"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+            let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+            let mut other = resolved.clone();
+            other.args.push("--other-agent".into());
+            let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+            run_turn(&mut agent, "hello").await;
+            assert!(agent.session().last_acp_session().is_some(), "{case}");
+            let path = agent.session().path().to_path_buf();
+            let mut repo = "repo";
+            match case {
+                "clear" => agent.clear_context(None).unwrap(),
+                "compact" => drop(agent.compact_context(None).await.unwrap()),
+                "rewind" => {
+                    let out = agent.workdir().join("acp_out.txt");
+                    assert!(out.exists());
+                    agent.rewind(0).unwrap();
+                    assert!(!out.exists(), "the disk is rewound too");
+                    assert!(!acp_session_live(&mut agent), "live session is dropped");
+                    assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (0, 0));
+                }
+                "workdir" => repo = "moved",
+                "backend" => {
+                    agent.switch_model(&other).await.unwrap();
+                    agent.switch_model(&resolved).await.unwrap();
+                }
+                "provider" => agent.set_provider(Box::new(MockProvider { model: "llm", effort: None })),
+                // `--resume` under another agent, then back: its turns never reached `s1`.
+                "offline-backend" => {
+                    drop(agent);
+                    agent = boot_acp(dir.path(), "repo", &other, Some(&path)).await;
+                }
+                _ => unreachable!(),
+            }
+            drop(agent);
+
+            let mut agent = boot_acp(dir.path(), repo, &resolved, Some(&path)).await;
+            assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (0, 0), "{case}");
+            run_turn(&mut agent, "again").await;
+            assert_eq!(acp_method_count(&log, "session/resume"), 0, "{case}");
+            assert!(last_acp_prompt(&log).1.starts_with("[zoe harness]"), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_resumed_session_evicted_at_prompt_time_is_reseeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        run_turn(&mut agent, "hello").await;
+        let path = agent.session().path().to_path_buf();
+        drop(agent);
+
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, Some(&path)).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        agent.send_turn("ALWAYS404", tx).await.unwrap_err();
+        assert_eq!(acp_method_count(&log, "session/resume"), 1, "a dead session is not resumed again");
+        assert!(last_acp_prompt(&log).1.contains("User: hello"), "retries are seeded");
+        assert_eq!(Session::open(&path).unwrap().last_acp_session(), None);
     }
 
     #[test]

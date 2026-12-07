@@ -19,7 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 pub const PROTOCOL_VERSION: u64 = 1;
-/// Upper bound for non-prompt requests (`initialize`, `session/new`, config changes).
+/// Upper bound for non-prompt requests (`initialize`, `session/new`, `session/resume`, config changes).
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a cancelled `session/prompt` may take to wind down after `session/cancel` before
 /// the (presumably stuck) agent subprocess is killed.
@@ -446,6 +446,10 @@ pub struct AcpClient {
     /// Context carried into the next brand-new session (`/clear` handoff, resumed context).
     pending_handoff: Option<String>,
     session_id: Option<String>,
+    /// Persisted remote session the next `open_session` tries to `session/resume`.
+    resume_session_id: Option<String>,
+    /// The running agent advertised `sessionCapabilities.resume`.
+    supports_session_resume: bool,
     conn: Option<Conn>,
     /// Stderr tail of the last subprocess that exited, for error reports.
     last_stderr: Option<Arc<Mutex<String>>>,
@@ -488,6 +492,8 @@ impl AcpClient {
             instructions: None,
             pending_handoff: None,
             session_id: None,
+            resume_session_id: None,
+            supports_session_resume: false,
             conn: None,
             last_stderr: None,
             next_id: 1,
@@ -519,6 +525,25 @@ impl AcpClient {
             && other.args == self.args
     }
 
+    /// Stable identity of the agent command line, for matching persisted sessions.
+    pub fn agent_key(&self) -> String {
+        json!([self.command, self.args]).to_string()
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Remote session to reattach to when the next prompt opens a session.
+    pub fn set_resume_session_id(&mut self, id: Option<String>) {
+        self.resume_session_id = id;
+    }
+
+    /// Queue the context for a fresh `session/new`, used only if a pending resume fails.
+    pub fn set_fallback_handoff(&mut self, handoff: Option<String>) {
+        self.pending_handoff = handoff.filter(|h| !h.trim().is_empty());
+    }
+
     pub fn set_instructions(&mut self, instructions: Option<String>) {
         self.instructions = instructions;
     }
@@ -544,7 +569,8 @@ impl AcpClient {
     /// from `handoff` (if any). The subprocess is kept for reuse.
     pub fn reset_session(&mut self, handoff: Option<String>) {
         self.session_id = None;
-        self.pending_handoff = handoff.filter(|h| !h.trim().is_empty());
+        self.resume_session_id = None;
+        self.set_fallback_handoff(handoff);
     }
 
     /// Change the effort (`thought_level`) live; applied at the next session if none is open.
@@ -578,6 +604,7 @@ impl AcpClient {
             let _ = c.child.start_kill();
         }
         self.session_id = None;
+        self.resume_session_id = None;
     }
 
     /// Run one prompt turn, streaming `session/update`s into `events`.
@@ -604,9 +631,10 @@ impl AcpClient {
         if *cancel.borrow() {
             return Err(TurnCancelled::new().into());
         }
-        let fresh = !self.is_session_live();
-        if fresh {
-            self.open_session(physics).await?;
+        // A resumed session already holds the instructions and the whole conversation.
+        let mut needs_preamble = false;
+        if !self.is_session_live() {
+            needs_preamble = !self.open_session(physics).await?;
             if !self.available_efforts.is_empty() {
                 let _ = events.send(AgentEvent::AvailableEfforts(self.available_efforts.clone()));
             }
@@ -614,7 +642,7 @@ impl AcpClient {
         if *cancel.borrow() {
             return Err(TurnCancelled::new().into());
         }
-        let body = if fresh {
+        let body = if needs_preamble {
             compose_prompt(self.instructions.as_deref(), self.pending_handoff.as_deref(), text)
         } else {
             text.to_string()
@@ -667,16 +695,47 @@ impl AcpClient {
         Ok(turn)
     }
 
-    /// Spawn (if needed), `initialize`, `session/new`, then apply model / thought level.
-    async fn open_session(&mut self, physics: &PhysicsRuntime) -> Result<()> {
-        if self.conn.is_none() {
-            self.spawn(physics)?;
+    /// Spawn and `initialize` the agent unless it is already running.
+    async fn ensure_initialized(&mut self, physics: &PhysicsRuntime) -> Result<()> {
+        if self.conn.is_some() {
+            return Ok(());
+        }
+        self.spawn(physics)?;
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "zoe", "version": env!("CARGO_PKG_VERSION") },
+        });
+        let res = self.call("initialize", params, Some(SETUP_TIMEOUT), |_| {}).await?;
+        let caps = &res["agentCapabilities"];
+        self.supports_session_resume = caps["sessionCapabilities"]["resume"].is_object()
+            || caps["session_capabilities"]["resume"].is_object();
+        Ok(())
+    }
+
+    /// Open a session on an initialized agent, then apply model / thought level. Returns
+    /// `true` if the queued remote session was resumed, `false` for a fresh `session/new`.
+    async fn open_session(&mut self, physics: &PhysicsRuntime) -> Result<bool> {
+        self.ensure_initialized(physics).await?;
+        if let Some(rid) = self.resume_session_id.take()
+            && self.supports_session_resume
+        {
             let params = json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {},
-                "clientInfo": { "name": "zoe", "version": env!("CARGO_PKG_VERSION") },
+                "sessionId": rid,
+                "cwd": physics.workdir().to_string_lossy(),
+                "mcpServers": [],
             });
-            self.call("initialize", params, Some(SETUP_TIMEOUT), |_| {}).await?;
+            match self.call("session/resume", params, Some(SETUP_TIMEOUT), |_| {}).await {
+                Ok(res) => {
+                    self.session_id = Some(res["sessionId"].as_str().unwrap_or(&rid).to_string());
+                    self.pending_handoff = None;
+                    self.apply_session_config(&res).await;
+                    return Ok(true);
+                }
+                // Expired or unknown remote session: start over from the handoff, respawning
+                // the agent if the failed resume took it down.
+                Err(_) => self.ensure_initialized(physics).await?,
+            }
         }
         let params = json!({
             "cwd": physics.workdir().to_string_lossy(),
@@ -687,6 +746,12 @@ impl AcpClient {
             .as_str()
             .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?;
         self.session_id = Some(sid.to_string());
+        self.apply_session_config(&res).await;
+        Ok(false)
+    }
+
+    /// Learn the efforts a just-opened session offers and push a differing model / effort.
+    async fn apply_session_config(&mut self, res: &Value) {
         if let Some(efforts) = parse_thought_level_options(&res["configOptions"]) {
             self.available_efforts = efforts;
         }
@@ -705,7 +770,6 @@ impl AcpClient {
                 self.set_config_option(id, &v).await;
             }
         }
-        Ok(())
     }
 
     /// Best effort: a server rejecting the option must not fail the turn.
@@ -927,11 +991,13 @@ async fn write_line(stdin: &mut ChildStdin, msg: &Value) -> Result<()> {
 }
 
 /// Tiny scripted ACP v1 stdio agent used by unit tests (here and in `agent`). Every message it
-/// receives is appended to the log file passed as `argv[1]`.
+/// receives is appended to the log file passed as `argv[1]`. An optional `argv[2]` advertises
+/// `sessionCapabilities.resume` (or the snake_case alias) and picks how `session/resume` ends.
 #[cfg(test)]
 pub(crate) const MOCK_ACP_PY: &str = r#"
 import json, sys
 log = open(sys.argv[1], "a")
+resume = sys.argv[2] if len(sys.argv) > 2 else None
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def recv():
@@ -951,8 +1017,23 @@ while True:
     msg = recv()
     m, i, p = msg.get("method"), msg.get("id"), msg.get("params", {})
     if m == "initialize":
-        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities":
-              {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}}})
+        caps = {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}
+        if resume:
+            caps["session_capabilities" if resume == "ok-snake" else "sessionCapabilities"] = {"resume": {}}
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": 1, "agentCapabilities": caps}})
+    elif m == "session/resume":
+        if resume == "crash":
+            sys.exit(4)
+        elif resume == "fail":
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "session not found"}})
+        else:
+            # "ok-snake" omits the id: the client must keep the one it asked for.
+            res = {"configOptions": [
+                {"id": "model", "currentValue": "gemini-4-carbon", "options": []},
+                {"id": "thought_level", "currentValue": "medium", "options": ["low", "medium"]}]}
+            if resume == "ok":
+                res["sessionId"] = p["sessionId"]
+            send({"jsonrpc": "2.0", "id": i, "result": res})
     elif m == "session/new":
         sessions += 1
         send({"jsonrpc": "2.0", "id": i, "result": {"sessionId": "s%d" % sessions, "configOptions": [
@@ -1031,6 +1112,21 @@ pub(crate) mod tests {
             log.to_string_lossy().into_owned(),
         ];
         ("python3".into(), args, log)
+    }
+
+    /// [`mock_agent`] advertising `session/resume`, which ends per `mode`: `ok`, `ok-snake`,
+    /// `fail` (JSON-RPC error) or `crash` (the process exits).
+    pub(crate) fn mock_resumable_agent(
+        dir: &std::path::Path,
+        mode: &str,
+    ) -> (String, Vec<String>, std::path::PathBuf) {
+        let (cmd, mut args, log) = mock_agent(dir);
+        args.push(mode.into());
+        (cmd, args, log)
+    }
+
+    pub(crate) fn methods(log: &std::path::Path) -> Vec<String> {
+        logged(log).iter().filter_map(|m| m["method"].as_str().map(str::to_string)).collect()
     }
 
     pub(crate) fn logged(log: &std::path::Path) -> Vec<Value> {
@@ -1421,6 +1517,93 @@ pub(crate) mod tests {
         assert_eq!(last_prompt["params"]["prompt"][0]["text"], "RULES\n\n---\n\nRESUMED\n\n---\n\nafter");
         acp.shutdown();
         assert!(!acp.is_session_live());
+    }
+
+    /// Prompt once on a client queued to resume `remote-9`; returns it, its log and the prompt.
+    async fn prompt_with_resume(
+        dir: &std::path::Path,
+        mode: Option<&str>,
+        model: &str,
+    ) -> (AcpClient, std::path::PathBuf, Value) {
+        let workdir = dir.join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.join("store"), false).await.unwrap();
+        let (cmd, args, log) = match mode {
+            Some(m) => mock_resumable_agent(dir, m),
+            None => mock_agent(dir),
+        };
+        let mut acp = AcpClient::new(&cmd, args, model, Some("medium".into()));
+        acp.set_instructions(Some("RULES".into()));
+        acp.set_resume_session_id(Some("remote-9".into()));
+        acp.set_fallback_handoff(Some("HANDOFF".into()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        acp.prompt(&physics, "go", &tx).await.unwrap();
+        assert!(!acp.has_pending_handoff(), "handoff is consumed or obsolete");
+        let msgs = logged(&log);
+        let prompt = msgs.iter().find(|m| m["method"] == "session/prompt").unwrap()["params"].clone();
+        if let Some(r) = msgs.iter().find(|m| m["method"] == "session/resume") {
+            let cwd = physics.workdir().to_string_lossy();
+            assert_eq!(r["params"], json!({"sessionId": "remote-9", "cwd": cwd, "mcpServers": []}));
+        }
+        (acp, log, prompt)
+    }
+
+    #[tokio::test]
+    async fn resume_reattaches_and_sends_the_bare_prompt() {
+        for mode in ["ok", "ok-snake"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (acp, log, prompt) = prompt_with_resume(dir.path(), Some(mode), "gemini-4-neon").await;
+            assert_eq!(prompt["prompt"][0]["text"], "go", "{mode}");
+            assert_eq!(prompt["sessionId"], "remote-9", "{mode}");
+            assert_eq!(acp.session_id(), Some("remote-9"), "{mode}");
+            // Config is synced exactly like after `session/new`.
+            assert_eq!(acp.available_efforts(), ["low", "medium"], "{mode}");
+            assert_eq!(
+                methods(&log),
+                ["initialize", "session/resume", "session/set_config_option", "session/prompt"],
+                "{mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_resume_falls_back_to_a_seeded_new_session() {
+        for (mode, setup) in [
+            ("fail", &["initialize", "session/resume", "session/new", "session/prompt"][..]),
+            ("crash", &["initialize", "session/resume", "initialize", "session/new", "session/prompt"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (acp, log, prompt) = prompt_with_resume(dir.path(), Some(mode), "gemini-4-carbon").await;
+            assert_eq!(prompt["prompt"][0]["text"], "RULES\n\n---\n\nHANDOFF\n\n---\n\ngo", "{mode}");
+            assert_eq!(acp.session_id(), Some("s1"), "{mode}");
+            assert_eq!(methods(&log), setup, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_is_skipped_when_the_agent_does_not_advertise_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_acp, log, prompt) = prompt_with_resume(dir.path(), None, "gemini-4-carbon").await;
+        assert_eq!(prompt["prompt"][0]["text"], "RULES\n\n---\n\nHANDOFF\n\n---\n\ngo");
+        assert_eq!(methods(&log), ["initialize", "session/new", "session/prompt"]);
+    }
+
+    #[test]
+    fn reset_and_shutdown_drop_a_queued_resume_but_fallback_handoff_keeps_it() {
+        let mut acp = AcpClient::new("agy", vec!["acp".into()], "m", None);
+        acp.set_resume_session_id(Some("r".into()));
+        acp.set_fallback_handoff(Some("ctx".into()));
+        assert_eq!(acp.resume_session_id.as_deref(), Some("r"));
+        acp.reset_session(None);
+        assert_eq!(acp.resume_session_id, None);
+        acp.set_resume_session_id(Some("r".into()));
+        acp.shutdown();
+        assert_eq!(acp.resume_session_id, None);
+
+        let joined = AcpClient::new("agy", vec!["a b".into()], "m", None);
+        let split = AcpClient::new("agy", vec!["a".into(), "b".into()], "m", None);
+        assert_ne!(joined.agent_key(), split.agent_key());
+        assert_eq!(acp.agent_key(), r#"["agy",["acp"]]"#);
     }
 
     #[test]

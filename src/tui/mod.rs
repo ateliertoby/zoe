@@ -776,6 +776,9 @@ pub async fn run_tui(
         agent.session().parent_session_id().map(str::to_string),
     );
     state.estimated_input_tokens = agent.estimated_context_tokens();
+    // Non-zero when a persisted ACP session will be resumed (`/reload`, `--resume`).
+    state.last_input_tokens = agent.last_input_tokens();
+    state.last_cached_tokens = agent.last_cached_tokens();
     state.effort = agent.reasoning_effort().map(str::to_string);
     state.available_efforts = active_efforts(&agent);
     if let Ok(cfg) = reload_config() {
@@ -943,11 +946,15 @@ pub async fn run_tui(
                     let _ = ev_tx.send(WorkerEvent::Diff(res));
                 }
                 WorkerCmd::Rewind(step) => {
-                    let res = agent
-                        .physics_mut()
-                        .snapshots_mut()
-                        .rewind(step)
-                        .map_err(|e| format!("{e:#}"));
+                    let res = agent.rewind(step).map_err(|e| format!("{e:#}"));
+                    if res.is_ok() && agent.is_acp() {
+                        // The remote context was dropped: fall back to the local estimate.
+                        let _ = ev_tx.send(WorkerEvent::Agent(AgentEvent::ContextUsage {
+                            used: 0,
+                            size: None,
+                        }));
+                        emit_context_estimate(&agent, &ev_tx);
+                    }
                     let _ = ev_tx.send(WorkerEvent::Rewound(res));
                 }
                 WorkerCmd::ListModels => {
