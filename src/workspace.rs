@@ -7,10 +7,11 @@
 use crate::session::{blobs_path_for, is_safe_session_id};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, BufRead, BufReader};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -146,6 +148,66 @@ fn protected_reason(dir: &Path, home: Option<&Path>) -> Option<&'static str> {
         .iter()
         .any(|s| dir == Path::new(s) || dir == canonical_or_self(Path::new(s)))
         .then_some("it is a system directory")
+}
+
+/// True if `dir` is a place zoe should not adopt as a workspace by default (filesystem root, home
+/// and its top-level folders, system directories).
+pub fn is_protected_dir(dir: &Path) -> bool {
+    protected_reason(&canonical_or_self(dir), home_dir().as_deref()).is_some()
+}
+
+fn scratch_root() -> PathBuf {
+    let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    non_empty("XDG_DATA_HOME")
+        .or_else(|| home_dir().map(|h| h.join(".local").join("share")))
+        .map(|data| data.join("zoe").join("scratch"))
+        .unwrap_or_else(|| std::env::temp_dir().join("zoe-scratch"))
+}
+
+/// Create a fresh, uniquely named scratch workspace and return its canonical path.
+pub fn create_scratch_workspace() -> Result<PathBuf> {
+    create_scratch_workspace_in(&scratch_root())
+}
+
+pub fn create_scratch_workspace_in(root: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
+    loop {
+        // `RandomState` is randomly seeded by std, so no RNG crate is needed for a short suffix.
+        let rand = RandomState::new().build_hasher().finish() & 0xff_ffff;
+        let dir = root.join(format!("{}-{rand:06x}", local_timestamp()));
+        // `create_dir` (not `_all`) so an existing directory is never silently reused.
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                return fs::canonicalize(&dir)
+                    .with_context(|| format!("canonicalize {}", dir.display()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+        }
+    }
+}
+
+/// Local time as `YYYYMMDD-HHMMSS`.
+fn local_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let t = secs as libc::time_t;
+    // SAFETY: `tm` is a plain C struct; `localtime_r` fills it and is thread-safe.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 /// True if `dest` falls inside zoe's config/secrets directory or the current snapshot store.
@@ -356,8 +418,8 @@ fn rename_workspace_with_home(
     })
 }
 
-/// Move the active session (and its rolled-over parents) into another directory, leaving the
-/// old workspace untouched.
+/// Move the active session (and its rolled-over parents) into another directory. Everything else
+/// in the old workspace, including its other sessions, is left untouched.
 pub fn switch_workspace(
     current_workdir: &Path,
     target_raw: &str,
@@ -397,7 +459,9 @@ fn switch_workspace_with_home(
         .with_context(|| format!("create {}", new_sessions.display()))?;
 
     let mut created: Vec<PathBuf> = Vec::new();
-    let migrate = (|| -> Result<()> {
+    let migrate = (|| -> Result<Vec<PathBuf>> {
+        // `(session id, source, destination)` for every file that moves.
+        let mut moved: Vec<(String, PathBuf, PathBuf)> = Vec::new();
         let mut seen = HashSet::new();
         let mut next = Some(session_id.to_string());
         while let Some(sid) = next.take() {
@@ -413,19 +477,25 @@ fn switch_workspace_with_home(
             }
             let dst_jsonl = new_sessions.join(format!("{sid}.jsonl"));
             if copy_file_safely(&src, &dst_jsonl)? {
-                created.push(dst_jsonl);
+                created.push(dst_jsonl.clone());
             }
+            moved.push((sid.clone(), src.clone(), dst_jsonl));
             let blobs = blobs_path_for(&old_sessions, &sid);
             if fs::symlink_metadata(&blobs).is_ok() {
                 let dst_blobs = blobs_path_for(&new_sessions, &sid);
                 if copy_file_safely(&blobs, &dst_blobs)? {
-                    created.push(dst_blobs);
+                    created.push(dst_blobs.clone());
                 }
+                moved.push((sid, blobs, dst_blobs));
             }
             next = read_parent_session_id(&src)?;
         }
 
-        for name in ["brief.md", "history.md"] {
+        // The brief and history describe the whole workspace: with other sessions around they may
+        // belong to those, so they must not leak into the destination.
+        let others = other_session_parents(&old_sessions, &seen)?;
+        let carried: &[&str] = if others.is_empty() { &["brief.md", "history.md"] } else { &[] };
+        for name in carried {
             let src = old_zoe.join(name);
             let dst = new_zoe.join(name);
             let src_regular = fs::symlink_metadata(&src).is_ok_and(|m| m.is_file());
@@ -433,14 +503,48 @@ fn switch_workspace_with_home(
                 created.push(dst);
             }
         }
-        Ok(())
+
+        // With a shared (symlinked) sessions directory, source and destination are the same file.
+        if fs::canonicalize(&old_sessions)? == fs::canonicalize(&new_sessions)? {
+            return Ok(Vec::new());
+        }
+        // Verify before deleting: re-copying onto an identical destination is a no-op, and fails
+        // if e.g. another process appended to the source meanwhile.
+        for (_, src, dst) in &moved {
+            copy_file_safely(src, dst)?;
+        }
+        // A session staying behind may still read its ancestors' logs and blobs: keep those.
+        let mut needed: HashSet<&str> = HashSet::new();
+        let moved_parents = moved
+            .iter()
+            .filter(|(_, src, _)| src.extension().is_some_and(|e| e == "jsonl"))
+            .map(|(sid, src, _)| Ok((sid.clone(), read_parent_session_id(src)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        for parent in others.values().flatten() {
+            let mut cur = Some(parent.as_str());
+            while let Some(id) = cur.filter(|id| needed.insert(id)) {
+                cur = moved_parents.get(id).and_then(|p| p.as_deref());
+            }
+        }
+        Ok(moved
+            .iter()
+            .filter(|(sid, ..)| !needed.contains(sid.as_str()))
+            .map(|(_, src, _)| src.clone())
+            .collect())
     })();
 
-    if let Err(e) = migrate {
-        for p in created.into_iter().rev() {
-            let _ = fs::remove_file(&p);
+    let moved_sources = match migrate {
+        Ok(sources) => sources,
+        Err(e) => {
+            for p in created.into_iter().rev() {
+                let _ = fs::remove_file(&p);
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+    // Drop the originals so a stale copy never hijacks the old workspace's `zoe -r`.
+    for p in &moved_sources {
+        let _ = fs::remove_file(p);
     }
 
     Ok(WorkspaceMoveResult {
@@ -449,6 +553,27 @@ fn switch_workspace_with_home(
         session_id: session_id.to_string(),
         action: WorkspaceAction::Switch,
     })
+}
+
+/// Sessions in `dir` whose id is not in `moved`, mapped to their parent session id (if any).
+fn other_session_parents(
+    dir: &Path,
+    moved: &HashSet<String>,
+) -> Result<HashMap<String, Option<String>>> {
+    let mut out = HashMap::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "jsonl") {
+            continue;
+        }
+        let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if !moved.contains(&id) {
+            // An unreadable neighbour must not block the move.
+            let parent = read_parent_session_id(&path).unwrap_or_default();
+            out.insert(id, parent);
+        }
+    }
+    Ok(out)
 }
 
 /// `parent_session_id` from the first `meta` line of a session log.
@@ -633,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn switch_workspace_copies_session_chain_blobs_and_keeps_existing_brief() {
+    fn switch_workspace_moves_session_chain_and_isolates_brief_of_shared_workspace() {
         let (_t, home, ws) = fixture();
         let sessions = ws.join(".zoe/sessions");
         fs::write(sessions.join("child.jsonl"), meta_line("child", Some("parent"))).unwrap();
@@ -641,34 +766,144 @@ mod tests {
         fs::write(sessions.join("parent.jsonl"), meta_line("parent", Some("child"))).unwrap();
         fs::write(sessions.join("parent.blobs"), "BLOB-P").unwrap();
         fs::write(sessions.join("unrelated.jsonl"), meta_line("unrelated", None)).unwrap();
+        fs::write(sessions.join("unrelated.blobs"), "BLOB-U").unwrap();
         fs::write(ws.join(".zoe/brief.md"), "old brief").unwrap();
         fs::write(ws.join(".zoe/history.md"), "old history").unwrap();
 
         let target = home.join("other");
-        fs::create_dir_all(target.join(".zoe")).unwrap();
-        fs::write(target.join(".zoe/brief.md"), "keep me").unwrap();
-
         let res = switch_workspace_with_home(&ws, "~/other", "child", Some(&home)).unwrap();
         assert_eq!(res.new_workdir, target);
         assert_eq!(res.action, WorkspaceAction::Switch);
         let ns = target.join(".zoe/sessions");
         assert_eq!(fs::read_to_string(ns.join("child.blobs")).unwrap(), "BLOB-C");
         assert_eq!(fs::read_to_string(ns.join("parent.blobs")).unwrap(), "BLOB-P");
+        assert!(ns.join("child.jsonl").is_file());
         assert!(ns.join("parent.jsonl").is_file());
         assert!(!ns.join("unrelated.jsonl").exists());
-        assert_eq!(fs::read_to_string(target.join(".zoe/brief.md")).unwrap(), "keep me");
-        assert_eq!(fs::read_to_string(target.join(".zoe/history.md")).unwrap(), "old history");
-        // The old workspace is untouched.
-        assert!(sessions.join("child.jsonl").is_file());
+        // The old workspace had another session: its brief/history must not leak.
+        assert!(!target.join(".zoe/brief.md").exists());
+        assert!(!target.join(".zoe/history.md").exists());
 
-        // Switching again is idempotent for identical files; a diverged file is never clobbered.
-        let res2 = switch_workspace_with_home(&ws, "~/other", "child", Some(&home));
-        assert!(res2.is_ok());
-        fs::write(ns.join("child.blobs"), "DIFFERENT").unwrap();
-        let e = switch_workspace_with_home(&ws, "~/other", "child", Some(&home))
+        // Only the unrelated session (and the workspace's own brief/history) stays behind.
+        let mut left: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["unrelated.blobs", "unrelated.jsonl"]);
+        assert_eq!(fs::read_to_string(ws.join(".zoe/brief.md")).unwrap(), "old brief");
+        assert_eq!(fs::read_to_string(ws.join(".zoe/history.md")).unwrap(), "old history");
+    }
+
+    #[test]
+    fn switch_workspace_carries_brief_of_sole_session_without_overwriting() {
+        let (_t, home, ws) = fixture();
+        let sessions = ws.join(".zoe/sessions");
+        fs::write(sessions.join("child.jsonl"), meta_line("child", Some("parent"))).unwrap();
+        fs::write(sessions.join("parent.jsonl"), meta_line("parent", None)).unwrap();
+        fs::write(ws.join(".zoe/brief.md"), "old brief").unwrap();
+        fs::write(ws.join(".zoe/history.md"), "old history").unwrap();
+        let target = home.join("other");
+        fs::create_dir_all(target.join(".zoe")).unwrap();
+        fs::write(target.join(".zoe/history.md"), "keep me").unwrap();
+
+        switch_workspace_with_home(&ws, "~/other", "child", Some(&home)).unwrap();
+        assert_eq!(fs::read_to_string(target.join(".zoe/brief.md")).unwrap(), "old brief");
+        assert_eq!(fs::read_to_string(target.join(".zoe/history.md")).unwrap(), "keep me");
+        assert_eq!(fs::read_dir(&sessions).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn switch_workspace_failure_rolls_back_and_keeps_sources() {
+        let (_t, home, ws) = fixture();
+        let sessions = ws.join(".zoe/sessions");
+        fs::write(sessions.join("s1.jsonl"), meta_line("s1", None)).unwrap();
+        fs::write(sessions.join("s1.blobs"), "BLOB").unwrap();
+        let ns = home.join("other/.zoe/sessions");
+        fs::create_dir_all(&ns).unwrap();
+        fs::write(ns.join("s1.blobs"), "DIFFERENT").unwrap();
+
+        let e = switch_workspace_with_home(&ws, "~/other", "s1", Some(&home))
             .unwrap_err()
             .to_string();
         assert!(e.contains("different contents"), "{e}");
+        assert!(sessions.join("s1.jsonl").is_file() && sessions.join("s1.blobs").is_file());
+        assert!(!ns.join("s1.jsonl").exists());
+
+        // An identical leftover at the destination is fine; the source still goes away.
+        fs::write(ns.join("s1.blobs"), "BLOB").unwrap();
+        switch_workspace_with_home(&ws, "~/other", "s1", Some(&home)).unwrap();
+        assert!(ns.join("s1.jsonl").is_file());
+        assert_eq!(fs::read_dir(&sessions).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn switch_workspace_keeps_ancestors_that_remaining_sessions_need() {
+        let (_t, home, ws) = fixture();
+        let sessions = ws.join(".zoe/sessions");
+        for (id, parent) in [
+            ("root", None),
+            ("mid", Some("root")),
+            ("tip", Some("mid")),
+            ("fork", Some("mid")),
+        ] {
+            fs::write(sessions.join(format!("{id}.jsonl")), meta_line(id, parent)).unwrap();
+            fs::write(sessions.join(format!("{id}.blobs")), id).unwrap();
+        }
+        switch_workspace_with_home(&ws, "~/other", "tip", Some(&home)).unwrap();
+        let ns = home.join("other/.zoe/sessions");
+        for id in ["root", "mid", "tip"] {
+            assert!(ns.join(format!("{id}.jsonl")).is_file(), "{id}");
+        }
+        for id in ["root", "mid", "fork"] {
+            assert!(sessions.join(format!("{id}.jsonl")).is_file(), "{id}");
+            assert!(sessions.join(format!("{id}.blobs")).is_file(), "{id}");
+        }
+        assert!(!sessions.join("tip.jsonl").exists() && !sessions.join("tip.blobs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switch_workspace_never_deletes_from_a_shared_sessions_dir() {
+        let (_t, home, ws) = fixture();
+        let src = ws.join(".zoe/sessions/s1.jsonl");
+        fs::write(&src, meta_line("s1", None)).unwrap();
+        let target = home.join("other");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(ws.join(".zoe"), target.join(".zoe")).unwrap();
+        switch_workspace_with_home(&ws, "~/other", "s1", Some(&home)).unwrap();
+        assert!(src.is_file());
+    }
+
+    #[test]
+    fn scratch_workspaces_are_unique_canonical_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("nested").join("scratch");
+        let dirs: HashSet<PathBuf> =
+            (0..5).map(|_| create_scratch_workspace_in(&root).unwrap()).collect();
+        assert_eq!(dirs.len(), 5);
+        for d in &dirs {
+            assert!(d.is_dir());
+            assert_eq!(*d, canon(d));
+            assert_eq!(d.parent().unwrap(), canon(&root));
+            // `YYYYMMDD-HHMMSS-xxxxxx`
+            let name = d.file_name().unwrap().to_str().unwrap();
+            let lens: Vec<usize> = name.split('-').map(str::len).collect();
+            assert_eq!(lens, [8, 6, 6], "{name}");
+            assert!(!is_protected_dir(d));
+        }
+    }
+
+    #[test]
+    fn protected_dirs() {
+        assert!(is_protected_dir(Path::new("/")));
+        assert!(is_protected_dir(Path::new("/tmp")));
+        assert!(is_protected_dir(Path::new("/usr")));
+        if let Some(h) = home_dir() {
+            assert!(is_protected_dir(&h));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!is_protected_dir(tmp.path()));
     }
 
     #[test]

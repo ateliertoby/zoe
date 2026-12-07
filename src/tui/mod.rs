@@ -1354,6 +1354,7 @@ pub async fn run_tui(
     brief_cfg: BriefConfig,
     binary_watch: Option<BinaryWatch>,
     initial_prompt: Option<String>,
+    startup_notice: Option<String>,
 ) -> Result<TuiExit> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
@@ -1966,6 +1967,9 @@ pub async fn run_tui(
     let mut ws_bridge_open = true;
     let mut pending_move: Option<PendingWorkspaceMove> = None;
 
+    if let Some(notice) = startup_notice {
+        state.push_notice(notice, false);
+    }
     // An agent-initiated workspace move continues seamlessly in the new directory.
     if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
         state.push_user_turn(p.clone());

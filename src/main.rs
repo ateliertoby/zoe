@@ -17,7 +17,9 @@ use zoe::session::Session;
 #[command(
     name = "zoe",
     version,
-    about = "Minimal trust-first agent harness backed by 3 OS physics laws"
+    about = "Minimal trust-first agent harness backed by 3 OS physics laws",
+    // `zoe -r chat` must run `chat`, not resume a session called "chat".
+    subcommand_precedence_over_arg = true
 )]
 struct Cli {
     /// Target workspace directory (default: current directory)
@@ -80,9 +82,12 @@ struct AgentFlags {
     /// Override reasoning effort (`low`, `medium`, `high`, etc.)
     #[arg(long)]
     effort: Option<String>,
-    /// Resume a previous session (`latest` or session id)
-    #[arg(long)]
+    /// Resume a previous session (session id, or `latest` when no value is given)
+    #[arg(short = 'r', long, num_args = 0..=1, default_missing_value = "latest")]
     resume: Option<String>,
+    /// Start a new session in the current directory even if it already has sessions
+    #[arg(short = 'n', long, conflicts_with = "resume")]
+    new: bool,
     /// Show thinking/reasoning tokens live in plain CLI output
     #[arg(long)]
     show_thinking: bool,
@@ -108,6 +113,7 @@ impl AgentFlags {
             base_url: self.base_url.or(fallback.base_url),
             effort: self.effort.or(fallback.effort),
             resume: self.resume.or(fallback.resume),
+            new: self.new || fallback.new,
             show_thinking: self.show_thinking || fallback.show_thinking,
             plain: self.plain || fallback.plain,
             no_sandbox: self.no_sandbox || fallback.no_sandbox,
@@ -249,6 +255,76 @@ fn resolve_paths(workdir: Option<PathBuf>, store: Option<PathBuf>) -> Result<(Pa
 
 fn sessions_dir(workdir: &Path) -> PathBuf {
     workdir.join(".zoe").join("sessions")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchReason {
+    ProtectedDir,
+    HasSessions,
+}
+
+/// Why a bare interactive `zoe` launched in `cwd` should start in a scratch workspace, if it
+/// should. Explicit `-r`, `-n`, or `-C` always wins.
+fn should_auto_scratch(
+    flags: &AgentFlags,
+    explicit_workdir: bool,
+    cwd: &Path,
+) -> Option<ScratchReason> {
+    if flags.resume.is_some() || flags.new || explicit_workdir {
+        return None;
+    }
+    if zoe::workspace::is_protected_dir(cwd) {
+        return Some(ScratchReason::ProtectedDir);
+    }
+    Session::list(&sessions_dir(cwd))
+        .is_ok_and(|list| !list.is_empty())
+        .then_some(ScratchReason::HasSessions)
+}
+
+/// Workspace for an interactive chat.
+struct ChatPaths {
+    workdir: PathBuf,
+    store: PathBuf,
+    /// Directory zoe was launched for; differs from `workdir` only in a fresh scratch workspace.
+    launch_dir: PathBuf,
+    startup_notice: Option<String>,
+}
+
+fn resolve_chat_paths(
+    flags: &AgentFlags,
+    explicit_workdir: bool,
+    launch_dir: &Path,
+    store: Option<PathBuf>,
+    create_scratch: impl FnOnce() -> Result<PathBuf>,
+) -> Result<ChatPaths> {
+    let (launch_dir, _) = resolve_paths(Some(launch_dir.to_path_buf()), None)?;
+    let reason = should_auto_scratch(flags, explicit_workdir, &launch_dir);
+    let wd = match reason {
+        Some(_) => create_scratch()
+            .context("cannot create a scratch workspace (use `zoe -n` to start here instead)")?,
+        None => launch_dir.clone(),
+    };
+    // `/cd` takes the rest of the line verbatim, so the path must not be shell-quoted.
+    let startup_notice = reason.map(|r| match r {
+        ScratchReason::ProtectedDir => format!(
+            "scratch workspace ({}) — {} is protected; use /cd <dir> or /mv <new-dir>",
+            wd.display(),
+            launch_dir.display()
+        ),
+        ScratchReason::HasSessions => format!(
+            "scratch workspace ({}) — {dir} already has sessions (use zoe -r to resume, zoe -n \
+             for a new session there, or /cd {dir})",
+            wd.display(),
+            dir = launch_dir.display()
+        ),
+    });
+    let (workdir, store) = resolve_paths(Some(wd), store)?;
+    Ok(ChatPaths {
+        workdir,
+        store,
+        launch_dir,
+        startup_notice,
+    })
 }
 
 /// Build the agent from config + flags. Returns the loaded config and active profile selector
@@ -547,6 +623,7 @@ async fn run_chat_plain(
     store: &Path,
     flags: AgentFlags,
     binary_watch: Option<zoe::tui::BinaryWatch>,
+    startup_notice: Option<String>,
 ) -> Result<zoe::tui::TuiExit> {
     let (mut agent, _, _) = init_agent(workdir, store, &flags, false).await?;
     eprintln!(
@@ -556,6 +633,9 @@ async fn run_chat_plain(
         agent.physics().proxy_port()
     );
     eprintln!("\x1b[2mcommands: /timeline  /diff [--bytes]  /rewind <step>  /reload  /quit\x1b[0m");
+    if let Some(notice) = startup_notice {
+        eprintln!("[zoe] {notice}");
+    }
 
     if let Some(p) = flags.continue_prompt.as_deref().filter(|p| !p.trim().is_empty()) {
         eprintln!("\n\x1b[1;32m>\x1b[0m {p}");
@@ -749,9 +829,28 @@ async fn main() -> Result<()> {
         Commands::Chat(sub_flags) => {
             let flags = sub_flags.merge_over(top_flags);
             let explicit_store = cli.store.clone();
-            let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
+            // clap only sees conflicts within one level (not `zoe -r chat -n`).
+            if flags.new && flags.resume.is_some() {
+                bail!("--new cannot be used with --resume");
+            }
+            let ChatPaths {
+                workdir: wd,
+                store: st,
+                launch_dir,
+                startup_notice,
+            } = resolve_chat_paths(
+                &flags,
+                cli.workdir.is_some(),
+                &match cli.workdir {
+                    Some(dir) => dir,
+                    None => std::env::current_dir()?,
+                },
+                cli.store,
+                zoe::workspace::create_scratch_workspace,
+            )?;
             let exit = if flags.plain {
-                run_chat_plain(&wd, &st, flags.clone(), binary_watch.clone()).await?
+                run_chat_plain(&wd, &st, flags.clone(), binary_watch.clone(), startup_notice)
+                    .await?
             } else {
                 let sandbox_active =
                     !flags.no_sandbox && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
@@ -765,6 +864,7 @@ async fn main() -> Result<()> {
                     file_cfg.brief.clone(),
                     binary_watch.clone(),
                     flags.continue_prompt.clone(),
+                    startup_notice,
                 )
                 .await?
             };
@@ -776,7 +876,9 @@ async fn main() -> Result<()> {
                 } => {
                     let orig_wd = flags.initial_workdir.clone().or_else(|| {
                         if new_wd != wd {
-                            Some(wd.clone())
+                            // Where the operator's shell is, so `/cd` from scratch back to it
+                            // prints no `cd` hint on quit.
+                            Some(launch_dir.clone())
                         } else {
                             None
                         }
@@ -1586,7 +1688,12 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentFlags, CliProvider, build_reload_args, compact_tokens, resolve_delegate_model};
+    use super::{
+        AgentFlags, Cli, CliProvider, Commands, ScratchReason, build_reload_args, compact_tokens,
+        resolve_chat_paths, resolve_delegate_model, sessions_dir, should_auto_scratch,
+    };
+    use clap::Parser;
+    use clap::error::ErrorKind;
     use std::path::Path;
     use zoe::config::{FileConfig, ProviderKind};
 
@@ -1713,6 +1820,7 @@ model = "gpt-6.2-sol"
             base_url: Some("https://example.com".into()),
             effort: Some("high".into()),
             resume: Some("latest".into()),
+            new: false,
             show_thinking: true,
             plain: true,
             no_sandbox: true,
@@ -1772,5 +1880,101 @@ model = "gpt-6.2-sol"
                 "/tmp/orig",
             ]
         );
+    }
+
+    #[test]
+    fn cli_parses_resume_and_new_flags() {
+        let top = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(cli.command.is_none(), "{args:?}");
+            (cli.flags.resume, cli.flags.new)
+        };
+        let latest = || Some("latest".to_string());
+        assert_eq!(top(&["zoe"]), (None, false));
+        assert_eq!(top(&["zoe", "-r"]), (latest(), false));
+        assert_eq!(top(&["zoe", "--resume"]), (latest(), false));
+        assert_eq!(top(&["zoe", "-r", "abc"]), (Some("abc".into()), false));
+        assert_eq!(top(&["zoe", "--resume", "abc"]), (Some("abc".into()), false));
+        assert_eq!(top(&["zoe", "-r", "--plain"]), (latest(), false));
+        assert_eq!(top(&["zoe", "-n"]), (None, true));
+        assert_eq!(top(&["zoe", "--new"]), (None, true));
+
+        for args in [&["zoe", "-r", "-n"][..], &["zoe", "-n", "-r", "abc"], &["zoe", "chat", "-n", "-r"]] {
+            let err = Cli::try_parse_from(args).err().expect("conflict");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn bare_resume_does_not_swallow_a_subcommand() {
+        let cli = Cli::try_parse_from(["zoe", "-r", "chat", "--plain"]).unwrap();
+        assert_eq!(cli.flags.resume.as_deref(), Some("latest"));
+        let Some(Commands::Chat(sub)) = cli.command else { panic!("expected chat") };
+        let merged = sub.merge_over(cli.flags);
+        assert_eq!((merged.resume.as_deref(), merged.plain), (Some("latest"), true));
+
+        let cli = Cli::try_parse_from(["zoe", "--resume", "sessions"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Sessions)));
+
+        // An explicit id still leaves the prompt alone.
+        let cli = Cli::try_parse_from(["zoe", "ask", "-r", "abc", "run", "tests"]).unwrap();
+        let Some(Commands::Ask { flags, prompt }) = cli.command else { panic!("expected ask") };
+        assert_eq!(flags.resume.as_deref(), Some("abc"));
+        assert_eq!(prompt, ["run", "tests"]);
+
+        let cli = Cli::try_parse_from(["zoe", "-n", "chat"]).unwrap();
+        let Some(Commands::Chat(sub)) = cli.command else { panic!("expected chat") };
+        assert!(sub.merge_over(cli.flags).new);
+    }
+
+    #[test]
+    fn auto_scratch_only_for_bare_launch_in_protected_or_used_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh");
+        let used = tmp.path().join("used");
+        std::fs::create_dir_all(&fresh).unwrap();
+        zoe::session::Session::create(&sessions_dir(&used), &used, "m").unwrap();
+        let root = Path::new("/");
+
+        let bare = AgentFlags::default();
+        assert_eq!(should_auto_scratch(&bare, false, root), Some(ScratchReason::ProtectedDir));
+        assert_eq!(should_auto_scratch(&bare, false, &used), Some(ScratchReason::HasSessions));
+        assert_eq!(should_auto_scratch(&bare, false, &fresh), None);
+
+        let new = AgentFlags { new: true, ..Default::default() };
+        let resume = AgentFlags { resume: Some("latest".into()), ..Default::default() };
+        for dir in [root, &used, &fresh] {
+            assert_eq!(should_auto_scratch(&new, false, dir), None);
+            assert_eq!(should_auto_scratch(&resume, false, dir), None);
+            assert_eq!(should_auto_scratch(&bare, true, dir), None);
+        }
+    }
+
+    #[test]
+    fn resolve_chat_paths_uses_scratch_or_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let scratch_root = base.join("scratch");
+        let used = base.join("used");
+        zoe::session::Session::create(&sessions_dir(&used), &used, "m").unwrap();
+        let mk = || zoe::workspace::create_scratch_workspace_in(&scratch_root);
+        let bare = AgentFlags::default();
+
+        let p = resolve_chat_paths(&bare, false, &used, None, mk).unwrap();
+        assert!(p.workdir.starts_with(&scratch_root));
+        assert_eq!(p.store, p.workdir.join(".zoe/store"));
+        assert_eq!(p.launch_dir, used);
+        let notice = p.startup_notice.unwrap();
+        assert!(notice.contains(&format!("/cd {})", used.display())), "{notice}");
+
+        let p = resolve_chat_paths(&bare, false, Path::new("/"), Some("/x/store".into()), mk).unwrap();
+        assert!(p.workdir.starts_with(&scratch_root));
+        assert_eq!(p.store, Path::new("/x/store"));
+        assert!(p.startup_notice.unwrap().contains("is protected"));
+
+        let p = resolve_chat_paths(&bare, true, &used, None, || panic!("no scratch")).unwrap();
+        assert_eq!((&p.workdir, &p.launch_dir), (&used, &used));
+        assert_eq!(p.store, used.join(".zoe/store"));
+        assert!(p.startup_notice.is_none());
     }
 }
