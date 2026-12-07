@@ -495,6 +495,21 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize) -> BlockCacheKey {
             key.flags = u8::from(*has_parent_session);
             key.lens[0] = *remaining_entries;
         }
+        Block::ShellJob {
+            job_id,
+            command,
+            running,
+            exit_desc,
+            exit_ok,
+        } => {
+            key.variant = 8;
+            key.flags = u8::from(*running)
+                | (u8::from(exit_ok.is_some()) << 1)
+                | (u8::from(*exit_ok == Some(true)) << 2);
+            key.lens[0] = *job_id as usize;
+            key.lens[1] = command.len();
+            key.lens[2] = exit_desc.as_ref().map_or(0, String::len);
+        }
     }
     key
 }
@@ -817,6 +832,45 @@ fn render_block(
             };
             lines.push(CachedLine {
                 line: Line::from(Span::styled(label, style)),
+                clickable: true,
+                meta: RowCopyMeta::default(),
+            });
+        }
+        Block::ShellJob {
+            command,
+            running,
+            exit_desc,
+            exit_ok,
+            ..
+        } => {
+            let desc = exit_desc.as_deref().unwrap_or("exited");
+            let (status, color) = match exit_ok {
+                _ if *running => ("● running".to_string(), Color::Cyan),
+                Some(true) => (format!("✓ {desc}"), Color::Green),
+                _ => (format!("✗ {desc}"), Color::Red),
+            };
+            // Keep the status on screen: the command gets what `▸ $ ` and `  <status>` leave.
+            let preview_w = out_width.saturating_sub(status.width() + 6).clamp(1, 72);
+            let mut cmd_lines = command.lines();
+            let mut preview = expand_tabs(cmd_lines.next().unwrap_or(""));
+            if preview.width() > preview_w || cmd_lines.next().is_some() {
+                preview = truncate_with_ellipsis(&preview, preview_w);
+            }
+            let cmd_style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(CachedLine {
+                line: Line::from(vec![
+                    Span::styled("▸ ", Style::default().fg(color)),
+                    Span::styled(format!("$ {preview}"), cmd_style),
+                    Span::raw("  "),
+                    Span::styled(status, Style::default().fg(color)),
+                ]),
                 clickable: true,
                 meta: RowCopyMeta::default(),
             });
@@ -2092,6 +2146,7 @@ mod tests {
         // Conversation text beside the popup must not leak into copies.
         st.push_notice("N".repeat(3_000), false);
         let id = st.start_shell_job("make all\necho two".into(), Some(4242));
+        st.overlay = Overlay::Shell(ShellModal::new(id));
         let rows = render(&mut st);
         let popup = st.shell_popup_rect.expect("popup rect");
         for s in ["$ make all…", "● running · 0s", "(running…)", "Esc hide (keeps running) · k / Ctrl+C stop"] {
@@ -2135,6 +2190,7 @@ mod tests {
 
         let quiet = st.start_shell_job("true".into(), None);
         st.finish_shell_job(quiet, "exit 0".into(), true, "n".into());
+        st.overlay = Overlay::Shell(ShellModal::new(quiet));
         let rows = render(&mut st);
         assert!(has(&rows, "✓ exit 0 · 0s") && has(&rows, "(no output)"));
 
@@ -2150,6 +2206,49 @@ mod tests {
         assert!(matches!(st.overlay, Overlay::None));
         render(&mut st);
         assert!(st.shell_popup_rect.is_none());
+    }
+
+    #[test]
+    fn shell_job_row_renders_each_state_across_cache_hits() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let ok = st.start_shell_job("make all\necho two".into(), None);
+        let err = st.start_shell_job("x".repeat(200), None);
+        let row = |st: &AppState, idx: usize| {
+            let r = st.visible_row_blocks.iter().position(|b| *b == Some(idx)).expect("clickable");
+            st.visible_row_texts[r].trim_end().to_string()
+        };
+        let indent = " ".repeat(LEFT + INDENT);
+        let long = format!("{}…", "x".repeat(71));
+
+        draw_once(&mut st, 120, 20);
+        assert_eq!(row(&st, 0), format!("{indent}▸ $ make all…  ● running"));
+        assert_eq!(row(&st, 1), format!("{indent}▸ $ {long}  ● running"));
+        let misses = st.render_cache.misses;
+        draw_once(&mut st, 120, 20);
+        assert_eq!(st.render_cache.misses, misses, "unchanged rows are cached");
+
+        st.finish_shell_job(ok, "exit 0".into(), true, "n".into());
+        st.finish_shell_job(err, "exit 1".into(), false, "n".into());
+        draw_once(&mut st, 120, 20);
+        assert_eq!(st.render_cache.misses, misses + 2);
+        assert_eq!(row(&st, 0), format!("{indent}▸ $ make all…  ✓ exit 0"));
+        assert_eq!(row(&st, 1), format!("{indent}▸ $ {long}  ✗ exit 1"));
+
+        // Narrow windows shorten the command, not the status.
+        draw_once(&mut st, 30, 20);
+        assert!(row(&st, 1).ends_with("x…  ✗ exit 1"), "{:?}", row(&st, 1));
+
+        for (idx, selected, color) in
+            [(0, false, Color::Green), (0, true, Color::Green), (1, false, Color::Red)]
+        {
+            let blk = &st.blocks[idx];
+            let cb = render_block(blk, selected, 80, 0, block_key(blk, selected, 0));
+            assert_eq!(cb.lines.len(), 1);
+            assert!(cb.lines[0].clickable);
+            let spans = &cb.lines[0].line.spans; // margin, arrow, command, gap, status
+            assert_eq!((spans[1].style.fg, spans[4].style.fg), (Some(color), Some(color)));
+            assert_eq!(spans[2].style.add_modifier.contains(Modifier::BOLD), selected);
+        }
     }
 
     fn assert_highlighted(st: &mut AppState, y: u16, x: u16) {

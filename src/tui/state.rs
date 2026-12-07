@@ -60,6 +60,14 @@ pub enum Block {
         remaining_entries: usize,
         has_parent_session: bool,
     },
+    /// Clickable row of a `! <cmd>` job; opens its output panel (`Overlay::Shell`).
+    ShellJob {
+        job_id: u64,
+        command: String,
+        running: bool,
+        exit_desc: Option<String>,
+        exit_ok: Option<bool>,
+    },
 }
 
 impl Block {
@@ -105,9 +113,11 @@ impl Block {
         )
     }
 
-    /// Collapsible blocks plus the `LoadEarlier` banner (Browse-mode navigation targets).
+    /// Collapsible blocks, the `LoadEarlier` banner, and shell job rows (Browse-mode
+    /// navigation targets).
     pub fn is_selectable(&self) -> bool {
-        self.is_collapsible() || matches!(self, Block::LoadEarlier { .. })
+        self.is_collapsible()
+            || matches!(self, Block::LoadEarlier { .. } | Block::ShellJob { .. })
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -236,7 +246,7 @@ pub fn help_text() -> String {
         out.push_str(&format!("\n  {usage:<27} {}", c.description));
     }
     for (usage, description) in [
-        ("! <cmd>", "run outside the sandbox in a live overlay; Esc hides to background"),
+        ("! <cmd>", "run outside the sandbox in the background; click row to view output"),
         ("!! <cmd>", "run outside the sandbox with full TTY"),
         ("!", "interactive shell outside the sandbox"),
     ] {
@@ -839,8 +849,6 @@ pub struct AppState {
     /// `! <cmd>` jobs, oldest first.
     pub shell_jobs: Vec<ShellJob>,
     next_shell_job_id: u64,
-    /// Job notices held back while a turn streams, so they do not split the assistant's text.
-    deferred_shell_notices: Vec<(String, bool)>,
     /// `Overlay::Shell` popup outer area from the most recent draw.
     pub shell_popup_rect: Option<Rect>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
@@ -944,7 +952,6 @@ impl AppState {
             pending_bg_shell_cmd: None,
             shell_jobs: Vec::new(),
             next_shell_job_id: 0,
-            deferred_shell_notices: Vec::new(),
             shell_popup_rect: None,
             title_spinner: 0,
             new_build_available: false,
@@ -1155,12 +1162,22 @@ impl AppState {
         }
     }
 
-    /// Click / Enter on a block: toggle it, or load earlier history for the banner.
+    /// Click / Enter on a block: toggle it, load earlier history for the banner, or open a
+    /// shell job's output panel.
     pub fn toggle_block_at(&mut self, idx: usize) -> bool {
         match self.blocks.get(idx) {
             Some(Block::LoadEarlier { .. }) => {
                 self.load_earlier_history();
                 true
+            }
+            Some(&Block::ShellJob { job_id, .. }) => {
+                let available = self.shell_job(job_id).is_some();
+                if available {
+                    self.overlay = Overlay::Shell(ShellModal::new(job_id));
+                } else {
+                    self.set_status_notice("shell output no longer in memory");
+                }
+                available
             }
             Some(b) if b.is_collapsible() => {
                 let next = !b.is_expanded();
@@ -1256,14 +1273,14 @@ impl AppState {
         }
     }
 
-    /// Register a started `! <cmd>` job and open its output panel. Returns the job ID.
+    /// Register a started `! <cmd>` job and append its conversation row. Returns the job ID.
     pub fn start_shell_job(&mut self, command: String, pid: Option<u32>) -> u64 {
         self.next_shell_job_id += 1;
         let id = self.next_shell_job_id;
         self.shell_jobs.push(ShellJob {
             id,
             pid,
-            command,
+            command: command.clone(),
             started_at: Instant::now(),
             finished_at: None,
             exit_desc: None,
@@ -1271,7 +1288,20 @@ impl AppState {
             lines: Vec::new(),
             truncated_lines: 0,
         });
-        self.overlay = Overlay::Shell(ShellModal::new(id));
+        self.set_status_notice(format!(
+            "running $ {} (click row or /ps for output)",
+            super::shell_cmd_preview(&command)
+        ));
+        self.blocks.push(Block::ShellJob {
+            job_id: id,
+            command,
+            running: true,
+            exit_desc: None,
+            exit_ok: None,
+        });
+        if !self.streaming {
+            self.scroll_mode = ScrollMode::Bottom;
+        }
         id
     }
 
@@ -1305,7 +1335,8 @@ impl AppState {
         }
     }
 
-    /// Record a job's exit, with `notice` as its conversation line, and trim old history.
+    /// Record a job's exit, updating its conversation row in place (`notice` is pushed only if
+    /// the row is missing), and trim old history.
     pub fn finish_shell_job(&mut self, id: u64, desc: String, ok: bool, notice: String) {
         let Some(job) = self.shell_jobs.iter_mut().find(|j| j.id == id) else {
             return;
@@ -1313,9 +1344,20 @@ impl AppState {
         job.finished_at = Some(Instant::now());
         job.exit_desc = Some(desc.clone());
         job.exit_ok = Some(ok);
-        self.set_status_notice(format!("shell command: {desc}"));
-        self.deferred_shell_notices.push((notice, !ok));
-        self.flush_shell_notices();
+        self.set_status_notice(format!("shell: {desc}"));
+        let row = self.blocks.iter_mut().rev().find_map(|b| match b {
+            Block::ShellJob { job_id, running, exit_desc, exit_ok, .. } if *job_id == id => {
+                Some((running, exit_desc, exit_ok))
+            }
+            _ => None,
+        });
+        if let Some((running, exit_desc, exit_ok)) = row {
+            *running = false;
+            *exit_desc = Some(desc);
+            *exit_ok = Some(ok);
+        } else {
+            self.push_notice(notice, !ok);
+        }
 
         let shown = self.visible_shell_job().map(|j| j.id);
         let finished = self.shell_jobs.iter().filter(|j| !j.is_running()).count();
@@ -1325,17 +1367,6 @@ impl AppState {
             excess -= evict as usize;
             !evict
         });
-    }
-
-    /// Push held-back job notices unless a turn is streaming; returns whether any were pushed.
-    pub fn flush_shell_notices(&mut self) -> bool {
-        if self.streaming || self.deferred_shell_notices.is_empty() {
-            return false;
-        }
-        for (text, is_error) in std::mem::take(&mut self.deferred_shell_notices) {
-            self.push_notice(text, is_error);
-        }
-        true
     }
 
     /// Plain (non-drag) left click while `Overlay::Shell` is open: outside the popup hides it.
@@ -2779,6 +2810,7 @@ mod tests {
     fn shell_jobs_cap_lines_and_finished_history() {
         let mut s = st();
         let id = s.start_shell_job("seq".into(), Some(7));
+        s.overlay = Overlay::Shell(ShellModal::new(id));
         let numbered = |r: std::ops::Range<usize>| r.map(|i| i.to_string()).collect::<Vec<_>>();
         assert!(s.push_shell_output(id, numbered(0..3_999)));
         assert!(s.push_shell_output(id, numbered(3_999..4_010)));
@@ -2802,22 +2834,51 @@ mod tests {
     }
 
     #[test]
-    fn shell_exit_notice_waits_for_streaming_to_end() {
+    fn shell_job_row_updates_in_place_and_opens_panel_on_demand() {
         let mut s = st();
+        s.scroll_mode = ScrollMode::Manual;
         let id = s.start_shell_job("make".into(), Some(7));
+        assert!(matches!(s.overlay, Overlay::None));
+        assert!(matches!(s.scroll_mode, ScrollMode::Bottom));
+        assert_eq!(
+            s.active_status_notice(),
+            Some("running $ make (click row or /ps for output)")
+        );
+        assert!(matches!(
+            s.blocks.as_slice(),
+            [Block::ShellJob { job_id, command, running: true, exit_desc: None, exit_ok: None }]
+                if *job_id == id && command == "make"
+        ));
+
+        // Opens while running, by keyboard.
+        s.select_next_collapsible(false);
+        assert_eq!(s.selected_block, Some(0));
+        assert!(s.toggle_selected());
+        assert_eq!(s.visible_shell_job().map(|j| j.id), Some(id));
+        s.overlay = Overlay::None;
+
+        // Finishing mid-stream neither splits the assistant's text nor adds a notice.
         s.streaming = true;
         s.apply_agent_event(AgentEvent::TextDelta("hel".into()));
         s.finish_shell_job(id, "exit 2".into(), false, "$ make  (exit 2)".into());
         s.apply_agent_event(AgentEvent::TextDelta("lo".into()));
-        assert!(!s.flush_shell_notices());
-        assert!(matches!(s.blocks.as_slice(), [Block::Assistant { text }] if text == "hello"));
-        s.streaming = false;
-        assert!(s.flush_shell_notices() && !s.flush_shell_notices());
         assert!(matches!(
-            s.blocks.last(),
-            Some(Block::Notice { text, is_error: true }) if text == "$ make  (exit 2)"
+            s.blocks.as_slice(),
+            [
+                Block::ShellJob { running: false, exit_desc: Some(d), exit_ok: Some(false), .. },
+                Block::Assistant { text },
+            ] if d == "exit 2" && text == "hello"
         ));
-        assert!(s.visible_shell_job().is_some(), "panel stays open after exit");
+        assert!(matches!(s.overlay, Overlay::None));
+
+        // Opens after exit, until the job is evicted from memory.
+        assert!(s.toggle_block_at(0));
+        assert!(matches!(s.overlay, Overlay::Shell(m) if m == ShellModal::new(id)));
+        s.overlay = Overlay::None;
+        s.shell_jobs.clear();
+        assert!(!s.toggle_block_at(0));
+        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(s.active_status_notice(), Some("shell output no longer in memory"));
     }
 
     #[test]

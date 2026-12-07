@@ -1166,8 +1166,8 @@ fn terminate_group(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Start `! <cmd>` in the background, outside the sandbox and network guard, and open its
-/// output panel. Output stays local and never reaches the `Session`.
+/// Start `! <cmd>` in the background, outside the sandbox and network guard, with a
+/// clickable conversation row. Output stays local and never reaches the `Session`.
 fn spawn_shell_job(
     state: &mut AppState,
     shell_cmd: String,
@@ -1974,7 +1974,6 @@ pub async fn run_tui(
     }
     loop {
         sync_terminal_indicators(&state, &mut last_title, &mut last_osc);
-        dirty |= state.flush_shell_notices();
         if dirty {
             terminal.draw(|f| render::draw(f, &mut state))?;
             last_draw = Instant::now();
@@ -2679,7 +2678,8 @@ fn handle_term_event(
                         state.visible_row_blocks.get(anchor_row).copied()
                     {
                         // Single click without dragging toggles collapsible thinking/tool blocks
-                        // (or loads earlier history from the `LoadEarlier` banner).
+                        // (or loads earlier history from the `LoadEarlier` banner, or opens a
+                        // shell job's output panel).
                         state.toggle_block_at(block_idx);
                     } else {
                         // Single click inside the prompt box focuses it and positions the cursor.
@@ -3479,6 +3479,21 @@ mod tests {
         let log = crate::procs::proc_log_path(pid);
         assert!(log.exists(), "log available while running");
 
+        // Jobs start in the background; clicking a row opens its panel.
+        assert!(matches!(st.overlay, super::Overlay::None));
+        let click = |st: &mut super::AppState, block: usize| {
+            use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+            t.draw(|f| super::render::draw(f, st)).unwrap();
+            let row = st.visible_row_blocks.iter().position(|b| *b == Some(block)).unwrap() as u16;
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                let ev = MouseEvent { kind, column: 6, row, modifiers: KeyModifiers::NONE };
+                super::handle_term_event(st, Event::Mouse(ev), &cmd_tx, &cancel_tx, &mut false);
+            }
+        };
+        click(&mut st, 1);
+        assert_eq!(st.visible_shell_job().and_then(|j| j.pid), Some(pid));
+
         // Ctrl+C in the panel stops the visible job's whole group and does not quit zoe.
         let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
@@ -3497,18 +3512,28 @@ mod tests {
             assert!(job.lines.iter().any(|l| l == line), "{line:?} not in {:?}", job.lines);
         }
         assert!(job.lines.iter().any(|l| std::path::Path::new(l).canonicalize().is_ok_and(|p| p == wd)));
-        assert_eq!(st.blocks.len(), 2, "one local notice per job");
-        // ...each of which is also persisted verbatim.
+        assert_eq!(st.blocks.len(), 2, "one row per job");
+        // Each exit is also persisted as a notice.
+        let (mut notices, mut persisted) = (Vec::new(), Vec::new());
         for block in &st.blocks {
-            let super::state::Block::Notice { text, is_error } = block else { panic!("{block:?}") };
-            assert!(matches!(cmd_rx.try_recv(), Ok(super::WorkerCmd::RecordNotice { text: t, is_error: e })
-                if t == *text && e == *is_error));
+            let super::state::Block::ShellJob { command, running: false, exit_desc: Some(d), exit_ok: Some(false), .. } = block
+            else { panic!("{block:?}") };
+            notices.push(format!("$ {}  ({d})", super::shell_cmd_preview(command)));
+            let Ok(super::WorkerCmd::RecordNotice { text, is_error: true }) = cmd_rx.try_recv() else { panic!() };
+            persisted.push(text);
         }
+        notices.sort();
+        persisted.sort();
+        assert_eq!(notices, persisted);
         assert!(cmd_rx.try_recv().is_err());
 
         let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
         assert!(matches!(st.overlay, super::Overlay::None));
+
+        // Finished jobs open the same way.
+        click(&mut st, 0);
+        assert_eq!(st.visible_shell_job().map(|j| j.id), Some(st.shell_jobs[0].id));
     }
 
     #[tokio::test]
