@@ -168,7 +168,8 @@ pub enum BoundaryKind {
     Compact,
 }
 
-/// One item of the continuous, human-visible session timeline (messages + context boundaries).
+/// One item of the continuous, human-visible session timeline (messages, context boundaries,
+/// and operator notices).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineEntry {
     /// `ts_unix_ms` is the on-disk append time (`None` for in-memory-only messages).
@@ -179,6 +180,11 @@ pub enum TimelineEntry {
     Boundary {
         kind: BoundaryKind,
         summary: Option<String>,
+    },
+    /// UI-only line (operator shell result); never shown to the model.
+    Notice {
+        text: String,
+        is_error: bool,
     },
 }
 
@@ -198,6 +204,17 @@ struct Boundary {
     at: usize,
     kind: BoundaryKind,
     summary: Option<String>,
+}
+
+/// UI-only notice, kept out of `messages` so it can never reach the model.
+#[derive(Debug, Clone, PartialEq)]
+struct Notice {
+    /// Number of messages that precede this notice in the active timeline.
+    at: usize,
+    /// Number of boundaries that precede it, ordering it among boundaries with the same `at`.
+    after_boundaries: usize,
+    text: String,
+    is_error: bool,
 }
 
 /// Last active track/model/effort recorded in a session so `--resume` restores the same
@@ -282,6 +299,12 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cached_tokens: Option<u64>,
     },
+    /// UI-only operator shell result, replayed into the timeline but never into model context.
+    Notice {
+        ts_unix_ms: u64,
+        text: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +328,7 @@ pub struct Session {
     /// Append time of each entry in `messages`, kept in lockstep with it.
     message_timestamps: Vec<Option<u64>>,
     boundaries: Vec<Boundary>,
+    notices: Vec<Notice>,
     last_model: Option<SessionModelState>,
     last_acp_session: Option<SessionAcpState>,
     workdir: PathBuf,
@@ -338,6 +362,7 @@ impl Session {
             messages: Vec::new(),
             message_timestamps: Vec::new(),
             boundaries: Vec::new(),
+            notices: Vec::new(),
             last_model,
             last_acp_session: None,
             workdir: workdir.to_path_buf(),
@@ -365,6 +390,7 @@ impl Session {
             messages: Vec::new(),
             message_timestamps: Vec::new(),
             boundaries: Vec::new(),
+            notices: Vec::new(),
             last_model: Some(SessionModelState {
                 profile: None,
                 model: model.to_string(),
@@ -389,6 +415,7 @@ impl Session {
         let mut messages = Vec::new();
         let mut message_timestamps = Vec::new();
         let mut boundaries = Vec::new();
+        let mut notices: Vec<Notice> = Vec::new();
         let mut last_model = None;
         let mut last_acp_session = None;
         let mut workdir = PathBuf::new();
@@ -447,6 +474,7 @@ impl Session {
                     messages.truncate(keep_messages);
                     message_timestamps.truncate(keep_messages);
                     truncate_boundaries(&mut boundaries, keep_messages);
+                    truncate_notices(&mut notices, keep_messages);
                     // The remote session still holds the rewound turns.
                     last_acp_session = None;
                 }
@@ -478,6 +506,12 @@ impl Session {
                         }
                     });
                 }
+                SessionEntry::Notice { text, is_error, .. } => notices.push(Notice {
+                    at: messages.len(),
+                    after_boundaries: boundaries.len(),
+                    text,
+                    is_error,
+                }),
             }
         }
 
@@ -501,6 +535,7 @@ impl Session {
             messages,
             message_timestamps,
             boundaries,
+            notices,
             last_model,
             last_acp_session,
             workdir,
@@ -553,6 +588,23 @@ impl Session {
             cached_tokens: s.and_then(|s| s.cached_tokens),
         })?;
         self.last_acp_session = state;
+        Ok(())
+    }
+
+    /// Persist a UI-only notice at the current end of the timeline. It never enters the model
+    /// context, so (unlike a boundary) any resumable remote ACP session stays valid.
+    pub fn record_notice(&mut self, text: String, is_error: bool) -> Result<()> {
+        self.append_entry(&SessionEntry::Notice {
+            ts_unix_ms: now_unix_ms(),
+            text: text.clone(),
+            is_error,
+        })?;
+        self.notices.push(Notice {
+            at: self.messages.len(),
+            after_boundaries: self.boundaries.len(),
+            text,
+            is_error,
+        });
         Ok(())
     }
 
@@ -617,7 +669,9 @@ impl Session {
                         SessionEntry::ModelChange { model: m, .. } => model = m,
                         SessionEntry::Message { message, .. } => msgs.push(message),
                         SessionEntry::Rewind { keep_messages, .. } => msgs.truncate(keep_messages),
-                        SessionEntry::ContextBoundary { .. } | SessionEntry::AcpSession { .. } => {}
+                        SessionEntry::ContextBoundary { .. }
+                        | SessionEntry::AcpSession { .. }
+                        | SessionEntry::Notice { .. } => {}
                     }
                 }
             }
@@ -737,28 +791,43 @@ impl Session {
         }
     }
 
-    /// Full active timeline (messages interleaved with context boundaries) for UI hydration.
+    /// Full active timeline (messages interleaved with context boundaries and notices) for UI hydration.
     pub fn timeline(&self) -> Vec<TimelineEntry> {
-        let mut out = Vec::with_capacity(self.messages.len() + self.boundaries.len());
-        let mut bi = self.boundaries.iter().peekable();
-        for (i, m) in self.messages.iter().enumerate() {
-            while let Some(b) = bi.next_if(|b| b.at <= i) {
-                out.push(TimelineEntry::Boundary {
-                    kind: b.kind,
-                    summary: b.summary.clone(),
-                });
+        let mut out = Vec::with_capacity(
+            self.messages.len() + self.boundaries.len() + self.notices.len(),
+        );
+        let mut boundaries = self.boundaries.iter().peekable();
+        let mut notices = self.notices.iter().peekable();
+        let mut boundaries_seen = 0;
+        // Emit every boundary and notice preceding message `i`, in the order recorded.
+        let mut push_markers = |i: usize, out: &mut Vec<TimelineEntry>| {
+            loop {
+                if let Some(n) =
+                    notices.next_if(|n| n.at <= i && n.after_boundaries <= boundaries_seen)
+                {
+                    out.push(TimelineEntry::Notice {
+                        text: n.text.clone(),
+                        is_error: n.is_error,
+                    });
+                } else if let Some(b) = boundaries.next_if(|b| b.at <= i) {
+                    boundaries_seen += 1;
+                    out.push(TimelineEntry::Boundary {
+                        kind: b.kind,
+                        summary: b.summary.clone(),
+                    });
+                } else {
+                    break;
+                }
             }
+        };
+        for (i, m) in self.messages.iter().enumerate() {
+            push_markers(i, &mut out);
             out.push(TimelineEntry::Message {
                 message: m.clone(),
                 ts_unix_ms: self.message_timestamps.get(i).copied().flatten(),
             });
         }
-        for b in bi {
-            out.push(TimelineEntry::Boundary {
-                kind: b.kind,
-                summary: b.summary.clone(),
-            });
-        }
+        push_markers(usize::MAX, &mut out);
         out
     }
 
@@ -894,6 +963,7 @@ impl Session {
         self.messages.clear();
         self.message_timestamps.clear();
         self.boundaries = vec![Boundary { at: 0, kind, summary }];
+        self.notices.clear();
         self.last_acp_session = None;
         Ok(Some(self.id.clone()))
     }
@@ -970,6 +1040,7 @@ impl Session {
         self.messages.truncate(keep);
         self.message_timestamps.truncate(keep);
         truncate_boundaries(&mut self.boundaries, keep);
+        truncate_notices(&mut self.notices, keep);
         self.last_acp_session = None;
         Ok(())
     }
@@ -992,6 +1063,11 @@ impl Session {
 /// stays, since rewinding to a prompt after it should not undo the boundary itself.
 fn truncate_boundaries(boundaries: &mut Vec<Boundary>, keep: usize) {
     boundaries.retain(|b| b.at <= keep);
+}
+
+/// Same rule as `truncate_boundaries`.
+fn truncate_notices(notices: &mut Vec<Notice>, keep: usize) {
+    notices.retain(|n| n.at <= keep);
 }
 
 /// A session ID that can be safely joined onto `sessions_dir` (no traversal / separators).
@@ -1398,6 +1474,62 @@ mod tests {
         })
         .unwrap();
         assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), None);
+    }
+
+    #[test]
+    fn notices_persist_in_order_outside_context_and_rewind() {
+        let tmp = TempDir::new().unwrap();
+        let sdir = tmp.path().join("sessions");
+        let mut s = Session::create(&sdir, tmp.path(), "m").unwrap();
+        let shape = |s: &Session| -> Vec<String> {
+            s.timeline()
+                .iter()
+                .map(|e| match e {
+                    TimelineEntry::Message { message, .. } => message.text_summary(),
+                    TimelineEntry::Boundary { .. } => "|".into(),
+                    TimelineEntry::Notice { text, is_error } => {
+                        format!("{text}{}", if *is_error { "!" } else { "" })
+                    }
+                })
+                .collect()
+        };
+        s.record_notice("n0".into(), false).unwrap();
+        s.push(Message::user_text("a")).unwrap();
+        s.push(assistant("b")).unwrap();
+        // Notices and boundaries sharing one message index keep their relative order.
+        s.record_notice("n1".into(), true).unwrap();
+        s.push_boundary(BoundaryKind::Clear, None).unwrap();
+        s.record_notice("n2".into(), false).unwrap();
+        s.record_notice("n3".into(), false).unwrap();
+        s.push_boundary(BoundaryKind::Compact, Some("sum".into())).unwrap();
+        s.push(Message::user_text("c")).unwrap();
+        s.record_acp_session(Some(acp_state("r1"))).unwrap();
+        let context = s.context_messages();
+        s.record_notice("n4".into(), false).unwrap();
+
+        let mut reopened = Session::open(s.path()).unwrap();
+        for s in [&s, &reopened] {
+            assert_eq!(shape(s), ["n0", "a", "b", "n1!", "|", "n2", "n3", "|", "c", "n4"]);
+            assert_eq!(s.context_messages(), context);
+            assert_eq!(s.messages().len(), 3);
+            assert_eq!(s.last_acp_session(), Some(&acp_state("r1")));
+        }
+        assert_eq!(Session::list(&sdir).unwrap()[0].message_count, 3);
+
+        // Like boundaries, notices exactly at the rewind point stay and later ones go.
+        reopened.rewind(2, 0).unwrap();
+        reopened.record_notice("n5".into(), false).unwrap();
+        let kept = ["n0", "a", "b", "n1!", "|", "n2", "n3", "|", "n5"];
+        assert_eq!(shape(&reopened), kept);
+        assert_eq!(shape(&Session::open(s.path()).unwrap()), kept);
+        reopened.rewind(1, 0).unwrap();
+        assert_eq!(shape(&reopened), ["n0", "a"]);
+        assert_eq!(shape(&Session::open(s.path()).unwrap()), ["n0", "a"]);
+
+        // Rollover leaves notices behind in the parent.
+        reopened.rollover_if_needed(0, BoundaryKind::Clear, None).unwrap().unwrap();
+        assert_eq!(shape(&reopened), ["|"]);
+        assert_eq!(shape(&reopened.open_parent().unwrap().unwrap()), ["n0", "a"]);
     }
 
     #[test]

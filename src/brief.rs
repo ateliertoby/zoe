@@ -124,6 +124,8 @@ pub fn render_history_markdown(timeline: &[TimelineEntry]) -> String {
                 last_header = None;
                 continue;
             }
+            // UI-only: the model can read this log.
+            TimelineEntry::Notice { .. } => continue,
             TimelineEntry::Message { message: m, .. } => m,
         };
         let mut body = String::new();
@@ -310,7 +312,7 @@ pub fn extract_recent_tail(timeline: &[TimelineEntry], max_turns: usize, max_cha
         .map_or(0, |i| i + 1);
     let messages = timeline[start..].iter().filter_map(|e| match e {
         TimelineEntry::Message { message: m, .. } => Some(m),
-        TimelineEntry::Boundary { .. } => None,
+        TimelineEntry::Boundary { .. } | TimelineEntry::Notice { .. } => None,
     });
     let mut turns: Vec<Turn> = Vec::new();
     for m in messages {
@@ -690,6 +692,21 @@ mod tests {
 
     fn thinking(t: &str) -> ContentBlock {
         ContentBlock::Thinking { text: t.into(), signature: None, text_blob: None, text_chars: None }
+    }
+
+    #[test]
+    fn notices_never_reach_history_or_recent_tail() {
+        let clean = vec![
+            TimelineEntry::from(Message::user_text("hi")),
+            TimelineEntry::from(assistant(vec![text("one")])),
+            TimelineEntry::from(assistant(vec![text("two")])),
+        ];
+        let mut noisy = clean.clone();
+        for i in [3, 2, 1, 0] {
+            noisy.insert(i, TimelineEntry::Notice { text: "$ ls  (exit 0)".into(), is_error: false });
+        }
+        assert_eq!(render_history_markdown(&noisy), render_history_markdown(&clean));
+        assert_eq!(extract_recent_tail(&noisy, 5, 1_000), extract_recent_tail(&clean, 5, 1_000));
     }
 
     #[test]

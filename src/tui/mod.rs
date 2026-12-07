@@ -12,7 +12,7 @@ use crate::config::{
     provider_group_label, resolve_model, resolve_model_target,
 };
 use crate::provider::{Usage, build_provider};
-use crate::session::BoundaryKind;
+use crate::session::{BoundaryKind, TimelineEntry};
 use crate::physics::proxy::{WorkspaceBridgeCall, WorkspaceBridgeResponse};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use crate::workspace::{self, WorkspaceAction};
@@ -174,6 +174,11 @@ enum WorkerCmd {
         session_only: bool,
     },
     Reload,
+    /// Persist an operator shell notice in the session log (UI-only, never sent to the model).
+    RecordNotice {
+        text: String,
+        is_error: bool,
+    },
     /// Rename the workspace or move the session elsewhere, then reload in the new directory.
     WorkspaceMove {
         action: WorkspaceAction,
@@ -608,7 +613,8 @@ async fn build_clear_handoff(
 /// Returns whether the log is in place; failures surface only as a status-bar note.
 fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) -> bool {
     let timeline = agent.session().timeline();
-    if timeline.is_empty() {
+    // UI-only notices are not history: alone they must not produce a log or a handoff pointer.
+    if timeline.iter().all(|e| matches!(e, TimelineEntry::Notice { .. })) {
         return false;
     }
     match brief::write_history_atomic(agent.workdir(), &timeline) {
@@ -899,15 +905,24 @@ fn operator_shell() -> String {
         .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
+/// Ask the worker to persist an operator shell notice so it survives `/reload` and `--resume`.
+fn record_notice(cmd_tx: &mpsc::UnboundedSender<WorkerCmd>, text: &str, is_error: bool) {
+    let _ = cmd_tx.send(WorkerCmd::RecordNotice {
+        text: text.to_string(),
+        is_error,
+    });
+}
+
 /// Operator shell escape: hand the terminal to the operator's `$SHELL`, outside the sandbox
-/// and network guard, until it exits. The result is shown locally and never reaches the
-/// `Session`. The caller must have dropped its `EventStream`.
+/// and network guard, until it exits. The result is logged as a UI-only notice and never
+/// reaches the model. The caller must have dropped its `EventStream`.
 fn run_operator_shell<B: ratatui::backend::Backend>(
     guard: &TerminalGuard,
     terminal: &mut Terminal<B>,
     state: &mut AppState,
     shell_cmd: &str,
     workdir: &Path,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
 ) -> Result<()> {
     guard.suspend();
 
@@ -941,14 +956,14 @@ fn run_operator_shell<B: ratatui::backend::Backend>(
     match res {
         Ok(_) if interactive => {
             state.push_notice("returned from shell", false);
+            record_notice(cmd_tx, "returned from shell", false);
             state.set_status_notice("returned from shell");
         }
         Ok(status) => {
             let desc = describe_exit(status);
-            state.push_notice(
-                format!("$ {}  ({desc})", shell_cmd_preview(shell_cmd)),
-                !status.success(),
-            );
+            let notice = format!("$ {}  ({desc})", shell_cmd_preview(shell_cmd));
+            record_notice(cmd_tx, &notice, !status.success());
+            state.push_notice(notice, !status.success());
             state.set_status_notice(format!("shell command: {desc}"));
         }
         Err(e) => state.push_notice(format!("[shell error] {e}"), true),
@@ -1231,7 +1246,11 @@ fn spawn_shell_job(
 }
 
 /// Apply a job event; returns whether it changed what is on screen.
-fn handle_shell_event(state: &mut AppState, ev: ShellEvent) -> bool {
+fn handle_shell_event(
+    state: &mut AppState,
+    ev: ShellEvent,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+) -> bool {
     match ev {
         ShellEvent::Output { job_id, lines } => state.push_shell_output(job_id, lines),
         ShellEvent::Exited { job_id, status } => {
@@ -1244,6 +1263,7 @@ fn handle_shell_event(state: &mut AppState, ev: ShellEvent) -> bool {
                 Err(e) => (format!("error: {e}"), false),
             };
             let notice = format!("$ {preview}  ({desc})");
+            record_notice(cmd_tx, &notice, !ok);
             state.finish_shell_job(job_id, desc, ok, notice);
             true
         }
@@ -1256,9 +1276,10 @@ async fn stop_shell_jobs(
     state: &mut AppState,
     rx: &mut mpsc::UnboundedReceiver<ShellEvent>,
     mut tasks: JoinSet<()>,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
 ) {
     while let Ok(ev) = rx.try_recv() {
-        handle_shell_event(state, ev);
+        handle_shell_event(state, ev, cmd_tx);
     }
     for pid in state.shell_jobs.iter().filter(|j| j.is_running()).filter_map(|j| j.pid) {
         let _ = terminate_group(pid);
@@ -1267,6 +1288,10 @@ async fn stop_shell_jobs(
         while tasks.join_next().await.is_some() {}
     })
     .await;
+    // Log the jobs that were just stopped.
+    while let Ok(ev) = rx.try_recv() {
+        handle_shell_event(state, ev, cmd_tx);
+    }
     // Dropping a task also removes its `/tmp` log.
     tasks.shutdown().await;
 }
@@ -1828,12 +1853,23 @@ pub async fn run_tui(
                                 session_id: agent.session().id().to_string(),
                                 continue_prompt: None,
                             });
+                            // Shell jobs may still finish (or be stopped) while the TUI exits.
+                            while let Some(cmd) = cmd_rx.recv().await {
+                                if let WorkerCmd::RecordNotice { text, is_error } = cmd {
+                                    let _ = agent.record_notice(text, is_error);
+                                }
+                            }
                             break;
                         }
                         Err(e) => {
                             let _ = ev_tx.send(WorkerEvent::ReloadFailed(format!("{e:#}")));
                         }
                     }
+                }
+                WorkerCmd::RecordNotice { text, is_error } => {
+                    let _ = agent.record_notice(text, is_error);
+                    // The model's context is untouched: leave the keepwarm countdown alone.
+                    continue;
                 }
                 WorkerCmd::WorkspaceMove {
                     action,
@@ -1985,7 +2021,7 @@ pub async fn run_tui(
                 let mut budget = 64;
                 while let Some(ev) = next {
                     exited |= matches!(ev, ShellEvent::Exited { .. });
-                    visible |= handle_shell_event(&mut state, ev);
+                    visible |= handle_shell_event(&mut state, ev, &cmd_tx);
                     budget -= 1;
                     next = if budget > 0 { shell_ev_rx.try_recv().ok() } else { None };
                 }
@@ -2029,7 +2065,7 @@ pub async fn run_tui(
                         if let Some(shell_cmd) = state.pending_shell_cmd.take() {
                             // Stop polling the terminal so no keystrokes are stolen from the shell.
                             drop(term_events.take());
-                            run_operator_shell(&guard, &mut terminal, &mut state, &shell_cmd, &live_workdir)?;
+                            run_operator_shell(&guard, &mut terminal, &mut state, &shell_cmd, &live_workdir, &cmd_tx)?;
                             // The handoff reset the title and progress: force a re-sync.
                             last_title.clear();
                             last_osc = OscProgressState::Clear;
@@ -2075,7 +2111,7 @@ pub async fn run_tui(
         }
     }
 
-    stop_shell_jobs(&mut state, &mut shell_ev_rx, shell_tasks).await;
+    stop_shell_jobs(&mut state, &mut shell_ev_rx, shell_tasks, &cmd_tx).await;
     drop(cmd_tx);
     let _ = worker_handle.await;
     drop(guard);
@@ -3414,11 +3450,12 @@ mod tests {
     async fn run_jobs(
         st: &mut super::AppState,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::ShellEvent>,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::WorkerCmd>,
     ) {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while st.shell_jobs.iter().any(|j| j.is_running()) {
                 let ev = rx.recv().await.unwrap();
-                super::handle_shell_event(st, ev);
+                super::handle_shell_event(st, ev, cmd_tx);
             }
         })
         .await
@@ -3432,7 +3469,7 @@ mod tests {
         let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut tasks = tokio::task::JoinSet::new();
-        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
         for cmd in ["printf '\\033[31mout\\033[0m\\n'; pwd; echo err >&2; exit 3", "sleep 300 & sleep 300; true"] {
@@ -3446,7 +3483,7 @@ mod tests {
         let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
         assert_eq!(st.active_status_notice(), Some(format!("sent SIGTERM to pid {pid}").as_str()));
-        run_jobs(&mut st, &mut rx).await;
+        run_jobs(&mut st, &mut rx, &cmd_tx).await;
         super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
         assert!(!st.should_quit);
         assert!(!log.exists(), "log removed on exit");
@@ -3461,6 +3498,13 @@ mod tests {
         }
         assert!(job.lines.iter().any(|l| std::path::Path::new(l).canonicalize().is_ok_and(|p| p == wd)));
         assert_eq!(st.blocks.len(), 2, "one local notice per job");
+        // ...each of which is also persisted verbatim.
+        for block in &st.blocks {
+            let super::state::Block::Notice { text, is_error } = block else { panic!("{block:?}") };
+            assert!(matches!(cmd_rx.try_recv(), Ok(super::WorkerCmd::RecordNotice { text: t, is_error: e })
+                if t == *text && e == *is_error));
+        }
+        assert!(cmd_rx.try_recv().is_err());
 
         let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         super::handle_key(&mut st, key, &cmd_tx, &cancel_tx, &mut false);
@@ -3475,7 +3519,10 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         super::spawn_shell_job(&mut st, "sleep 300".into(), dir.path(), &tx, &mut tasks);
         let pid = st.shell_jobs[0].pid.unwrap();
-        super::stop_shell_jobs(&mut st, &mut rx, tasks).await;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        super::stop_shell_jobs(&mut st, &mut rx, tasks, &cmd_tx).await;
+        assert!(matches!(cmd_rx.try_recv(), Ok(super::WorkerCmd::RecordNotice { text, is_error: true })
+            if text.starts_with("$ sleep 300  (")));
         assert!(super::signal_group(pid, 0).is_err());
         assert!(!crate::procs::proc_log_path(pid).exists());
     }

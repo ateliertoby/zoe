@@ -2517,7 +2517,7 @@ fn tokenize_line_macos(line: &str) -> Option<Vec<(usize, usize)>> {
     }
 }
 
-/// Rebuild display blocks from the persisted timeline (messages + context boundaries).
+/// Rebuild display blocks from the persisted timeline (messages, context boundaries, notices).
 pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
     let mut blocks = Vec::new();
     for entry in timeline {
@@ -2529,6 +2529,10 @@ pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
             TimelineEntry::Boundary { kind, summary } => {
                 blocks.push(Block::divider(*kind, summary.clone()))
             }
+            TimelineEntry::Notice { text, is_error } => blocks.push(Block::Notice {
+                text: text.clone(),
+                is_error: *is_error,
+            }),
         }
     }
     blocks
@@ -4158,6 +4162,53 @@ mod tests {
             TimelineEntry::Message { message: Message::user_text("b"), ts_unix_ms: Some(0) },
         ]);
         assert!(blocks.iter().all(|b| matches!(b, Block::User { sent_at: None, .. })));
+    }
+
+    #[test]
+    fn notices_hydrate_in_place_without_shifting_turn_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = crate::session::Session::create(&dir, tmp.path(), "m").unwrap();
+        s.push(Message::user_text("parent")).unwrap();
+        s.record_notice("$ parent  (exit 0)".into(), false).unwrap();
+        let parent = s.id().to_string();
+        s.rollover_if_needed(0, BoundaryKind::Clear, None).unwrap().unwrap();
+        let turns = 70;
+        for i in 1..=turns {
+            s.push(Message::user_text(format!("q{i}"))).unwrap();
+            s.record_notice(format!("$ cmd{i}  (exit 1)"), true).unwrap();
+        }
+        let s = crate::session::Session::open(s.path()).unwrap();
+
+        let mut st = AppState::new("m".into(), s.id().into(), "/w".into(), 0, false, &s.timeline());
+        st.attach_session_store(s.sessions_dir().map(Path::to_path_buf), Some(parent));
+        // Every prompt is directly followed by its own notice.
+        let check = |st: &AppState, first: usize, start: usize| {
+            for i in first..=turns {
+                let at = start + (i - first) * 2;
+                assert!(matches!(&st.blocks[at], Block::User { text, .. } if *text == format!("q{i}")));
+                assert!(matches!(&st.blocks[at + 1], Block::Notice { text, is_error: true }
+                    if *text == format!("$ cmd{i}  (exit 1)")));
+            }
+            assert_eq!(st.blocks.len(), start + (turns - first + 1) * 2);
+        };
+        let hidden = turns - INITIAL_HYDRATE_ENTRIES / 2;
+        assert_eq!(st.turn_offset(), hidden);
+        check(&st, hidden + 1, 1);
+        let last_turn = format!(" turn {turns} ");
+        assert!(draw_rows(&mut st, 60, 12).iter().any(|r| r.contains(&last_turn)));
+
+        st.load_earlier_history();
+        assert_eq!(st.turn_offset(), 0);
+        check(&st, 1, 2); // banner + divider
+        st.scroll_mode = ScrollMode::Bottom;
+        assert!(draw_rows(&mut st, 60, 12).iter().any(|r| r.contains(&last_turn)));
+
+        // The parent session's notices come back too.
+        st.load_earlier_history();
+        assert!(matches!(&st.blocks[0], Block::User { text, .. } if text == "parent"));
+        assert!(matches!(&st.blocks[1], Block::Notice { text, is_error: false } if text == "$ parent  (exit 0)"));
+        check(&st, 1, 3);
     }
 
     #[test]

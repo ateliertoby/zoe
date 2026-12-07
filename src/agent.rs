@@ -539,6 +539,11 @@ impl Agent {
         Ok(())
     }
 
+    /// Persist a UI-only notice in the session log; it never enters the model context.
+    pub fn record_notice(&mut self, text: String, is_error: bool) -> Result<()> {
+        self.session.record_notice(text, is_error)
+    }
+
     /// Restore the workspace to snapshot `step` (`/rewind`). An ACP agent's remote session
     /// still remembers the undone changes, so it is dropped and never resumed.
     pub fn rewind(&mut self, step: usize) -> Result<RewindReport> {
