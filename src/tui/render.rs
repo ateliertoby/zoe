@@ -438,7 +438,13 @@ fn len_of(s: &Option<String>) -> usize {
     s.as_ref().map_or(usize::MAX, String::len)
 }
 
-fn block_key(blk: &Block, is_selected: bool, turn: usize) -> BlockCacheKey {
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+fn spinner_frame(state: &AppState) -> char {
+    SPINNER_FRAMES[state.title_spinner % SPINNER_FRAMES.len()]
+}
+
+fn block_key(blk: &Block, is_selected: bool, turn: usize, has_reply: bool) -> BlockCacheKey {
     let mut key = BlockCacheKey {
         variant: 0,
         expanded: blk.is_expanded(),
@@ -450,6 +456,7 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize) -> BlockCacheKey {
     match blk {
         Block::User { text, sent_at, node_id, branch } => {
             key.variant = 1;
+            key.flags = u8::from(has_reply);
             let (index, total) = branch.unwrap_or_default();
             key.lens = [
                 text.len(),
@@ -669,6 +676,7 @@ fn render_block(
     is_selected: bool,
     width: usize,
     turn: usize,
+    has_reply: bool,
     key: BlockCacheKey,
 ) -> CachedBlock {
     let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
@@ -685,10 +693,12 @@ fn render_block(
             for (i, (wrapped, join)) in user_prompt_rows(text, out_width).into_iter().enumerate() {
                 lines.push(user_prompt_line(i == 0, wrapped, join));
             }
-            lines.push(deco_line(Line::from(Span::styled(
-                dashed_stub(),
-                Style::default().fg(Color::DarkGray),
-            ))));
+            if has_reply {
+                lines.push(deco_line(Line::from(Span::styled(
+                    dashed_stub(),
+                    Style::default().fg(Color::DarkGray),
+                ))));
+            }
         }
         Block::Thinking {
             text,
@@ -1114,12 +1124,13 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Some(b) => b == idx,
             None => browse && selected == Some(idx),
         };
-        let key = block_key(blk, is_selected, turn);
+        let has_reply = idx + 1 < state.blocks.len();
+        let key = block_key(blk, is_selected, turn, has_reply);
         let entry = &mut cache.entries[idx];
         match entry {
             Some(c) if c.key == key => cache.hits += 1,
             _ => {
-                *entry = Some(render_block(blk, is_selected, width, turn, key));
+                *entry = Some(render_block(blk, is_selected, width, turn, has_reply, key));
                 cache.misses += 1;
             }
         }
@@ -1153,6 +1164,32 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Vec::new()
     };
     total_lines += placeholder.len();
+
+    // While waiting for the first reply chunk after a sent prompt, show a quiet inline
+    // thinking indicator right below the prompt instead of a dangling dashed stub.
+    let waiting: Option<CachedLine> = if state.streaming
+        && matches!(state.blocks.last(), Some(Block::User { .. }))
+    {
+        let label = if state.cancelling {
+            format!("{} cancelling…", spinner_frame(state))
+        } else {
+            format!("{} thinking…", spinner_frame(state))
+        };
+        let style = if state.cancelling {
+            Style::default().fg(Color::Red).add_modifier(Modifier::ITALIC)
+        } else {
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC)
+        };
+        Some(deco_line(Line::from(vec![
+            margin_span(LEFT + INDENT),
+            Span::styled(label, style),
+        ])))
+    } else {
+        None
+    };
+    if waiting.is_some() {
+        total_lines += 1;
+    }
 
     // 2. Resolve the viewport. A held prompt overlays the top rows, so the body below it
     //    starts at `scroll_top + held_height` and still ends at `total_lines` at the bottom.
@@ -1195,6 +1232,8 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     for row in body_start..end {
         let (cl, block): (Option<&CachedLine>, Option<usize>) = if state.blocks.is_empty() {
             (placeholder.get(row), None)
+        } else if waiting.is_some() && row + 1 == total_lines {
+            (waiting.as_ref(), None)
         } else {
             let b = block_start_lines.partition_point(|&s| s <= row) - 1;
             let c = state.render_cache.entries[b]
@@ -1250,30 +1289,7 @@ fn build_status_rows(
     let below = state.lines_below_viewport();
     let mut items: Vec<BarItem> = Vec::new();
 
-    if state.streaming {
-        let (hint, color) = if state.cancelling {
-            ("cancelling…", Color::Red)
-        } else {
-            ("Esc cancel", Color::Yellow)
-        };
-        items.push(BarItem::new(
-            vec![
-                Span::styled(
-                    " ● streaming ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    hint,
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-            ],
-            "  ",
-        ));
-    } else if state.focus == FocusMode::Browse {
+    if state.focus == FocusMode::Browse && !state.streaming {
         items.push(BarItem::new(
             vec![Span::styled(
                 " BROWSE ",
@@ -1353,20 +1369,16 @@ fn build_status_rows(
         // The rewind bar carries its own hints.
         _ if state.rewind.is_some() => &[],
         FocusMode::Input => &[
-            "Enter:send",
-            "Shift+Enter/Ctrl+J:newline",
-            "Drag:copy",
-            "Ctrl+O:toggle",
             "Esc:browse",
             "Ctrl+R:rewind",
-            "Ctrl+C:quit",
+            "Ctrl+O:toggle",
+            "/help",
         ],
         FocusMode::Browse => &[
-            "↑/↓:select block",
-            "Enter/Space:toggle",
-            "PgUp/PgDn:scroll",
+            "↑/↓:select",
+            "Enter:toggle",
             "End:bottom",
-            "Esc/i:input",
+            "Esc:input",
         ],
     };
     for &h in hints {
@@ -1414,11 +1426,15 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
         .len()
         .saturating_sub(layout.scroll_row + layout.visible_rows.len());
 
-    // Top rule (borderless input area), with a right-aligned one-click `[copy]` preceded by
-    // a compact overflow indicator (`↑2 ↓3 · 6/11`) when the prompt is taller than the box.
+    // Top rule (borderless input area). Embeds calm in-place streaming status when active
+    // (zero layout shift, no yellow flash) and right-aligned `[copy]` + overflow indicator
+    // (`↑2 ↓3 · 6/11`) when the prompt is non-empty.
     let copy_label = " [copy] ";
     let copy_w = copy_label.width();
-    let mut rule_spans: Vec<Span> = Vec::new();
+    let rule_style = Style::default().fg(rule_color);
+    let mut right_spans: Vec<Span> = Vec::new();
+    let mut right_w = 0usize;
+
     if !state.input.is_empty() && full_w > copy_w + 2 {
         let mut indicator: Option<(String, String)> = None;
         if hidden_above > 0 || hidden_below > 0 {
@@ -1435,19 +1451,57 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
                 indicator = Some((arrows, pos));
             }
         }
-        let ind_w = indicator.as_ref().map_or(0, |(a, p)| a.width() + p.width());
-        rule_spans.push(Span::styled(
-            "─".repeat(full_w - copy_w - ind_w),
-            Style::default().fg(rule_color),
-        ));
         if let Some((arrows, pos)) = indicator {
-            rule_spans.push(Span::styled(arrows, Style::default().fg(Color::Yellow)));
-            rule_spans.push(Span::styled(pos, Style::default().fg(Color::DarkGray)));
+            right_w += arrows.width() + pos.width();
+            right_spans.push(Span::styled(arrows, Style::default().fg(Color::Yellow)));
+            right_spans.push(Span::styled(pos, Style::default().fg(Color::DarkGray)));
         }
-        rule_spans.push(Span::styled(copy_label, Style::default().fg(Color::DarkGray)));
-    } else {
-        rule_spans.push(Span::styled("─".repeat(full_w), Style::default().fg(rule_color)));
+        right_w += copy_w;
+        right_spans.push(Span::styled(copy_label, Style::default().fg(Color::DarkGray)));
+    } else if state.streaming {
+        let frame = spinner_frame(state);
+        let (full_badge, short_badge) = if state.cancelling {
+            (
+                vec![
+                    Span::styled(
+                        format!(" {frame} cancelling… "),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("──", rule_style),
+                ],
+                vec![
+                    Span::styled(
+                        format!(" {frame} cancelling… "),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    Span::styled(format!(" {frame} streaming"), Style::default().fg(Color::Cyan)),
+                    Span::styled(" · Esc cancel ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("──", rule_style),
+                ],
+                vec![
+                    Span::styled(format!(" {frame} streaming "), Style::default().fg(Color::Cyan)),
+                ],
+            )
+        };
+        let full_bw: usize = full_badge.iter().map(|s| s.content.width()).sum();
+        let short_bw: usize = short_badge.iter().map(|s| s.content.width()).sum();
+        if full_w >= full_bw + 2 {
+            right_w = full_bw;
+            right_spans = full_badge;
+        } else if full_w >= short_bw + 2 {
+            right_w = short_bw;
+            right_spans = short_badge;
+        }
     }
+
+    let mut rule_spans: Vec<Span> = Vec::new();
+    rule_spans.push(Span::styled("─".repeat(full_w.saturating_sub(right_w)), rule_style));
+    rule_spans.extend(right_spans);
     if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
         meta.skip_copy = true;
         if !state.input.is_empty() {
@@ -2433,7 +2487,7 @@ mod tests {
             [(0, false, Color::Green), (0, true, Color::Green), (1, false, Color::Red)]
         {
             let blk = &st.blocks[idx];
-            let cb = render_block(blk, selected, 80, 0, block_key(blk, selected, 0));
+            let cb = render_block(blk, selected, 80, 0, true, block_key(blk, selected, 0, true));
             assert_eq!(cb.lines.len(), 1);
             assert!(cb.lines[0].clickable);
             let spans = &cb.lines[0].line.spans; // margin, arrow, command, gap, status
@@ -2596,8 +2650,14 @@ mod tests {
             }
         }
         assert!(n >= 2, "prompt wrapped");
-        let stub = &st.visible_row_texts[sent + n];
-        assert_eq!(stub, &format!("  {}", "╌".repeat(STUB_LEN)));
+        // Before any reply arrives, a quiet inline spinner replaces the dangling dashed stub.
+        assert_eq!(st.visible_row_texts[sent + n], "  ⠋ thinking…");
+
+        // Once the assistant starts replying, the dashed stub appears to separate prompt & reply.
+        st.apply_agent_event(crate::agent::AgentEvent::TextDelta("reply".into()));
+        draw_once(&mut st, w, 24);
+        let sent2 = row_of(&st, |r| r.starts_with("❯ the quick"));
+        assert_eq!(st.visible_row_texts[sent2 + n], format!("  {}", "╌".repeat(STUB_LEN)));
     }
 
     #[test]
@@ -2959,7 +3019,21 @@ mod tests {
             st.visible_row_texts[status_start],
             st.visible_row_texts[status_start + 1]
         );
-        assert!(status_joined.contains("● streaming") && status_joined.contains("/reload"));
+        assert!(status_joined.contains("/reload"));
+        // Streaming indicator embeds in-place on the input top rule (no status-bar jump).
+        let input_rule = screen_row(&buf, st.last_input_top_row as u16);
+        assert!(
+            input_rule.contains("⠋ streaming") && input_rule.contains("Esc cancel"),
+            "expected streaming badge on input top rule, got: {input_rule:?}"
+        );
+        let top_while_streaming = st.last_input_top_row;
+        st.streaming = false;
+        draw_once(&mut st, 64, 30);
+        assert_eq!(
+            st.last_input_top_row, top_while_streaming,
+            "toggling streaming must not shift input box position"
+        );
+        st.streaming = true;
 
         // Short window (< 16 rows): stays 1 row each so conversation viewport isn't starved.
         draw_once(&mut st, 64, 12);
