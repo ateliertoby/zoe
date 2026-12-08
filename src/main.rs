@@ -523,7 +523,9 @@ async fn run_turn_cli(agent: &mut Agent, prompt: &str, show_thinking: bool) -> R
                         u.input_tokens, u.output_tokens
                     );
                 }
-                AgentEvent::ContextUsage { .. } | AgentEvent::AvailableEfforts(_) => {}
+                AgentEvent::ContextUsage { .. }
+                | AgentEvent::PromptRecorded { .. }
+                | AgentEvent::AvailableEfforts(_) => {}
                 AgentEvent::QuotaInfo(q) => {
                     eprintln!("\x1b[2m[{q}]\x1b[0m");
                 }

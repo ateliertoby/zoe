@@ -1,10 +1,11 @@
 pub mod clip;
 pub mod markdown;
 pub mod render;
+pub mod rewind;
 pub mod state;
 pub mod tool_view;
 
-use crate::agent::{Agent, AgentEvent, run_review};
+use crate::agent::{Agent, AgentEvent, RewindScope, run_review};
 use crate::brief;
 use crate::config::{
     BriefConfig, FileConfig, ProviderKind, ResolvedModel, available_profile_names,
@@ -30,6 +31,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use rewind::{CheckedOut, CheckoutRequest, RewindAction, RewindView};
 use state::{
     AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
     Overlay, ProcsModal, RewindModal, SlashModelOption,
@@ -154,6 +156,16 @@ enum WorkerCmd {
         bytes: bool,
     },
     Rewind(usize),
+    /// Load the inline rewind view, of the sibling branch `(user_node_id, delta)` if given.
+    LoadRewindView {
+        branch: Option<(u64, isize)>,
+    },
+    Checkout(CheckoutRequest),
+    /// Check out the sibling branch `delta` positions from a prompt (branch badge click).
+    SwitchBranch {
+        user_node_id: u64,
+        delta: isize,
+    },
     ListModels,
     SwitchModel {
         target: String,
@@ -205,6 +217,12 @@ enum WorkerEvent {
     },
     Diff(Result<Vec<FileDiff>, String>),
     Rewound(Result<RewindReport, String>),
+    RewindView {
+        view: Box<RewindView>,
+        /// Prompt of the previewed sibling branch (`None` when entering the mode).
+        select: Option<u64>,
+    },
+    CheckedOut(Result<Box<CheckedOut>, String>),
     Notice {
         text: String,
         is_error: bool,
@@ -628,6 +646,37 @@ fn refresh_history(agent: &Agent, ev_tx: &mpsc::UnboundedSender<WorkerEvent>) ->
             false
         }
     }
+}
+
+/// Checkout of the leaf of a sibling branch, conversation and disk.
+fn branch_request(agent: &Agent, user_node_id: u64, delta: isize) -> Result<CheckoutRequest> {
+    let session = agent.session();
+    let (head_id, step) = session
+        .sibling_branch_target(user_node_id, delta)
+        .ok_or_else(|| anyhow::anyhow!("no such branch"))?;
+    let position = session
+        .sibling_turn(user_node_id, delta)
+        .and_then(|id| session.prompt_branch(id))
+        .map_or(String::new(), |(i, n)| format!(" {i}/{n}"));
+    Ok(CheckoutRequest {
+        session_id: session.id().to_string(),
+        head_id,
+        step,
+        scope: RewindScope::Both,
+        restored_prompt: None,
+        label: format!("switched to branch{position}"),
+    })
+}
+
+/// Hand an inline rewind action to the worker.
+fn send_rewind_action(action: RewindAction, cmd_tx: &mpsc::UnboundedSender<WorkerCmd>) {
+    let _ = cmd_tx.send(match action {
+        RewindAction::PreviewBranch { user_node_id, delta } => {
+            WorkerCmd::LoadRewindView { branch: Some((user_node_id, delta)) }
+        }
+        RewindAction::LoadDiff { from, to, bytes } => WorkerCmd::LoadDiff { from, to, bytes },
+        RewindAction::Checkout(req) => WorkerCmd::Checkout(req),
+    });
 }
 
 /// Push a fresh local context-size estimate to the header (`ctx:~…`).
@@ -1368,6 +1417,7 @@ pub async fn run_tui(
         agent.session().sessions_dir().map(Path::to_path_buf),
         agent.session().parent_session_id().map(str::to_string),
     );
+    state.ahead_turns = agent.session().ahead_turns();
     state.estimated_input_tokens = agent.estimated_context_tokens();
     // Non-zero when a persisted ACP session will be resumed (`/reload`, `--resume`).
     state.last_input_tokens = agent.last_input_tokens();
@@ -1549,6 +1599,45 @@ pub async fn run_tui(
                         emit_context_estimate(&agent, &ev_tx);
                     }
                     let _ = ev_tx.send(WorkerEvent::Rewound(res));
+                }
+                WorkerCmd::LoadRewindView { branch } => {
+                    let through = match branch {
+                        None => Some(agent.session().head_id()),
+                        Some((id, delta)) => agent.session().sibling_turn(id, delta),
+                    };
+                    if let Some(through) = through {
+                        let _ = ev_tx.send(WorkerEvent::RewindView {
+                            view: Box::new(RewindView::load(&agent, through)),
+                            select: branch.map(|_| through),
+                        });
+                    }
+                }
+                cmd @ (WorkerCmd::Checkout(_) | WorkerCmd::SwitchBranch { .. }) => {
+                    let req = match cmd {
+                        WorkerCmd::Checkout(req) => Ok(req),
+                        WorkerCmd::SwitchBranch { user_node_id, delta } => {
+                            branch_request(&agent, user_node_id, delta)
+                        }
+                        _ => unreachable!("matched above"),
+                    };
+                    let res = req.and_then(|req| rewind::run_checkout(&mut agent, req));
+                    if let Ok(out) = &res
+                        && (out.report.scope != RewindScope::DiskOnly || out.report.disk.is_some())
+                    {
+                        if out.report.scope != RewindScope::DiskOnly {
+                            refresh_history(&agent, &ev_tx);
+                        }
+                        // The remote / cached context was invalidated: fall back to the local
+                        // estimate and pause keepwarm until the next turn.
+                        let _ = ev_tx.send(WorkerEvent::Agent(AgentEvent::ContextUsage {
+                            used: 0,
+                            size: None,
+                        }));
+                        emit_context_estimate(&agent, &ev_tx);
+                        keepwarm_change = keepwarm.pause();
+                    }
+                    let res = res.map(Box::new).map_err(|e| format!("{e:#}"));
+                    let _ = ev_tx.send(WorkerEvent::CheckedOut(res));
                 }
                 WorkerCmd::ListModels => {
                     let ev = match reload_config() {
@@ -2336,6 +2425,8 @@ fn handle_worker_event(
                     Ok(diffs) => modal.set_diffs(&diffs),
                     Err(e) => modal.diff_lines = vec![format!("diff error: {e}")],
                 }
+            } else {
+                state.set_rewind_diff(res);
             }
         }
         WorkerEvent::Rewound(res) => {
@@ -2351,6 +2442,20 @@ fn handle_worker_event(
                 Err(e) => state.push_notice(format!("[rewind error] {e}"), true),
             }
         }
+        WorkerEvent::RewindView { view, select } => match select {
+            None => state.enter_rewind(*view),
+            Some(id) => state.preview_branch(*view, id),
+        },
+        WorkerEvent::CheckedOut(res) => match res {
+            Ok(out) => {
+                state.stop_streaming();
+                state.apply_checked_out(*out);
+            }
+            Err(e) => {
+                state.fail_streaming();
+                state.push_notice(format!("[rewind error] {e}"), true);
+            }
+        },
         WorkerEvent::Notice { text, is_error } => state.push_notice(text, is_error),
         WorkerEvent::ModelPicker(entries) => {
             if entries.is_empty() {
@@ -2381,6 +2486,8 @@ fn handle_worker_event(
             }
             match res {
                 Ok((label, review)) => {
+                    // The recorded note extended the conversation from its head.
+                    state.ahead_turns = 0;
                     state.push_notice(
                         format!("[review via {label}] (recorded for the main model to adjudicate next turn)"),
                         false,
@@ -2411,7 +2518,7 @@ fn handle_worker_event(
         }
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
-        WorkerEvent::SessionChanged { session_id } => state.session_id = session_id,
+        WorkerEvent::SessionChanged { session_id } => state.session_rolled_over(session_id),
         WorkerEvent::Brief(res) => {
             if res.is_err() {
                 state.fail_streaming();
@@ -2496,6 +2603,28 @@ fn handle_worker_event(
     }
 }
 
+/// Switch to the sibling branch behind a clicked `◀` / `▶`.
+fn click_branch(
+    state: &mut AppState,
+    badge: state::BranchBadge,
+    delta: isize,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+) {
+    let edge = if delta < 0 { 1 } else { badge.total };
+    if state.streaming {
+        state.set_status_notice("finish or cancel the current turn before switching branches");
+    } else if badge.index == edge {
+        state.set_status_notice("no more branches in that direction");
+    } else {
+        state.streaming = true;
+        state.set_status_notice("switching branch...");
+        let _ = cmd_tx.send(WorkerCmd::SwitchBranch {
+            user_node_id: badge.user_node_id,
+            delta,
+        });
+    }
+}
+
 /// Open the `/ps` overlay and request an immediate re-scan.
 fn open_procs_modal(state: &mut AppState) {
     state.overlay = Overlay::Procs(ProcsModal::new(&state.subprocesses));
@@ -2538,6 +2667,13 @@ fn handle_term_event(
         }
     }
     match ev {
+        Event::Mouse(m) if state.rewind.is_some() && matches!(state.overlay, Overlay::None) => {
+            match m.kind {
+                MouseEventKind::ScrollUp => state.rewind_scroll(-3),
+                MouseEventKind::ScrollDown => state.rewind_scroll(3),
+                _ => {}
+            }
+        }
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => {
                 state.clear_selection();
@@ -2629,8 +2765,17 @@ fn handle_term_event(
                     };
                     let clicked_pill = state.selection_head == state.selection_anchor
                         && on_pill(anchor_row, anchor_col);
+                    let clicked_branch = state
+                        .visible_badges
+                        .iter()
+                        .find(|&&(row, _)| row == anchor_row)
+                        .map(|&(_, b)| b)
+                        .filter(|_| state.selection_head == state.selection_anchor)
+                        .and_then(|b| b.hit(anchor_col).map(|delta| (b, delta)));
                     if clicked_pill {
                         open_procs_modal(state);
+                    } else if let Some((badge, delta)) = clicked_branch {
+                        click_branch(state, badge, delta, cmd_tx);
                     } else if let Some(selected) = state.extract_selected_text() {
                         let chars = selected.chars().count();
                         let res = clip::copy(&selected, &mut io::stdout());
@@ -2695,7 +2840,7 @@ fn handle_term_event(
             _ => {}
         },
         Event::Paste(text) => {
-            if matches!(state.overlay, Overlay::None) {
+            if matches!(state.overlay, Overlay::None) && state.rewind.is_none() {
                 state.clear_selection();
                 state.focus = FocusMode::Input;
                 state.paste_text(&text);
@@ -2865,6 +3010,14 @@ fn handle_key(
         return;
     }
 
+    // 1e. Inline rewind mode
+    if state.rewind.is_some() {
+        if let Some(action) = state.handle_rewind_key(key) {
+            send_rewind_action(action, cmd_tx);
+        }
+        return;
+    }
+
     // 2. Global shortcuts available in both Input & Browse modes
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -2878,7 +3031,7 @@ fn handle_key(
                 return;
             }
             KeyCode::Char('r') if !state.streaming => {
-                let _ = cmd_tx.send(WorkerCmd::LoadTimeline);
+                let _ = cmd_tx.send(WorkerCmd::LoadRewindView { branch: None });
                 return;
             }
             _ => {}
@@ -3109,7 +3262,10 @@ fn handle_key(
                         let _ = cmd_tx.send(WorkerCmd::CompactContext(focus));
                     }
                     "/ps" => open_procs_modal(state),
-                    "/rewind" | "/timeline" => {
+                    "/rewind" => {
+                        let _ = cmd_tx.send(WorkerCmd::LoadRewindView { branch: None });
+                    }
+                    "/timeline" => {
                         let _ = cmd_tx.send(WorkerCmd::LoadTimeline);
                     }
                     "/expand" => {

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -176,6 +177,10 @@ pub enum TimelineEntry {
     Message {
         message: Message,
         ts_unix_ms: Option<u64>,
+        /// Conversation tree node (`None` for in-memory-only messages).
+        node_id: Option<u64>,
+        /// 1-based `(index, total)` among sibling branches, for a prompt at a fork point.
+        branch: Option<(usize, usize)>,
     },
     Boundary {
         kind: BoundaryKind,
@@ -194,6 +199,256 @@ impl From<Message> for TimelineEntry {
         Self::Message {
             message,
             ts_unix_ms: None,
+            node_id: None,
+            branch: None,
+        }
+    }
+}
+
+/// One message in the append-only conversation tree.
+#[derive(Debug, Clone)]
+struct MessageNode {
+    id: u64,
+    /// `0` is the virtual root; always smaller than `id`, so the tree cannot contain cycles.
+    parent_id: u64,
+    /// Externalized strings stay cold here; only the active-path view holds hot copies.
+    message: Message,
+    ts_unix_ms: Option<u64>,
+    snapshot_step: Option<usize>,
+    snapshot_store: Option<u64>,
+}
+
+impl MessageNode {
+    /// An operator prompt, i.e. the start of a turn (not a tool-result message).
+    fn is_prompt(&self) -> bool {
+        let m = &self.message;
+        m.role == Role::User
+            && m.content.iter().any(|b| matches!(b, ContentBlock::Text { text } if !text.is_empty()))
+            && !m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    }
+}
+
+/// Every message ever logged in a session; only `head_id` moves on rewind and branch switch.
+#[derive(Debug, Default)]
+struct MessageTree {
+    /// Sorted by `id`.
+    nodes: Vec<MessageNode>,
+    head_id: u64,
+    /// Most recently active child of each node, so stepping forward retraces it.
+    preferred_child: HashMap<u64, u64>,
+}
+
+impl MessageTree {
+    fn get(&self, id: u64) -> Option<&MessageNode> {
+        self.nodes.binary_search_by_key(&id, |n| n.id).ok().map(|i| &self.nodes[i])
+    }
+
+    fn next_id(&self) -> u64 {
+        self.nodes.last().map_or(1, |n| n.id + 1)
+    }
+
+    fn is_prompt(&self, id: u64) -> bool {
+        self.get(id).is_some_and(MessageNode::is_prompt)
+    }
+
+    fn set_head(&mut self, id: u64) {
+        let mut cur = id;
+        while let Some(parent) = self.get(cur).map(|n| n.parent_id) {
+            self.preferred_child.insert(parent, cur);
+            cur = parent;
+        }
+        self.head_id = id;
+    }
+
+    /// Append a node and move the head to it.
+    fn push(&mut self, node: MessageNode) {
+        self.preferred_child.insert(node.parent_id, node.id);
+        let contiguous = node.parent_id == self.head_id;
+        let id = node.id;
+        self.nodes.push(node);
+        if contiguous {
+            self.head_id = id;
+        } else {
+            self.set_head(id);
+        }
+    }
+
+    /// Replay a logged message. Entries without an `id` (legacy) extend the current head; an
+    /// `id` that does not increase (two processes appending to one log) is renumbered.
+    fn replay(
+        &mut self,
+        message: Message,
+        ts_unix_ms: u64,
+        id: Option<u64>,
+        parent_id: Option<u64>,
+        snapshot_step: Option<usize>,
+        snapshot_store: Option<u64>,
+    ) {
+        let parent_id = match id {
+            None => self.head_id,
+            Some(_) => parent_id
+                .filter(|&p| p != 0)
+                .map_or(0, |p| if self.get(p).is_some() { p } else { self.head_id }),
+        };
+        let next = self.next_id();
+        self.push(MessageNode {
+            // `u32::MAX` bounds corrupt IDs so `next_id` can never overflow.
+            id: id.filter(|&i| i >= next && i <= u64::from(u32::MAX)).unwrap_or(next),
+            parent_id,
+            message,
+            ts_unix_ms: Some(ts_unix_ms),
+            snapshot_step,
+            snapshot_store,
+        });
+    }
+
+    /// Replay a legacy `Rewind` marker.
+    fn replay_rewind(&mut self, keep_messages: usize) {
+        let path = self.path_to(self.head_id);
+        if keep_messages < path.len() {
+            self.set_head(keep_messages.checked_sub(1).map_or(0, |i| path[i]));
+        }
+    }
+
+    fn replay_checkout(&mut self, head_id: u64) {
+        if head_id == 0 || self.get(head_id).is_some() {
+            self.set_head(head_id);
+        }
+    }
+
+    /// Node IDs from the first message through `id` (empty for the root).
+    fn path_to(&self, id: u64) -> Vec<u64> {
+        let mut path = Vec::new();
+        let mut cur = id;
+        while let Some(n) = self.get(cur) {
+            path.push(cur);
+            cur = n.parent_id;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Node IDs after `id` along the most recently active branch.
+    fn forward_from(&self, id: u64) -> Vec<u64> {
+        std::iter::successors(self.preferred_child.get(&id), |c| self.preferred_child.get(c))
+            .copied()
+            .collect()
+    }
+
+    fn full_path(&self, id: u64) -> Vec<u64> {
+        let mut path = self.path_to(id);
+        path.extend(self.forward_from(id));
+        path
+    }
+
+    /// Sibling prompts (ascending) under every parent.
+    fn prompt_children(&self) -> HashMap<u64, Vec<u64>> {
+        let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+        for n in self.nodes.iter().filter(|n| n.is_prompt()) {
+            out.entry(n.parent_id).or_default().push(n.id);
+        }
+        out
+    }
+}
+
+/// One operator prompt and its output, as navigated by the inline rewind mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindTurn {
+    pub user_node_id: u64,
+    /// Head to check out to undo this prompt.
+    pub parent_node_id: u64,
+    /// Last message of this turn: head to check out to land right after it.
+    pub turn_end_node_id: u64,
+    pub prompt_text: String,
+    pub pre_snapshot_step: Option<usize>,
+    pub post_snapshot_step: Option<usize>,
+    /// Not part of the active conversation (rewound past, or on a previewed sibling branch).
+    pub is_ahead: bool,
+    /// 1-based position among the sibling prompts at `parent_node_id`.
+    pub branch_index: usize,
+    pub branch_count: usize,
+}
+
+/// Ordered turns of one root-to-tip branch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RewindChain {
+    pub turns: Vec<RewindTurn>,
+}
+
+/// One row of the `git log --graph`-style branch tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreePromptRow {
+    pub graph_prefix: String,
+    pub user_node_id: u64,
+    pub parent_node_id: u64,
+    pub turn_end_node_id: u64,
+    pub prompt_snippet: String,
+    pub pre_snapshot_step: Option<usize>,
+    pub post_snapshot_step: Option<usize>,
+    /// On the active path.
+    pub is_active: bool,
+    /// The turn the conversation currently ends with.
+    pub is_head: bool,
+}
+
+/// A boundary or notice anchored in the tree.
+#[derive(Debug, Clone)]
+struct Marker {
+    /// Node it was recorded after (`0` = before any message).
+    after_node: u64,
+    /// Next node ID at that time: older children of `after_node` are branches that were
+    /// already written, so the marker must not retroactively appear on them.
+    next_id: u64,
+    kind: MarkerKind,
+}
+
+#[derive(Debug, Clone)]
+enum MarkerKind {
+    Boundary { kind: BoundaryKind, summary: Option<String> },
+    Notice { text: String, is_error: bool },
+}
+
+/// Boundaries and notices visible along the branch `path`, in display order.
+fn markers_on_path(markers: &[Marker], path: &[u64]) -> (Vec<Boundary>, Vec<Notice>) {
+    let position: HashMap<u64, usize> =
+        path.iter().enumerate().map(|(i, &id)| (id, i + 1)).collect();
+    let mut visible: Vec<(usize, &MarkerKind)> = markers
+        .iter()
+        .filter_map(|m| {
+            let at = match m.after_node {
+                0 => 0,
+                id => *position.get(&id)?,
+            };
+            path.get(at).is_none_or(|&next| next >= m.next_id).then_some((at, &m.kind))
+        })
+        .collect();
+    visible.sort_by_key(|&(at, _)| at);
+    let (mut boundaries, mut notices) = (Vec::new(), Vec::new());
+    for (at, kind) in visible {
+        match kind.clone() {
+            MarkerKind::Boundary { kind, summary } => {
+                boundaries.push(Boundary { at, kind, summary })
+            }
+            MarkerKind::Notice { text, is_error } => notices.push(Notice {
+                at,
+                after_boundaries: boundaries.len(),
+                text,
+                is_error,
+            }),
+        }
+    }
+    (boundaries, notices)
+}
+
+/// Make blob refs self-describing so they still resolve after a rollover.
+fn stamp_blobs(message: &mut Message, session_id: &str) {
+    for b in &mut message.content {
+        for (_, blob) in b.blob_fields_mut() {
+            if let Some(r) = blob
+                && r.session_id.is_none()
+            {
+                r.session_id = Some(session_id.to_string());
+            }
         }
     }
 }
@@ -270,11 +525,30 @@ pub enum SessionEntry {
     Message {
         ts_unix_ms: u64,
         message: Message,
+        /// 1-based tree node ID (legacy entries have none and extend the current head).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// `None` or `0` = child of the virtual root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<u64>,
+        /// Disk snapshot before the turn (prompt) or after it (final assistant reply).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_step: Option<usize>,
+        /// Snapshot store `snapshot_step` belongs to: `/cd` carries a session into another one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_store: Option<u64>,
     },
     Rewind {
         ts_unix_ms: u64,
         keep_messages: usize,
         snapshot_step: usize,
+    },
+    /// Move the conversation head to any node of the message tree.
+    Checkout {
+        ts_unix_ms: u64,
+        head_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_step: Option<usize>,
     },
     /// Context boundary: the model only sees messages after the latest boundary
     /// (prefixed by `summary` for compaction). The full timeline is kept on disk.
@@ -320,11 +594,20 @@ pub struct SessionSummary {
     pub has_parent: bool,
 }
 
-/// Append-only JSONL conversation log. History is never rewritten; rewinds append a marker.
+/// Append-only JSONL conversation log. History is never rewritten; rewinds and
+/// branch switches append a marker that moves the head of the message tree.
 pub struct Session {
     id: String,
     path: PathBuf,
+    tree: MessageTree,
+    /// Every boundary and notice on any branch, in log order.
+    markers: Vec<Marker>,
+    /// Identity of the live snapshot store (see `set_snapshot_store`).
+    snapshot_store: Option<u64>,
+    // Active-path view (`root -> head`), kept in sync with `tree` and `markers`.
     messages: Vec<Message>,
+    /// Node ID of each entry in `messages`.
+    message_ids: Vec<u64>,
     /// Append time of each entry in `messages`, kept in lockstep with it.
     message_timestamps: Vec<Option<u64>>,
     boundaries: Vec<Boundary>,
@@ -359,7 +642,11 @@ impl Session {
         let session = Self {
             id: id.clone(),
             path,
+            tree: MessageTree::default(),
+            markers: Vec::new(),
+            snapshot_store: None,
             messages: Vec::new(),
+            message_ids: Vec::new(),
             message_timestamps: Vec::new(),
             boundaries: Vec::new(),
             notices: Vec::new(),
@@ -387,7 +674,11 @@ impl Session {
         Self {
             id: format!("ephemeral-{now}-{}", std::process::id()),
             path: PathBuf::new(),
+            tree: MessageTree::default(),
+            markers: Vec::new(),
+            snapshot_store: None,
             messages: Vec::new(),
+            message_ids: Vec::new(),
             message_timestamps: Vec::new(),
             boundaries: Vec::new(),
             notices: Vec::new(),
@@ -412,10 +703,8 @@ impl Session {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut messages = Vec::new();
-        let mut message_timestamps = Vec::new();
-        let mut boundaries = Vec::new();
-        let mut notices: Vec<Notice> = Vec::new();
+        let mut tree = MessageTree::default();
+        let mut markers: Vec<Marker> = Vec::new();
         let mut last_model = None;
         let mut last_acp_session = None;
         let mut workdir = PathBuf::new();
@@ -466,25 +755,27 @@ impl Session {
                 SessionEntry::Message {
                     ts_unix_ms,
                     message,
-                } => {
-                    messages.push(message);
-                    message_timestamps.push(Some(ts_unix_ms));
-                }
+                    id,
+                    parent_id,
+                    snapshot_step,
+                    snapshot_store,
+                } => tree.replay(message, ts_unix_ms, id, parent_id, snapshot_step, snapshot_store),
+                // The remote session still holds the rewound turns.
                 SessionEntry::Rewind { keep_messages, .. } => {
-                    messages.truncate(keep_messages);
-                    message_timestamps.truncate(keep_messages);
-                    truncate_boundaries(&mut boundaries, keep_messages);
-                    truncate_notices(&mut notices, keep_messages);
-                    // The remote session still holds the rewound turns.
+                    tree.replay_rewind(keep_messages);
+                    last_acp_session = None;
+                }
+                SessionEntry::Checkout { head_id, .. } => {
+                    tree.replay_checkout(head_id);
                     last_acp_session = None;
                 }
                 SessionEntry::ContextBoundary {
                     boundary, summary, ..
                 } => {
-                    boundaries.push(Boundary {
-                        at: messages.len(),
-                        kind: boundary,
-                        summary,
+                    markers.push(Marker {
+                        after_node: tree.head_id,
+                        next_id: tree.next_id(),
+                        kind: MarkerKind::Boundary { kind: boundary, summary },
                     });
                     last_acp_session = None;
                 }
@@ -506,41 +797,61 @@ impl Session {
                         }
                     });
                 }
-                SessionEntry::Notice { text, is_error, .. } => notices.push(Notice {
-                    at: messages.len(),
-                    after_boundaries: boundaries.len(),
-                    text,
-                    is_error,
+                SessionEntry::Notice { text, is_error, .. } => markers.push(Marker {
+                    after_node: tree.head_id,
+                    next_id: tree.next_id(),
+                    kind: MarkerKind::Notice { text, is_error },
                 }),
             }
         }
 
-        // Make every loaded blob ref self-describing so it still resolves after being
-        // carried across a rollover into a child session. Externalized strings stay cold.
-        for m in &mut messages {
-            for b in &mut m.content {
-                for (_, blob) in b.blob_fields_mut() {
-                    if let Some(r) = blob
-                        && r.session_id.is_none()
-                    {
-                        r.session_id = Some(id.clone());
-                    }
-                }
-            }
+        // Externalized strings stay cold.
+        for n in &mut tree.nodes {
+            stamp_blobs(&mut n.message, &id);
         }
 
-        Ok(Self {
+        let mut session = Self {
             id,
             path,
-            messages,
-            message_timestamps,
-            boundaries,
-            notices,
+            tree,
+            markers,
+            snapshot_store: None,
+            messages: Vec::new(),
+            message_ids: Vec::new(),
+            message_timestamps: Vec::new(),
+            boundaries: Vec::new(),
+            notices: Vec::new(),
             last_model,
             last_acp_session,
             workdir,
             parent_session_id,
-        })
+        };
+        session.rebuild_view();
+        Ok(session)
+    }
+
+    /// Rebuild the active-path view from the tree.
+    fn rebuild_view(&mut self) {
+        self.message_ids = self.tree.path_to(self.tree.head_id);
+        let (messages, timestamps) = self.path_messages(&self.message_ids);
+        self.messages = messages;
+        self.message_timestamps = timestamps;
+        (self.boundaries, self.notices) = markers_on_path(&self.markers, &self.message_ids);
+    }
+
+    fn path_messages(&self, path: &[u64]) -> (Vec<Message>, Vec<Option<u64>>) {
+        path.iter()
+            .filter_map(|&id| self.tree.get(id))
+            .map(|n| (n.message.clone(), n.ts_unix_ms))
+            .unzip()
+    }
+
+    fn add_marker(&mut self, kind: MarkerKind) {
+        self.markers.push(Marker {
+            after_node: self.tree.head_id,
+            next_id: self.tree.next_id(),
+            kind,
+        });
     }
 
     pub fn last_model(&self) -> Option<&SessionModelState> {
@@ -599,6 +910,7 @@ impl Session {
             text: text.clone(),
             is_error,
         })?;
+        self.add_marker(MarkerKind::Notice { text: text.clone(), is_error });
         self.notices.push(Notice {
             at: self.messages.len(),
             after_boundaries: self.boundaries.len(),
@@ -650,7 +962,7 @@ impl Session {
             let mut model = String::new();
             let mut created_unix_ms = 0u64;
             let mut has_parent = false;
-            let mut msgs: Vec<Message> = Vec::new();
+            let mut tree = MessageTree::default();
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Ok(ev) = serde_json::from_str::<SessionEntry>(&line) {
                     match ev {
@@ -667,16 +979,23 @@ impl Session {
                             created_unix_ms = ts;
                         }
                         SessionEntry::ModelChange { model: m, .. } => model = m,
-                        SessionEntry::Message { message, .. } => msgs.push(message),
-                        SessionEntry::Rewind { keep_messages, .. } => msgs.truncate(keep_messages),
+                        SessionEntry::Message { ts_unix_ms, message, id, parent_id, .. } => {
+                            tree.replay(message, ts_unix_ms, id, parent_id, None, None)
+                        }
+                        SessionEntry::Rewind { keep_messages, .. } => {
+                            tree.replay_rewind(keep_messages)
+                        }
+                        SessionEntry::Checkout { head_id, .. } => tree.replay_checkout(head_id),
                         SessionEntry::ContextBoundary { .. }
                         | SessionEntry::AcpSession { .. }
                         | SessionEntry::Notice { .. } => {}
                     }
                 }
             }
-            let first_prompt = msgs
+            let path_ids = tree.path_to(tree.head_id);
+            let first_prompt = path_ids
                 .iter()
+                .filter_map(|&id| tree.get(id).map(|n| &n.message))
                 .find(|m| m.role == Role::User)
                 .map(|m| m.text_summary().chars().take(60).collect())
                 .unwrap_or_default();
@@ -684,7 +1003,7 @@ impl Session {
                 id,
                 path,
                 model,
-                message_count: msgs.len(),
+                message_count: path_ids.len(),
                 created_unix_ms,
                 updated_unix_ms: mtime_ms.unwrap_or(created_unix_ms),
                 first_prompt,
@@ -793,11 +1112,36 @@ impl Session {
 
     /// Full active timeline (messages interleaved with context boundaries and notices) for UI hydration.
     pub fn timeline(&self) -> Vec<TimelineEntry> {
-        let mut out = Vec::with_capacity(
-            self.messages.len() + self.boundaries.len() + self.notices.len(),
-        );
-        let mut boundaries = self.boundaries.iter().peekable();
-        let mut notices = self.notices.iter().peekable();
+        self.render_timeline(
+            &self.message_ids,
+            &self.messages,
+            &self.message_timestamps,
+            &self.boundaries,
+            &self.notices,
+        )
+    }
+
+    /// Timeline as it would look on the branch through `head_id`, continued forward along its
+    /// most recently active turns. Mutates neither the session nor the disk.
+    pub fn timeline_preview_at(&self, head_id: u64) -> Vec<TimelineEntry> {
+        let path = self.tree.full_path(head_id);
+        let (messages, timestamps) = self.path_messages(&path);
+        let (boundaries, notices) = markers_on_path(&self.markers, &path);
+        self.render_timeline(&path, &messages, &timestamps, &boundaries, &notices)
+    }
+
+    fn render_timeline(
+        &self,
+        ids: &[u64],
+        messages: &[Message],
+        timestamps: &[Option<u64>],
+        boundaries: &[Boundary],
+        notices: &[Notice],
+    ) -> Vec<TimelineEntry> {
+        let siblings = self.tree.prompt_children();
+        let mut out = Vec::with_capacity(messages.len() + boundaries.len() + notices.len());
+        let mut boundaries = boundaries.iter().peekable();
+        let mut notices = notices.iter().peekable();
         let mut boundaries_seen = 0;
         // Emit every boundary and notice preceding message `i`, in the order recorded.
         let mut push_markers = |i: usize, out: &mut Vec<TimelineEntry>| {
@@ -820,15 +1164,180 @@ impl Session {
                 }
             }
         };
-        for (i, m) in self.messages.iter().enumerate() {
+        for (i, m) in messages.iter().enumerate() {
             push_markers(i, &mut out);
+            let node_id = ids.get(i).copied();
             out.push(TimelineEntry::Message {
                 message: m.clone(),
-                ts_unix_ms: self.message_timestamps.get(i).copied().flatten(),
+                ts_unix_ms: timestamps.get(i).copied().flatten(),
+                node_id,
+                branch: node_id
+                    .and_then(|id| self.branch_position(id, &siblings))
+                    .filter(|&(_, total)| total > 1),
             });
         }
         push_markers(usize::MAX, &mut out);
         out
+    }
+
+    /// 1-based `(index, total)` of prompt `id` among its siblings.
+    fn branch_position(
+        &self,
+        id: u64,
+        siblings: &HashMap<u64, Vec<u64>>,
+    ) -> Option<(usize, usize)> {
+        let sibs = siblings.get(&self.tree.get(id)?.parent_id)?;
+        let idx = sibs.iter().position(|&s| s == id)?;
+        Some((idx + 1, sibs.len()))
+    }
+
+    /// Current head of the conversation (`0` = before any message).
+    pub fn head_id(&self) -> u64 {
+        self.tree.head_id
+    }
+
+    /// Whether `head_id` is a valid checkout target (`0` = root before any message).
+    pub fn has_node(&self, head_id: u64) -> bool {
+        head_id == 0 || self.tree.get(head_id).is_some()
+    }
+
+    /// Sibling-branch position of prompt `id` (`None` unless it sits at a fork).
+    pub fn prompt_branch(&self, id: u64) -> Option<(usize, usize)> {
+        self.branch_position(id, &self.tree.prompt_children())
+            .filter(|&(_, total)| total > 1)
+    }
+
+    /// Prompts that can be stepped forward into after the head.
+    pub fn ahead_turns(&self) -> usize {
+        let ahead = self.tree.forward_from(self.tree.head_id);
+        ahead.into_iter().filter(|&id| self.tree.is_prompt(id)).count()
+    }
+
+    /// Bind recorded snapshot steps to the live snapshot store. Steps recorded in another store
+    /// (the session was moved by `/cd`) are ignored: they number unrelated disk states.
+    pub fn set_snapshot_store(&mut self, store: u64) {
+        self.snapshot_store = Some(store);
+    }
+
+    fn node_step(&self, n: &MessageNode) -> Option<usize> {
+        match (n.snapshot_store, self.snapshot_store) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => n.snapshot_step,
+        }
+    }
+
+    /// Leaf `(head_id, snapshot_step)` of the branch `delta` (-1 / +1) siblings away from the
+    /// prompt `user_node_id`.
+    pub fn sibling_branch_target(
+        &self,
+        user_node_id: u64,
+        delta: isize,
+    ) -> Option<(u64, Option<usize>)> {
+        let turn = self.sibling_turn(user_node_id, delta)?;
+        let chain = self.turn_chain_at(turn);
+        let leaf = chain.turns.last()?;
+        Some((leaf.turn_end_node_id, leaf.post_snapshot_step))
+    }
+
+    /// Sibling prompt `delta` positions away from `user_node_id`.
+    pub fn sibling_turn(&self, user_node_id: u64, delta: isize) -> Option<u64> {
+        let siblings = self.tree.prompt_children();
+        let sibs = siblings.get(&self.tree.get(user_node_id)?.parent_id)?;
+        let idx = sibs.iter().position(|&s| s == user_node_id)?;
+        sibs.get(idx.checked_add_signed(delta)?).copied()
+    }
+
+    /// Turns of the active branch, continuing forward past the head.
+    pub fn turn_chain_for_rewind(&self) -> RewindChain {
+        self.turn_chain_at(self.tree.head_id)
+    }
+
+    /// Turns of the branch through `node_id`, continuing forward past it.
+    pub fn turn_chain_at(&self, node_id: u64) -> RewindChain {
+        let siblings = self.tree.prompt_children();
+        let active: HashSet<u64> = self.message_ids.iter().copied().collect();
+        let mut turns: Vec<RewindTurn> = Vec::new();
+        for id in self.tree.full_path(node_id) {
+            let Some(n) = self.tree.get(id) else { continue };
+            let step = self.node_step(n);
+            if n.is_prompt() {
+                let (branch_index, branch_count) =
+                    self.branch_position(id, &siblings).unwrap_or((1, 1));
+                turns.push(RewindTurn {
+                    user_node_id: id,
+                    parent_node_id: n.parent_id,
+                    turn_end_node_id: id,
+                    prompt_text: n.message.text_summary(),
+                    pre_snapshot_step: step,
+                    post_snapshot_step: step,
+                    is_ahead: !active.contains(&id),
+                    branch_index,
+                    branch_count,
+                });
+            } else if let Some(t) = turns.last_mut() {
+                t.turn_end_node_id = id;
+                t.post_snapshot_step = step.or(t.post_snapshot_step);
+            }
+        }
+        RewindChain { turns }
+    }
+
+    /// Depth-first tree of every prompt on every branch. Only forks indent.
+    pub fn tree_overview(&self) -> Vec<TreePromptRow> {
+        // Prompt whose turn each node belongs to (parents always precede children).
+        let mut owner: HashMap<u64, u64> = HashMap::new();
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for n in &self.tree.nodes {
+            let parent_owner = owner.get(&n.parent_id).copied().unwrap_or(0);
+            if n.is_prompt() {
+                children.entry(parent_owner).or_default().push(n.id);
+                owner.insert(n.id, n.id);
+            } else {
+                owner.insert(n.id, parent_owner);
+            }
+        }
+        let active: HashSet<u64> = self.message_ids.iter().copied().collect();
+        let head_owner = owner.get(&self.tree.head_id).copied().unwrap_or(0);
+
+        let mut rows = Vec::new();
+        // `(prompt, prefix of its row, prefix of the rows below it)`; a stack, not recursion,
+        // because a session is usually one very long chain.
+        let mut stack: Vec<(u64, String, String)> = Vec::new();
+        let push_children = |stack: &mut Vec<(u64, String, String)>, of: u64, prefix: &str| {
+            let kids = children.get(&of).map(Vec::as_slice).unwrap_or_default();
+            for (i, &kid) in kids.iter().enumerate().rev() {
+                stack.push(match (kids.len(), i + 1 == kids.len()) {
+                    (1, _) => (kid, prefix.to_string(), prefix.to_string()),
+                    (_, false) => (kid, format!("{prefix}├─ "), format!("{prefix}│  ")),
+                    (_, true) => (kid, format!("{prefix}└─ "), format!("{prefix}   ")),
+                });
+            }
+        };
+        push_children(&mut stack, 0, "");
+        while let Some((id, graph_prefix, below)) = stack.pop() {
+            let Some(n) = self.tree.get(id) else { continue };
+            let pre = self.node_step(n);
+            let (mut end, mut post) = (id, pre);
+            for next in self.tree.forward_from(id) {
+                let Some(m) = self.tree.get(next).filter(|m| !m.is_prompt()) else { break };
+                end = next;
+                post = self.node_step(m).or(post);
+            }
+            let text = n.message.text_summary();
+            rows.push(TreePromptRow {
+                graph_prefix,
+                user_node_id: id,
+                parent_node_id: n.parent_id,
+                turn_end_node_id: end,
+                prompt_snippet: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect(),
+                pre_snapshot_step: pre,
+                post_snapshot_step: post,
+                is_active: active.contains(&id),
+                is_head: id == head_owner,
+            });
+            push_children(&mut stack, id, &below);
+        }
+        rows
     }
 
     /// Messages the model should see: everything after the latest context boundary,
@@ -868,6 +1377,7 @@ impl Session {
         })?;
         self.last_acp_session = None;
         let at = self.messages.len();
+        self.add_marker(MarkerKind::Boundary { kind, summary: summary.clone() });
         self.boundaries.push(Boundary { at, kind, summary });
         // Pre-boundary turns are out of the model's view: drop their in-memory copies of
         // externalized strings (still resolvable from `.blobs` on demand).
@@ -960,21 +1470,39 @@ impl Session {
         let old_id = std::mem::replace(&mut self.id, new_id);
         self.path = new_path;
         self.parent_session_id = Some(old_id);
-        self.messages.clear();
-        self.message_timestamps.clear();
-        self.boundaries = vec![Boundary { at: 0, kind, summary }];
-        self.notices.clear();
+        self.tree = MessageTree::default();
+        self.markers.clear();
+        self.add_marker(MarkerKind::Boundary { kind, summary });
+        self.rebuild_view();
         self.last_acp_session = None;
         Ok(Some(self.id.clone()))
     }
 
     /// Append `message`. Long thinking / tool strings are externalized into the `.blobs`
     /// sidecar so `.jsonl` stays small; the in-memory copy stays hot until a boundary.
-    pub fn push(&mut self, mut message: Message) -> Result<()> {
+    pub fn push(&mut self, message: Message) -> Result<()> {
+        self.push_with_snapshot(message, None).map(drop)
+    }
+
+    /// [`Self::push`], linking the message to a disk snapshot step (before the turn for a
+    /// prompt, after it for a final reply). Returns the new node ID.
+    pub fn push_with_snapshot(
+        &mut self,
+        mut message: Message,
+        snapshot_step: Option<usize>,
+    ) -> Result<u64> {
+        let snapshot_store = self.snapshot_store.filter(|_| snapshot_step.is_some());
+        let mut node = MessageNode {
+            id: self.tree.next_id(),
+            parent_id: self.tree.head_id,
+            message: Message { role: message.role, content: Vec::new() },
+            ts_unix_ms: None,
+            snapshot_step,
+            snapshot_store,
+        };
         let Some(dir) = self.sessions_dir() else {
-            self.messages.push(message);
-            self.message_timestamps.push(None);
-            return Ok(());
+            node.message = message.clone();
+            return Ok(self.push_node(node, message));
         };
         let blobs = is_safe_session_id(&self.id).then(|| blobs_path_for(dir, &self.id));
         let mut disk = message.clone();
@@ -1023,26 +1551,51 @@ impl Session {
         let ts_unix_ms = now_unix_ms();
         self.append_entry(&SessionEntry::Message {
             ts_unix_ms,
-            message: disk,
+            message: disk.clone(),
+            id: Some(node.id),
+            parent_id: (node.parent_id != 0).then_some(node.parent_id),
+            snapshot_step,
+            snapshot_store,
         })?;
-        self.messages.push(message);
-        self.message_timestamps.push(Some(ts_unix_ms));
+        stamp_blobs(&mut disk, &self.id);
+        node.message = disk;
+        node.ts_unix_ms = Some(ts_unix_ms);
+        Ok(self.push_node(node, message))
+    }
+
+    /// Extend the active path by `node`, whose fully loaded message is `hot`.
+    fn push_node(&mut self, node: MessageNode, hot: Message) -> u64 {
+        let id = node.id;
+        self.messages.push(hot);
+        self.message_ids.push(id);
+        self.message_timestamps.push(node.ts_unix_ms);
+        self.tree.push(node);
+        id
+    }
+
+    /// Move the conversation to any node of the tree (`0` = before the first message). Nothing
+    /// is deleted: every other branch stays reachable.
+    pub fn checkout(&mut self, head_id: u64, snapshot_step: Option<usize>) -> Result<()> {
+        if head_id != 0 && self.tree.get(head_id).is_none() {
+            bail!("unknown conversation node {head_id}");
+        }
+        self.append_entry(&SessionEntry::Checkout {
+            ts_unix_ms: now_unix_ms(),
+            head_id,
+            snapshot_step,
+        })?;
+        self.tree.set_head(head_id);
+        self.rebuild_view();
+        // The remote session still holds the turns left behind.
+        self.last_acp_session = None;
         Ok(())
     }
 
+    /// Keep only the first `keep_messages` messages of the active path.
     pub fn rewind(&mut self, keep_messages: usize, snapshot_step: usize) -> Result<()> {
-        let keep = keep_messages.min(self.messages.len());
-        self.append_entry(&SessionEntry::Rewind {
-            ts_unix_ms: now_unix_ms(),
-            keep_messages: keep,
-            snapshot_step,
-        })?;
-        self.messages.truncate(keep);
-        self.message_timestamps.truncate(keep);
-        truncate_boundaries(&mut self.boundaries, keep);
-        truncate_notices(&mut self.notices, keep);
-        self.last_acp_session = None;
-        Ok(())
+        let keep = keep_messages.min(self.message_ids.len());
+        let head = keep.checked_sub(1).map_or(0, |i| self.message_ids[i]);
+        self.checkout(head, Some(snapshot_step))
     }
 
     fn append_entry(&self, entry: &SessionEntry) -> Result<()> {
@@ -1057,17 +1610,6 @@ impl Session {
         writeln!(f, "{line}")?;
         Ok(())
     }
-}
-
-/// Drop boundaries recorded after message `keep`; a boundary sitting exactly at `keep`
-/// stays, since rewinding to a prompt after it should not undo the boundary itself.
-fn truncate_boundaries(boundaries: &mut Vec<Boundary>, keep: usize) {
-    boundaries.retain(|b| b.at <= keep);
-}
-
-/// Same rule as `truncate_boundaries`.
-fn truncate_notices(notices: &mut Vec<Notice>, keep: usize) {
-    notices.retain(|n| n.at <= keep);
 }
 
 /// A session ID that can be safely joined onto `sessions_dir` (no traversal / separators).
@@ -1927,5 +2469,274 @@ mod tests {
         let ctx = again.context_messages();
         assert!(matches!(ctx.last().unwrap().content[0], ContentBlock::ToolResult { ref content, .. } if *content == big("a-result")));
         assert!(!blobs_path_for(&dir, &new_id).exists(), "cold parent ref re-used, not copied");
+    }
+
+    fn texts(s: &Session) -> Vec<String> {
+        s.messages().iter().map(Message::text_summary).collect()
+    }
+
+    fn tl_texts(tl: &[TimelineEntry]) -> Vec<String> {
+        tl.iter()
+            .map(|e| match e {
+                TimelineEntry::Message { message, .. } => message.text_summary(),
+                TimelineEntry::Boundary { .. } => "|".into(),
+                TimelineEntry::Notice { text, .. } => text.clone(),
+            })
+            .collect()
+    }
+
+    fn turn(s: &mut Session, n: &str, pre: usize) -> (u64, u64) {
+        let q = s.push_with_snapshot(Message::user_text(format!("q{n}")), Some(pre)).unwrap();
+        let a = s.push_with_snapshot(assistant(&format!("a{n}")), Some(pre + 1)).unwrap();
+        (q, a)
+    }
+
+    /// `q1 a1` then two branches: `q2 a2 q3 a3` (older) and `q2b a2b` (active).
+    fn forked(dir: &Path) -> Session {
+        let mut s = Session::create(&dir.join("sessions"), dir, "m").unwrap();
+        turn(&mut s, "1", 0);
+        turn(&mut s, "2", 1);
+        turn(&mut s, "3", 2);
+        s.checkout(2, Some(1)).unwrap();
+        turn(&mut s, "2b", 1);
+        s
+    }
+
+    #[test]
+    fn legacy_log_replays_as_a_linear_chain_and_keeps_rewound_nodes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("old.jsonl");
+        let msg = |t: &str, role: &str| {
+            format!(
+                r#"{{"kind":"message","ts_unix_ms":1,"message":{{"role":"{role}","content":[{{"type":"text","text":"{t}"}}]}}}}"#
+            )
+        };
+        let lines = [
+            msg("q1", "user"),
+            msg("a1", "assistant"),
+            msg("q2", "user"),
+            msg("a2", "assistant"),
+            r#"{"kind":"rewind","ts_unix_ms":2,"keep_messages":2,"snapshot_step":0}"#.into(),
+        ];
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut s = Session::open(&path).unwrap();
+        assert_eq!(texts(&s), ["q1", "a1"]);
+        assert_eq!((s.head_id(), s.ahead_turns()), (2, 1));
+        assert!(s.turn_chain_for_rewind().turns.iter().all(|t| t.pre_snapshot_step.is_none()));
+        // Forward into what a legacy rewind used to drop for good.
+        s.checkout(4, None).unwrap();
+        assert_eq!(texts(&s), ["q1", "a1", "q2", "a2"]);
+
+        fs::write(&path, format!("{}\n{}\n", lines.join("\n"), lines[4].replace(":2,\"snap", ":0,\"snap"))).unwrap();
+        let mut s = Session::open(&path).unwrap();
+        assert!(s.messages().is_empty());
+        assert_eq!((s.head_id(), s.ahead_turns()), (0, 2));
+        // A prompt pushed by a new build lands on a fresh root branch.
+        s.push(Message::user_text("q9")).unwrap();
+        let s = Session::open(&path).unwrap();
+        assert_eq!(texts(&s), ["q9"]);
+        assert_eq!(s.prompt_branch(5), Some((2, 2)));
+        assert_eq!(Session::list(tmp.path()).unwrap()[0].message_count, 1);
+    }
+
+    #[test]
+    fn replay_survives_bad_node_ids_and_unknown_checkouts() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        turn(&mut s, "1", 0);
+        for (id, parent_id) in [(1, 2), (u64::MAX, 99)] {
+            s.append_entry(&SessionEntry::Message {
+                ts_unix_ms: 1,
+                message: Message::user_text("x"),
+                id: Some(id),
+                parent_id: Some(parent_id),
+                snapshot_step: None,
+                snapshot_store: None,
+            })
+            .unwrap();
+        }
+        s.append_entry(&SessionEntry::Checkout { ts_unix_ms: 1, head_id: 77, snapshot_step: None })
+            .unwrap();
+        let mut r = Session::open(s.path()).unwrap();
+        assert_eq!(texts(&r), ["q1", "a1", "x", "x"]);
+        assert_eq!(r.head_id(), 4);
+        assert!(r.checkout(77, None).is_err());
+        assert_eq!(r.head_id(), 4);
+    }
+
+    #[test]
+    fn checkout_moves_between_branches_and_remembers_the_forward_path() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = forked(tmp.path());
+        assert_eq!(texts(&s), ["q1", "a1", "q2b", "a2b"]);
+        assert_eq!((s.head_id(), s.ahead_turns()), (8, 0));
+        let branches: Vec<_> = s
+            .timeline()
+            .iter()
+            .map(|e| match e {
+                TimelineEntry::Message { node_id, branch, .. } => (node_id.unwrap(), *branch),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(branches, [(1, None), (2, None), (7, Some((2, 2))), (8, None)]);
+
+        // A sibling resolves to its leaf; there is no wrap-around.
+        assert_eq!(s.sibling_branch_target(7, -1), Some((6, Some(3))));
+        assert_eq!(s.sibling_branch_target(7, 1), None);
+        assert_eq!(s.sibling_branch_target(3, -1), None);
+        assert_eq!(s.sibling_branch_target(3, 1), Some((8, Some(2))));
+        assert_eq!(s.sibling_branch_target(1, 1), None);
+        assert_eq!(s.sibling_branch_target(99, 1), None);
+
+        s.record_acp_session(Some(acp_state("r1"))).unwrap();
+        s.checkout(6, Some(3)).unwrap();
+        assert_eq!(s.last_acp_session(), None);
+        assert_eq!(texts(&s), ["q1", "a1", "q2", "a2", "q3", "a3"]);
+
+        // Back to the root: forward now retraces the branch just left.
+        s.checkout(0, None).unwrap();
+        assert!(s.messages().is_empty() && s.context_messages().is_empty());
+        assert_eq!(s.ahead_turns(), 3);
+        assert_eq!(tl_texts(&s.timeline_preview_at(0)), ["q1", "a1", "q2", "a2", "q3", "a3"]);
+        assert_eq!(tl_texts(&s.timeline_preview_at(7)), ["q1", "a1", "q2b", "a2b"]);
+        assert!(s.timeline().is_empty(), "previews mutate nothing");
+
+        s.checkout(8, None).unwrap();
+        s.checkout(2, None).unwrap();
+        assert_eq!(s.ahead_turns(), 1, "q2b was active most recently");
+        let r = Session::open(s.path()).unwrap();
+        assert_eq!(r.timeline(), s.timeline());
+        assert_eq!((r.head_id(), r.ahead_turns()), (2, 1));
+        assert_eq!(r.tree_overview(), s.tree_overview());
+        assert_eq!(r.turn_chain_for_rewind(), s.turn_chain_for_rewind());
+        assert_eq!(r.last_acp_session(), None);
+    }
+
+    #[test]
+    fn rewind_chain_spans_active_and_ahead_turns() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = forked(tmp.path());
+        s.checkout(6, None).unwrap();
+        s.checkout(2, None).unwrap();
+        let chain = s.turn_chain_for_rewind();
+        let shape: Vec<_> = chain
+            .turns
+            .iter()
+            .map(|t| (t.user_node_id, t.parent_node_id, t.turn_end_node_id, t.is_ahead))
+            .collect();
+        assert_eq!(shape, [(1, 0, 2, false), (3, 2, 4, true), (5, 4, 6, true)]);
+        let t = &chain.turns[1];
+        assert_eq!((t.prompt_text.as_str(), t.branch_index, t.branch_count), ("q2", 1, 2));
+        assert_eq!((t.pre_snapshot_step, t.post_snapshot_step), (Some(1), Some(2)));
+
+        // Tool-result messages belong to the turn instead of starting one.
+        s.push(Message { role: Role::User, content: vec![
+            tool_result("t", "ok"),
+            ContentBlock::Text { text: "[harness] note".into() },
+        ]})
+        .unwrap();
+        let turns = s.turn_chain_for_rewind().turns;
+        assert_eq!((turns.len(), turns[0].turn_end_node_id), (1, 9));
+    }
+
+    #[test]
+    fn steps_from_another_snapshot_store_are_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        s.set_snapshot_store(11);
+        turn(&mut s, "1", 4);
+        let steps = |s: &Session| {
+            let t = &s.turn_chain_for_rewind().turns[0];
+            (t.pre_snapshot_step, t.post_snapshot_step)
+        };
+        let mut r = Session::open(s.path()).unwrap();
+        r.set_snapshot_store(11);
+        assert_eq!(steps(&r), (Some(4), Some(5)));
+        // `/cd` moved the log next to a different store.
+        r.set_snapshot_store(22);
+        assert_eq!(steps(&r), (None, None));
+        assert_eq!(r.tree_overview()[0].post_snapshot_step, None);
+    }
+
+    #[test]
+    fn tree_overview_indents_only_forks() {
+        let tmp = TempDir::new().unwrap();
+        let s = forked(tmp.path());
+        let rows: Vec<_> = s
+            .tree_overview()
+            .into_iter()
+            .map(|r| {
+                (format!("{}{}", r.graph_prefix, r.prompt_snippet), r.turn_end_node_id, r.is_active, r.is_head)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("q1".to_string(), 2, true, false),
+                ("├─ q2".to_string(), 4, false, false),
+                ("│  q3".to_string(), 6, false, false),
+                ("└─ q2b".to_string(), 8, true, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn boundaries_and_notices_stay_on_their_branch() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        turn(&mut s, "1", 0);
+        s.record_notice("shared".into(), false).unwrap();
+        turn(&mut s, "2", 1);
+        s.record_notice("old".into(), false).unwrap();
+        s.push_boundary(BoundaryKind::Compact, Some("sum".into())).unwrap();
+        turn(&mut s, "3", 2);
+        let old = ["q1", "a1", "shared", "q2", "a2", "old", "|", "q3", "a3"];
+        assert_eq!(tl_texts(&s.timeline()), old);
+
+        s.checkout(2, None).unwrap();
+        assert_eq!(tl_texts(&s.timeline()), ["q1", "a1", "shared"]);
+        s.push_boundary(BoundaryKind::Clear, None).unwrap();
+        turn(&mut s, "2b", 1);
+        let new = ["q1", "a1", "shared", "|", "q2b", "a2b"];
+        let s2 = Session::open(s.path()).unwrap();
+        for s in [&s, &s2] {
+            assert_eq!(tl_texts(&s.timeline()), new);
+            assert_eq!(s.context_messages().len(), 2, "cleared before q2b");
+        }
+
+        // The later /clear must not cut into the branch that was already written.
+        s.checkout(6, None).unwrap();
+        assert_eq!(tl_texts(&s.timeline()), old);
+        assert_eq!(s.context_messages().len(), 3, "compact summary + q3 + a3");
+        assert_eq!(tl_texts(&s.timeline_preview_at(8)), new);
+        assert_eq!(tl_texts(&Session::open(s.path()).unwrap().timeline()), old);
+    }
+
+    #[test]
+    fn checkout_reloads_externalized_strings_into_context() {
+        let tmp = TempDir::new().unwrap();
+        let mut s = Session::create(&tmp.path().join("sessions"), tmp.path(), "m").unwrap();
+        push_big_turn(&mut s, "a");
+        let before = s.context_messages();
+        let head = s.head_id();
+        s.checkout(0, None).unwrap();
+        s.checkout(head, None).unwrap();
+        let shown = |msgs: &[Message]| -> Vec<String> {
+            msgs.iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                    ContentBlock::Thinking { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(shown(&s.context_messages()), shown(&before));
+        // Ephemeral sessions keep everything in memory.
+        let mut e = Session::create_ephemeral("m");
+        turn(&mut e, "1", 0);
+        e.checkout(0, None).unwrap();
+        e.checkout(2, None).unwrap();
+        assert_eq!(texts(&e), ["q1", "a1"]);
     }
 }

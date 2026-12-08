@@ -1,8 +1,9 @@
 use super::markdown;
 use super::state::{
-    AppState, Block, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, ProcsModal,
+    AppState, Block, BranchBadge, FocusMode, InputLayout, KeepwarmState, ModelPickerModal, Overlay, ProcsModal,
     RowCopyMeta, ShellModal, SlashMenu, WrapJoin, compute_input_layout,
 };
+use super::rewind::{RewindIntent, RewindPane};
 use super::tool_view;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -92,6 +93,7 @@ fn draw_slash_menu(frame: &mut Frame, header: Rect, input: Rect, state: &mut App
             state.visible_row_blocks[row] = None;
         }
     }
+    state.visible_badges.retain(|&(r, _)| r < rect.y as usize);
     if state.visible_seam.is_some_and(|(r, _)| r >= rect.y as usize && r < input.y as usize) {
         state.visible_seam = None;
     }
@@ -122,7 +124,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     );
     state.input_scroll_row = input_layout.scroll_row;
     let input_lines = input_layout.visible_rows.len().clamp(1, max_rows) as u16;
-    let input_height = input_lines + 1;
+    let rewind_bar = build_rewind_bar(state, area.width as usize);
+    let input_height = rewind_bar.as_ref().map_or(input_lines + 1, |bar| bar.len() as u16);
 
     // Only expand bars to 2 rows when the terminal is tall enough that 1–2 extra rows of
     // chrome won't starve the conversation viewport.
@@ -150,6 +153,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.visible_row_blocks.clear();
     state.visible_row_blocks.resize(screen_h, None);
     state.visible_seam = None;
+    state.visible_badges.clear();
     state.last_input_top_row = chunks[3].y as usize;
 
     draw_bar(frame, chunks[0], state, header_rows);
@@ -163,7 +167,11 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
             .then_some((chunks[2].y as usize + row_idx, c0, c1))
     });
     draw_bar(frame, chunks[2], state, status_rows);
-    draw_input(frame, chunks[3], state, &input_layout);
+    match rewind_bar {
+        Some(bar) => draw_bar(frame, chunks[3], state, bar),
+        None => draw_input(frame, chunks[3], state, &input_layout),
+    }
+    draw_rewind_pane(frame, area, state);
     if let Some(menu) = state.active_slash_menu() {
         draw_slash_menu(frame, chunks[0], chunks[3], state, &menu);
     }
@@ -380,6 +388,8 @@ struct BlockCacheKey {
 
 struct CachedBlock {
     key: BlockCacheKey,
+    /// Branch badge on the first line (a forked prompt's turn rule).
+    badge: Option<BranchBadge>,
     lines: Vec<CachedLine>,
 }
 
@@ -438,10 +448,16 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize) -> BlockCacheKey {
         aux: None,
     };
     match blk {
-        Block::User { text, sent_at } => {
+        Block::User { text, sent_at, node_id, branch } => {
             key.variant = 1;
-            key.lens[0] = text.len();
-            key.lens[1] = sent_at.map_or(usize::MAX, |t| t as usize);
+            let (index, total) = branch.unwrap_or_default();
+            key.lens = [
+                text.len(),
+                sent_at.map_or(usize::MAX, |t| t as usize),
+                node_id.unwrap_or(0) as usize,
+                index,
+                total,
+            ];
             // Turn numbers shift when `LoadEarlier` prepends older turns.
             key.aux = Some(turn);
         }
@@ -559,14 +575,58 @@ fn format_local_hhmm(ts: u64) -> Option<String> {
     (!res.is_null()).then(|| format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
 }
 
-/// `──── turn N · HH:MM ─` spanning `width` columns.
-fn turn_rule_text(turn: usize, sent_at: Option<u64>, width: usize) -> String {
+/// `──── turn N · HH:MM · ◀ 1/2 ▶ ─` spanning `width` columns; the branch badge only appears at
+/// forks, and `selected` is the inline rewind highlight.
+fn turn_rule_line(
+    turn: usize,
+    sent_at: Option<u64>,
+    node_id: Option<u64>,
+    branch: Option<(usize, usize)>,
+    selected: bool,
+    width: usize,
+) -> (CachedLine, Option<BranchBadge>) {
     let label = match sent_at.and_then(format_local_hhmm) {
-        Some(hm) => format!(" turn {turn} · {hm} ─"),
-        None => format!(" turn {turn} ─"),
+        Some(hm) => format!(" turn {turn} · {hm}"),
+        None => format!(" turn {turn}"),
     };
-    let fill = width.saturating_sub(label.width()).max(1);
-    format!("{}{label}", "─".repeat(fill))
+    let badge = node_id.zip(branch).filter(|&(_, (_, total))| total > 1);
+    let count = badge.map_or(String::new(), |(_, (index, total))| format!("{index}/{total}"));
+    // ` · ◀ {count} ▶`
+    let badge_w = if badge.is_some() { 7 + count.width() } else { 0 };
+    let marker = if selected { "▶ " } else { "" };
+    let used = LEFT + marker.width() + label.width() + badge_w + 2;
+    let fill = width.saturating_sub(used).max(1);
+
+    let rule = if selected {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let mut spans = vec![
+        margin_span(LEFT),
+        Span::styled(format!("{marker}{}{label}", "─".repeat(fill)), rule),
+    ];
+    let mut hitbox = None;
+    if let Some((user_node_id, (index, total))) = badge {
+        let arrow = |enabled: bool| {
+            Style::default().fg(if enabled { Color::Cyan } else { Color::DarkGray })
+        };
+        let prev = LEFT + marker.width() + fill + label.width() + 3;
+        let next = prev + 2 + count.width();
+        spans.push(Span::styled(" · ", rule));
+        spans.push(Span::styled("◀ ", arrow(index > 1)));
+        spans.push(Span::styled(count, Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled(" ▶", arrow(index < total)));
+        hitbox = Some(BranchBadge {
+            user_node_id,
+            index,
+            total,
+            prev_cols: (prev as u16, prev as u16 + 1),
+            next_cols: (next as u16, next as u16 + 1),
+        });
+    }
+    spans.push(Span::styled(" ─", rule));
+    (deco_line(Line::from(spans)), hitbox)
 }
 
 fn dashed_stub() -> String {
@@ -614,16 +674,14 @@ fn render_block(
     let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
     let mut lines: Vec<CachedLine> = Vec::new();
     let mut margin = LEFT + INDENT;
+    let mut badge = None;
     match blk {
-        Block::User { text, sent_at } => {
+        Block::User { text, sent_at, node_id, branch } => {
             margin = 0;
-            lines.push(deco_line(Line::from(vec![
-                margin_span(LEFT),
-                Span::styled(
-                    turn_rule_text(turn, *sent_at, width.saturating_sub(LEFT)),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])));
+            let (rule, b) =
+                turn_rule_line(turn, *sent_at, *node_id, *branch, is_selected, width);
+            badge = b;
+            lines.push(rule);
             for (i, (wrapped, join)) in user_prompt_rows(text, out_width).into_iter().enumerate() {
                 lines.push(user_prompt_line(i == 0, wrapped, join));
             }
@@ -879,7 +937,7 @@ fn render_block(
     if margin > 0 {
         indent_lines(&mut lines, margin);
     }
-    CachedBlock { key, lines }
+    CachedBlock { key, badge, lines }
 }
 
 /// Blank rows between two adjacent blocks (leka-style vertical rhythm).
@@ -898,6 +956,8 @@ fn block_gap(prev: Option<&Block>, cur: &Block) -> usize {
 /// Sticky prompt pinned at the top of the viewport while scrolled inside a long turn.
 struct HeldPrompt {
     user_idx: usize,
+    /// Branch badge on the first row.
+    badge: Option<BranchBadge>,
     rows: Vec<CachedLine>,
 }
 
@@ -927,7 +987,7 @@ fn compute_held_prompt(
     let user_idx = (0..=cover)
         .rev()
         .find(|&i| matches!(state.blocks[i], Block::User { .. }))?;
-    let Block::User { text, sent_at } = &state.blocks[user_idx] else {
+    let Block::User { text, sent_at, node_id, branch } = &state.blocks[user_idx] else {
         return None;
     };
     let include_turn_rule = viewport_height >= 12;
@@ -948,24 +1008,23 @@ fn compute_held_prompt(
         *second = truncate_with_ellipsis(second, out_width);
     }
     let mut rows: Vec<CachedLine> = Vec::with_capacity(wrapped.len() + usize::from(include_turn_rule));
+    let mut badge = None;
     if include_turn_rule {
         let user_turn = turn_offset
             + state.blocks[..=user_idx]
                 .iter()
                 .filter(|b| matches!(b, Block::User { .. }))
                 .count();
-        rows.push(deco_line(Line::from(vec![
-            margin_span(LEFT),
-            Span::styled(
-                turn_rule_text(user_turn, *sent_at, width.saturating_sub(LEFT)),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ])));
+        let selected = state.rewind_block() == Some(user_idx);
+        let (rule, b) =
+            turn_rule_line(user_turn, *sent_at, *node_id, *branch, selected, width);
+        badge = b;
+        rows.push(rule);
     }
     for (i, (t, j)) in wrapped.into_iter().enumerate() {
         rows.push(user_prompt_line(i == 0, t, j));
     }
-    let held = HeldPrompt { user_idx, rows };
+    let held = HeldPrompt { user_idx, badge, rows };
 
     // Don't hold a prompt whose turn ends before the first body row below the seam.
     let body_start = scroll_top + held.height();
@@ -1031,6 +1090,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
     let browse = state.focus == FocusMode::Browse;
     let selected = state.selected_block;
+    let rewind_block = state.rewind_block();
 
     // Turns still deferred (not hydrated) precede the window, so numbering stays absolute.
     let turn_offset = state.turn_offset();
@@ -1050,7 +1110,10 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
         if matches!(blk, Block::User { .. }) {
             turn += 1;
         }
-        let is_selected = browse && selected == Some(idx);
+        let is_selected = match rewind_block {
+            Some(b) => b == idx,
+            None => browse && selected == Some(idx),
+        };
         let key = block_key(blk, is_selected, turn);
         let entry = &mut cache.entries[idx];
         match entry {
@@ -1113,6 +1176,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let mut rows: Vec<(Line<'static>, Option<usize>, RowCopyMeta)> =
         Vec::with_capacity(viewport_height);
     if let Some(h) = &held {
+        state.visible_badges.extend(h.badge.map(|b| (area.y as usize, b)));
         for cl in &h.rows {
             rows.push((cl.line.clone(), None, cl.meta.clone()));
         }
@@ -1137,6 +1201,11 @@ fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 .as_ref()
                 .expect("cache filled above");
             let local = row - block_start_lines[b];
+            if local == gaps[b]
+                && let Some(badge) = c.badge
+            {
+                state.visible_badges.push((area.y as usize + rows.len(), badge));
+            }
             match local.checked_sub(gaps[b]) {
                 Some(l) => (c.lines.get(l), Some(b)),
                 None => (None, Some(b)),
@@ -1267,8 +1336,22 @@ fn build_status_rows(
         ));
     }
 
+    if state.ahead_turns > 0 && state.rewind.is_none() {
+        let n = state.ahead_turns;
+        let s = if n == 1 { "" } else { "s" };
+        items.push(BarItem::new(
+            vec![Span::styled(
+                format!("⎇ {n} turn{s} ahead · Ctrl+R to step forward"),
+                Style::default().fg(Color::Cyan),
+            )],
+            "  ",
+        ));
+    }
+
     let hint_style = Style::default().fg(Color::DarkGray);
     let hints: &[&str] = match state.focus {
+        // The rewind bar carries its own hints.
+        _ if state.rewind.is_some() => &[],
         FocusMode::Input => &[
             "Enter:send",
             "Shift+Enter/Ctrl+J:newline",
@@ -1425,6 +1508,125 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, layout: &Inpu
     }
 }
 
+/// Inline rewind bar shown in place of the prompt box (`None` outside the rewind mode).
+fn build_rewind_bar(state: &AppState, width: usize) -> Option<Vec<Line<'static>>> {
+    let r = state.rewind.as_ref()?;
+    let turn = r.turn();
+    let n = state.rewind_turn_number();
+    let action = match r.intent() {
+        RewindIntent::Undo => format!("undo turn #{n}"),
+        RewindIntent::StepForward => format!("step forward to #{n}"),
+        RewindIntent::SwitchBranch => {
+            format!("switch to branch {}/{}", turn.branch_index, turn.branch_count)
+        }
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("─ rewind {}", "─".repeat(width.saturating_sub(9))),
+        Style::default().fg(Color::Yellow),
+    ))];
+
+    let mode = format!("[{}]", r.scope.label());
+    let mut detail = format!("  {}", r.files_label(r.target().1));
+    if turn.branch_count > 1 && r.intent() != RewindIntent::SwitchBranch {
+        detail.push_str(&format!("  branch {}/{}", turn.branch_index, turn.branch_count));
+    }
+    let used = mode.width() + 1 + action.width() + detail.width();
+    let prompt = turn.prompt_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let room = width.saturating_sub(used + 4);
+    let prompt = if prompt.width() > room { truncate_with_ellipsis(&prompt, room) } else { prompt };
+    lines.push(Line::from(vec![
+        Span::styled(
+            mode,
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(action, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled(detail, Style::default().fg(Color::Cyan)),
+        Span::styled(format!("  ❯ {prompt}"), dim),
+    ]));
+
+    let hints = ["↑/↓:turn", "←/→:branch", "d:diff", "t:tree", "m:mode", "Enter:apply", "Esc:cancel"]
+        .map(|h| BarItem::new(vec![Span::styled(h, dim)], "  "));
+    lines.extend(pack_bar_rows(hints.into(), width, 2).0);
+    Some(lines)
+}
+
+/// Diff or branch tree popup of the inline rewind mode.
+fn draw_rewind_pane(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(r) = &state.rewind else { return };
+    let (size, title) = match &r.pane {
+        RewindPane::None => return,
+        RewindPane::Diff(d) => (
+            (90, 80),
+            format!(
+                " Disk #{} → #{} — b:{}  PgUp/PgDn:scroll  d/Esc:close ",
+                r.view.current_step,
+                d.step,
+                if d.byte_mode { "text diff" } else { "byte diff" }
+            ),
+        ),
+        RewindPane::Tree(_) => (
+            (80, 70),
+            format!(" Branches [{}] — ↑/↓:select  Enter:jump  t/Esc:back ", r.scope.label()),
+        ),
+    };
+    let popup = centered_rect(size.0, size.1, area);
+    let outer = RBlock::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    let inner = outer.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(outer, popup);
+    let height = inner.height as usize;
+
+    let lines: Vec<Line> = match &r.pane {
+        RewindPane::None => return,
+        RewindPane::Diff(d) => {
+            d.lines.iter().skip(d.scroll).take(height).map(|l| diff_line(l)).collect()
+        }
+        RewindPane::Tree(selected) => r
+            .view
+            .tree
+            .iter()
+            .enumerate()
+            .skip((selected + 1).saturating_sub(height))
+            .take(height)
+            .map(|(i, row)| {
+                let (marker, color) = match (row.is_head, row.is_active) {
+                    (true, _) => ("●", Color::Green),
+                    (_, true) => ("○", Color::Reset),
+                    _ => ("·", Color::DarkGray),
+                };
+                let style = if i == *selected {
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(color)
+                };
+                Line::from(vec![
+                    Span::styled(row.graph_prefix.as_str(), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{marker} {}", row.prompt_snippet), style),
+                ])
+            })
+            .collect(),
+    };
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn diff_line(l: &str) -> Line<'_> {
+    let style = if l.starts_with('+') && !l.starts_with("+++") {
+        Style::default().fg(Color::Green)
+    } else if l.starts_with('-') && !l.starts_with("---") {
+        Style::default().fg(Color::Red)
+    } else if l.starts_with("===") || l.starts_with("@@") {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    Line::from(Span::styled(l, style))
+}
+
 fn draw_rewind_overlay(frame: &mut Frame, area: Rect, r: &super::state::RewindModal) {
     let popup = centered_rect(90, 80, area);
     frame.render_widget(Clear, popup);
@@ -1474,18 +1676,7 @@ fn draw_rewind_overlay(frame: &mut Frame, area: Rect, r: &super::state::RewindMo
         .diff_lines
         .iter()
         .skip(r.diff_scroll)
-        .map(|l| {
-            let style = if l.starts_with('+') && !l.starts_with("+++") {
-                Style::default().fg(Color::Green)
-            } else if l.starts_with('-') && !l.starts_with("---") {
-                Style::default().fg(Color::Red)
-            } else if l.starts_with("===") || l.starts_with("@@") {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default()
-            };
-            Line::from(Span::styled(l.as_str(), style))
-        })
+        .map(|l| diff_line(l))
         .collect();
     frame.render_widget(
         Paragraph::new(diff_lines)

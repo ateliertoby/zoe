@@ -48,6 +48,23 @@ pub enum EntryKind {
     },
 }
 
+impl EntryKind {
+    /// This file's blob under the metadata of `meta` (`None` for other kinds).
+    fn with_metadata(&self, meta: &fs::Metadata) -> Option<EntryKind> {
+        let EntryKind::File { blob, .. } = self else { return None };
+        Some(EntryKind::File {
+            size: meta.len(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode() & 0o7777,
+            blob: blob.clone(),
+        })
+    }
+}
+
 /// Summary of what changed in a single step relative to its parent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDiff {
@@ -604,6 +621,89 @@ impl SnapshotEngine {
         Ok(results)
     }
 
+    /// Stable identity of this store (its baseline time), surviving workspace renames.
+    pub fn store_id(&self) -> u64 {
+        self.timeline.snapshots.first().map_or(0, |s| s.ts_unix_ms as u64)
+    }
+
+    /// Paths that moving the workspace from step `from` to step `to` adds, modifies, and
+    /// deletes, folded from the recorded step diffs without touching the disk.
+    pub fn change_summary(&self, from: usize, to: usize) -> Option<StepDiff> {
+        let snaps = &self.timeline.snapshots;
+        let ancestry = |step: usize| {
+            std::iter::successors(snaps.get(step), |s| {
+                // Parents always precede children; anything else is a corrupt store.
+                s.parent.filter(|&p| p < s.step).and_then(|p| snaps.get(p))
+            })
+        };
+        let from_steps: BTreeSet<usize> = ancestry(from).map(|s| s.step).collect();
+        let common = ancestry(to).map(|s| s.step).find(|s| from_steps.contains(s))?;
+
+        // Whether each touched path exists at `from` and at `to`.
+        let mut touched: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+        // Undoing a step swaps its additions and deletions.
+        let up = ancestry(from)
+            .take_while(|s| s.step != common)
+            .map(|s| [&s.diff.deleted, &s.diff.modified, &s.diff.added]);
+        let mut down: Vec<_> = ancestry(to)
+            .take_while(|s| s.step != common)
+            .map(|s| [&s.diff.added, &s.diff.modified, &s.diff.deleted])
+            .collect();
+        down.reverse();
+        for [appear, change, vanish] in up.chain(down) {
+            for (paths, before, after) in
+                [(appear, false, true), (change, true, true), (vanish, true, false)]
+            {
+                for p in paths {
+                    touched.entry(p).and_modify(|e| e.1 = after).or_insert((before, after));
+                }
+            }
+        }
+
+        let mut out = StepDiff::default();
+        for (path, change) in touched {
+            match change {
+                (false, true) => out.added.push(path.to_string()),
+                (true, true) => out.modified.push(path.to_string()),
+                (true, false) => out.deleted.push(path.to_string()),
+                (false, false) => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether the workspace holds file changes no snapshot has captured yet (e.g. operator
+    /// edits since the last command), which a rewind would destroy.
+    pub fn has_uncaptured_changes(&self) -> bool {
+        let is_dir = |k: &EntryKind| matches!(k, EntryKind::Dir { .. });
+        let mut seen = 0usize;
+        for entry in self.walk_workdir() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&self.workdir) else { continue };
+            if rel.as_os_str().is_empty() || entry.file_type().is_dir() {
+                continue;
+            }
+            let recorded = self.current_entries.get(rel.to_string_lossy().as_ref());
+            let Ok(meta) = fs::symlink_metadata(path) else { return true };
+            let same = match recorded {
+                Some(EntryKind::Symlink { target }) => {
+                    fs::read_link(path).is_ok_and(|t| t.to_string_lossy() == *target)
+                }
+                Some(f @ EntryKind::File { .. }) => {
+                    meta.is_file() && f.with_metadata(&meta).as_ref() == Some(f)
+                }
+                // Sockets, FIFOs, and devices are never captured.
+                None => !meta.is_file() && !meta.file_type().is_symlink(),
+                Some(EntryKind::Dir { .. }) => false,
+            };
+            if !same {
+                return true;
+            }
+            seen += usize::from(recorded.is_some());
+        }
+        seen != self.current_entries.values().filter(|k| !is_dir(k)).count()
+    }
+
     fn diff_entries(
         &self,
         old: Option<&EntryKind>,
@@ -670,6 +770,9 @@ impl SnapshotEngine {
     pub fn rewind(&mut self, target_step: usize) -> Result<RewindReport> {
         let started = SystemTime::now();
         let target_entries = self.entries_at(target_step)?.into_owned();
+        // Restored files get a new inode and times: track them so the next capture does not
+        // mistake every one of them for a modification.
+        let mut current_entries = target_entries.clone();
 
         let mut report = RewindReport {
             target_step,
@@ -774,12 +877,17 @@ impl SnapshotEngine {
                     clone_file(&blob_abs, &tmp)?;
                     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode));
                     fs::rename(&tmp, &dst)?;
+                    if let Some(fresh) =
+                        fs::symlink_metadata(&dst).ok().and_then(|m| kind.with_metadata(&m))
+                    {
+                        current_entries.insert(rel.clone(), fresh);
+                    }
                     report.restored += 1;
                 }
             }
         }
 
-        self.current_entries = target_entries;
+        self.current_entries = current_entries;
         self.timeline.current_step = target_step;
         self.persist_head(target_step)?;
         report.duration_ms = started.elapsed().unwrap_or_default().as_millis();

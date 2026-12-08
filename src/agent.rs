@@ -107,6 +107,11 @@ pub enum AgentEvent {
     },
     /// Transient harness status message (e.g. automatic retry countdown).
     Notice(String),
+    /// The turn's prompt was logged as a conversation tree node.
+    PromptRecorded {
+        node_id: u64,
+        branch: Option<(usize, usize)>,
+    },
     /// Effort levels the live backend offers (e.g. ACP `thought_level` options).
     AvailableEfforts(Vec<String>),
     TurnFinished,
@@ -115,6 +120,45 @@ pub enum AgentEvent {
 /// Defaults mirrored from `config::ContextConfig`.
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 300_000;
 pub const DEFAULT_COMPACT_BUFFER_TOKENS: u64 = 50_000;
+
+/// What a rewind / branch switch restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RewindScope {
+    #[default]
+    Both,
+    ConversationOnly,
+    DiskOnly,
+}
+
+impl RewindScope {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Both => Self::ConversationOnly,
+            Self::ConversationOnly => Self::DiskOnly,
+            Self::DiskOnly => Self::Both,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::ConversationOnly => "chat",
+            Self::DiskOnly => "disk",
+        }
+    }
+}
+
+/// Outcome of [`Agent::checkout_node`].
+#[derive(Debug, Clone)]
+pub struct CheckoutReport {
+    pub head_id: u64,
+    /// `None` when the disk was left alone.
+    pub disk: Option<RewindReport>,
+    pub scope: RewindScope,
+    pub ahead_turns: usize,
+    /// Undone prompt to offer for editing and resending.
+    pub restored_prompt: Option<String>,
+}
 
 /// What runs a turn: an LLM driven by zoe's own tool loop, or an external agent (ACP or
 /// Claude Code) that runs its own tools inside zoe's sandbox.
@@ -198,7 +242,8 @@ impl Agent {
         Ok(agent)
     }
 
-    fn with_backend(workdir: PathBuf, backend: Backend, session: Session, physics: PhysicsRuntime) -> Self {
+    fn with_backend(workdir: PathBuf, backend: Backend, mut session: Session, physics: PhysicsRuntime) -> Self {
+        session.set_snapshot_store(physics.snapshots().store_id());
         let user_agents = std::env::var_os("HOME")
             .map(PathBuf::from)
             .map(|h| h.join(".config").join("zoe").join("AGENTS.md"));
@@ -544,10 +589,20 @@ impl Agent {
         self.session.record_notice(text, is_error)
     }
 
-    /// Restore the workspace to snapshot `step` (`/rewind`). An ACP agent's remote session
+    /// Snapshot any uncaptured operator edits before restoring the workspace to `step`,
+    /// so they stay recoverable from `/timeline`.
+    fn rewind_disk_guarded(&mut self, step: usize) -> Result<RewindReport> {
+        let snapshots = self.physics.snapshots_mut();
+        if snapshots.has_uncaptured_changes() {
+            snapshots.capture("uncaptured edits before rewind")?;
+        }
+        snapshots.rewind(step)
+    }
+
+    /// Restore the workspace to snapshot `step` (`/timeline`). An ACP agent's remote session
     /// still remembers the undone changes, so it is dropped and never resumed.
     pub fn rewind(&mut self, step: usize) -> Result<RewindReport> {
-        let report = self.physics.snapshots_mut().rewind(step)?;
+        let report = self.rewind_disk_guarded(step)?;
         if self.is_acp() {
             self.forget_acp_session();
             self.last_input_tokens = 0;
@@ -555,6 +610,43 @@ impl Agent {
             self.reset_acp_session();
         }
         Ok(report)
+    }
+
+    /// Move the conversation to tree node `head_id` and / or the disk to `target_step`. Uncaptured
+    /// workspace edits are snapshotted first, so they stay recoverable from `/timeline`.
+    pub fn checkout_node(
+        &mut self,
+        head_id: u64,
+        target_step: Option<usize>,
+        scope: RewindScope,
+        restored_prompt: Option<String>,
+    ) -> Result<CheckoutReport> {
+        if scope != RewindScope::DiskOnly && !self.session.has_node(head_id) {
+            anyhow::bail!("unknown session node {head_id}");
+        }
+        let disk = match target_step.filter(|_| scope != RewindScope::ConversationOnly) {
+            Some(step) => Some(self.rewind_disk_guarded(step)?),
+            None => None,
+        };
+        if scope != RewindScope::DiskOnly {
+            self.session.checkout(head_id, target_step)?;
+        }
+        if scope != RewindScope::DiskOnly || disk.is_some() {
+            if self.is_external_agent() {
+                // The remote session remembers the branch or disk edits being left.
+                self.forget_acp_session();
+                self.reset_acp_session();
+            }
+            self.last_input_tokens = 0;
+            self.last_cached_tokens = 0;
+        }
+        Ok(CheckoutReport {
+            head_id: self.session.head_id(),
+            disk,
+            scope,
+            ahead_turns: self.session.ahead_turns(),
+            restored_prompt,
+        })
     }
 
     /// Queue a concise 3-layer handoff for the next fresh external agent session (e.g. when
@@ -815,7 +907,7 @@ impl Agent {
         if *cancel.borrow() {
             return Err(TurnCancelled::new().into());
         }
-        self.session.push(Message::user_text(user_prompt))?;
+        self.push_prompt(user_prompt, &events)?;
         let tools = tool_definitions();
         // Whether the soft-threshold wrap-up note was already sent since the last compaction.
         let mut warned = false;
@@ -971,10 +1063,14 @@ impl Agent {
                 });
             }
             if !assistant_blocks.is_empty() {
-                self.session.push(Message {
-                    role: Role::Assistant,
-                    content: assistant_blocks,
-                })?;
+                let post_step = tool_calls.is_empty().then(|| self.current_step());
+                self.session.push_with_snapshot(
+                    Message {
+                        role: Role::Assistant,
+                        content: assistant_blocks,
+                    },
+                    post_step,
+                )?;
             }
 
             if tool_calls.is_empty() {
@@ -1019,7 +1115,11 @@ impl Agent {
                                 content_blob: None,
                             });
                         }
-                        self.session.push(Message { role: Role::User, content: result_blocks })?;
+                        let step = self.current_step();
+                        self.session.push_with_snapshot(
+                            Message { role: Role::User, content: result_blocks },
+                            Some(step),
+                        )?;
                         self.record_cancelled_turn(None)?;
                         return Err(TurnCancelled::new().into());
                     }
@@ -1068,10 +1168,14 @@ impl Agent {
                 });
             }
 
-            self.session.push(Message {
-                role: Role::User,
-                content: result_blocks,
-            })?;
+            let step = self.current_step();
+            self.session.push_with_snapshot(
+                Message {
+                    role: Role::User,
+                    content: result_blocks,
+                },
+                Some(step),
+            )?;
 
             if hard {
                 // Hard ceiling: compact now (tool results included) and keep going on the
@@ -1087,10 +1191,7 @@ impl Agent {
                  Reply \"continue\" to keep going, or adjust `max_tool_rounds` in ~/.config/zoe/config.toml."
             );
             let _ = events.send(AgentEvent::TextDelta(notice.clone()));
-            self.session.push(Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: notice }],
-            })?;
+            self.push_reply(vec![ContentBlock::Text { text: notice }])?;
         }
 
         if !self.defer_soft_compact && self.over_soft_limit() {
@@ -1113,7 +1214,7 @@ impl Agent {
             return Err(TurnCancelled::new().into());
         }
         self.seed_acp_session();
-        self.session.push(Message::user_text(user_prompt))?;
+        self.push_prompt(user_prompt, &events)?;
 
         let mut prompt_text = user_prompt.to_string();
         let mut attempt = 0usize;
@@ -1230,7 +1331,7 @@ impl Agent {
             return Err(TurnCancelled::new().into());
         }
         self.seed_acp_session();
-        self.session.push(Message::user_text(user_prompt))?;
+        self.push_prompt(user_prompt, &events)?;
 
         let mut prompt_text = user_prompt.to_string();
         let mut attempt = 0usize;
@@ -1310,10 +1411,7 @@ impl Agent {
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
         if !blocks.is_empty() {
-            self.session.push(Message {
-                role: Role::Assistant,
-                content: blocks,
-            })?;
+            self.push_reply(blocks)?;
         }
         if let Some(n) = context_used {
             self.last_input_tokens = n;
@@ -1333,10 +1431,37 @@ impl Agent {
             Some(trimmed) => format!("{trimmed}\n\n{CANCELLED_NOTE}"),
             None => CANCELLED_NOTE.to_string(),
         };
-        self.session.push(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text { text }],
-        })
+        self.push_reply(vec![ContentBlock::Text { text }])
+    }
+
+    fn current_step(&self) -> usize {
+        self.physics.snapshots().timeline().current_step
+    }
+
+    /// Log a turn's prompt, linked to the disk state it starts from. Uncaptured edits made
+    /// between turns are snapshotted first so undoing this turn does not discard them.
+    fn push_prompt(
+        &mut self,
+        prompt: &str,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        if self.physics.snapshots().has_uncaptured_changes() {
+            self.physics.snapshots_mut().capture("pre-turn workspace edits")?;
+        }
+        let pre_step = self.current_step();
+        let node_id =
+            self.session.push_with_snapshot(Message::user_text(prompt), Some(pre_step))?;
+        let branch = self.session.prompt_branch(node_id);
+        let _ = events.send(AgentEvent::PromptRecorded { node_id, branch });
+        Ok(())
+    }
+
+    /// Log a turn's final assistant message, linked to the disk state it leaves behind.
+    fn push_reply(&mut self, content: Vec<ContentBlock>) -> Result<()> {
+        let post_step = self.current_step();
+        self.session
+            .push_with_snapshot(Message { role: Role::Assistant, content }, Some(post_step))
+            .map(drop)
     }
 
     fn retry_delay(&self, attempt: usize) -> std::time::Duration {
@@ -2959,5 +3084,146 @@ mod tests {
         let err = agent.send_turn("hello", tx).await.unwrap_err();
         assert!(err.to_string().contains("401"));
         assert_eq!(*attempts.lock().unwrap(), 1, "must not retry 401");
+    }
+
+    /// Agent with two finished turns writing `v1` then `v2` into `f.txt`.
+    async fn two_turn_agent(dir: &Path) -> Agent {
+        let write = |id: &str, v: &str| StreamEvent::ToolCall {
+            id: id.into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": format!("printf {v} > f.txt") }),
+            extra_content: None,
+        };
+        let say = |t: &str| vec![usage(100, 50), StreamEvent::TextDelta(t.into())];
+        let (mut agent, _) = scripted_agent(
+            dir,
+            vec![
+                vec![usage(100, 0), write("t1", "v1")],
+                say("one"),
+                vec![usage(100, 0), write("t2", "v2")],
+                say("two"),
+            ],
+        )
+        .await;
+        run_turn(&mut agent, "write v1").await;
+        run_turn(&mut agent, "write v2").await;
+        agent
+    }
+
+    #[tokio::test]
+    async fn checkout_node_rewinds_and_steps_forward_across_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = two_turn_agent(dir.path()).await;
+        let file = agent.workdir().join("f.txt");
+        let read = || std::fs::read_to_string(&file).unwrap_or_default();
+        let turns = agent.session().turn_chain_for_rewind().turns;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].post_snapshot_step, turns[1].pre_snapshot_step);
+        assert!(turns[1].post_snapshot_step > turns[1].pre_snapshot_step);
+        assert!(agent.last_input_tokens() > 0);
+        let t2 = turns[1].clone();
+        let full = agent.session().messages().len();
+
+        // Both: undo turn 2, then step forward into it again.
+        let rep = agent
+            .checkout_node(
+                t2.parent_node_id,
+                t2.pre_snapshot_step,
+                RewindScope::Both,
+                Some(t2.prompt_text.clone()),
+            )
+            .unwrap();
+        assert_eq!(read(), "v1");
+        assert_eq!((rep.head_id, rep.ahead_turns), (t2.parent_node_id, 1));
+        assert_eq!(rep.restored_prompt.as_deref(), Some("write v2"));
+        assert!(rep.disk.is_some());
+        assert_eq!(agent.session().messages().len(), full / 2);
+        assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (0, 0));
+        let forward = |agent: &mut Agent, scope| {
+            agent.checkout_node(t2.turn_end_node_id, t2.post_snapshot_step, scope, None).unwrap()
+        };
+        forward(&mut agent, RewindScope::Both);
+        assert_eq!((read().as_str(), agent.session().messages().len()), ("v2", full));
+
+        // Conversation only: the disk stays.
+        let rep = agent
+            .checkout_node(t2.parent_node_id, t2.pre_snapshot_step, RewindScope::ConversationOnly, None)
+            .unwrap();
+        assert!(rep.disk.is_none());
+        assert_eq!((read().as_str(), agent.session().messages().len()), ("v2", full / 2));
+        forward(&mut agent, RewindScope::ConversationOnly);
+
+        // Disk only: the conversation stays.
+        let rep = agent
+            .checkout_node(t2.parent_node_id, t2.pre_snapshot_step, RewindScope::DiskOnly, None)
+            .unwrap();
+        assert_eq!((rep.head_id, rep.ahead_turns), (t2.turn_end_node_id, 0));
+        assert_eq!((read().as_str(), agent.session().messages().len()), ("v1", full));
+
+        // A failed disk restore leaves the conversation alone.
+        assert!(agent.checkout_node(0, Some(9_999), RewindScope::Both, None).is_err());
+        assert_eq!(agent.session().messages().len(), full);
+    }
+
+    #[tokio::test]
+    async fn checkout_node_snapshots_uncaptured_edits_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = two_turn_agent(dir.path()).await;
+        let t2 = agent.session().turn_chain_for_rewind().turns[1].clone();
+        let steps = |a: &Agent| a.physics().snapshots().timeline().snapshots.len();
+        let before = steps(&agent);
+        let undo = |a: &mut Agent| {
+            a.checkout_node(t2.parent_node_id, t2.pre_snapshot_step, RewindScope::Both, None).unwrap();
+        };
+        undo(&mut agent);
+        assert_eq!(steps(&agent), before, "a clean workspace needs no extra snapshot");
+        undo(&mut agent);
+        assert_eq!(steps(&agent), before, "nor do files the rewind itself restored");
+
+        let notes = agent.workdir().join("notes.txt");
+        std::fs::write(&notes, "mine").unwrap();
+        undo(&mut agent);
+        assert!(!notes.exists());
+        assert_eq!(steps(&agent), before + 1);
+        agent.rewind(before).unwrap();
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
+
+        let s = agent.physics().snapshots();
+        let d = s.change_summary(before, t2.post_snapshot_step.unwrap()).unwrap();
+        assert_eq!((d.added.len(), d.deleted), (0, vec!["notes.txt".to_string()]));
+        assert!(d.modified.contains(&"f.txt".to_string()), "{:?}", d.modified);
+    }
+
+    #[tokio::test]
+    async fn checkout_node_starts_a_fresh_acp_session_on_the_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, log) = mock_acp_agent(dir.path()).await;
+        run_turn(&mut agent, "first").await;
+        run_turn(&mut agent, "second").await;
+        let turns = agent.session().turn_chain_for_rewind().turns;
+        assert!(turns.iter().all(|t| t.post_snapshot_step > t.pre_snapshot_step));
+        assert!(acp_session_live(&mut agent));
+        let t = turns[1].clone();
+
+        agent.checkout_node(t.parent_node_id, t.pre_snapshot_step, RewindScope::DiskOnly, None).unwrap();
+        assert!(!acp_session_live(&mut agent), "disk restore invalidates the remote ACP session");
+        assert_eq!(agent.session().last_acp_session(), None);
+        assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (0, 0));
+
+        // Unknown node must fail before touching disk.
+        assert!(agent.checkout_node(9_999, t.post_snapshot_step, RewindScope::Both, None).is_err());
+        assert_eq!(agent.physics().snapshots().timeline().current_step, t.pre_snapshot_step.unwrap());
+
+        agent.checkout_node(t.parent_node_id, t.pre_snapshot_step, RewindScope::Both, None).unwrap();
+        assert!(!acp_session_live(&mut agent));
+        assert_eq!(agent.session().last_acp_session(), None);
+        assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), (0, 0));
+
+        let news = acp_method_count(&log, "session/new");
+        let events = run_turn(&mut agent, "third").await;
+        assert_eq!(acp_method_count(&log, "session/new"), news + 1);
+        let (_, prompt) = last_acp_prompt(&log);
+        assert!(prompt.contains("first") && !prompt.contains("second"), "{prompt}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::PromptRecorded { branch: Some((2, 2)), .. })));
     }
 }

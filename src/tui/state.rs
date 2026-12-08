@@ -3,6 +3,7 @@ use crate::physics::snapshot::{DiffContent, FileDiff, Snapshot};
 use crate::procs::SubprocessInfo;
 use crate::provider::Usage;
 use super::render::ConversationCache;
+use super::rewind::InlineRewind;
 use crate::session::{
     BlobRef, BoundaryKind, ContentBlock, Message, Role, Session, TimelineEntry, read_blob,
 };
@@ -18,6 +19,10 @@ pub enum Block {
         text: String,
         /// Unix seconds when the prompt was sent (`None` if the log has no timestamp).
         sent_at: Option<u64>,
+        /// Conversation tree node in the live session (`None` for parent-session history).
+        node_id: Option<u64>,
+        /// 1-based `(index, total)` among sibling branches when this prompt is at a fork.
+        branch: Option<(usize, usize)>,
     },
     Thinking {
         /// Empty while cold (externalized to `.blobs` and not expanded); see `text_blob`.
@@ -220,7 +225,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     cmd("/compact", "[focus]", "summarize the context", false),
     cmd("/clear", "[--blank]", "fresh context (handoff from .zoe/brief.md)", false),
     cmd("/brief", "", "show .zoe/brief.md", false),
-    cmd("/rewind", "", "browse snapshots and rewind the disk (/timeline)", false),
+    cmd("/rewind", "", "undo prompts inline, step forward, switch branches (Ctrl+R)", false),
+    cmd("/timeline", "", "raw disk snapshot timeline and byte diffs", false),
     cmd("/ps", "", "inspect or kill running subprocesses", false),
     cmd("/allow", "[--session] [--tcp] <host> ...", "allow mutating requests", true),
     cmd("/mv", "<name|path>", "rename this workspace and reload in place", true),
@@ -339,6 +345,15 @@ fn hydrate_owned(timeline: &[TimelineEntry], owner: &str) -> Vec<Block> {
     blocks
 }
 
+/// Detach `timeline` from the conversation tree (node IDs are only unique per session).
+fn strip_nodes(timeline: &mut [TimelineEntry]) {
+    for e in timeline {
+        if let TimelineEntry::Message { node_id, branch, .. } = e {
+            (*node_id, *branch) = (None, None);
+        }
+    }
+}
+
 fn load_blob(dir: Option<&Path>, session_id: &str, bref: &BlobRef) -> String {
     let res = match dir {
         Some(dir) => read_blob(dir, session_id, bref),
@@ -431,41 +446,45 @@ impl RewindModal {
 
     pub fn set_diffs(&mut self, diffs: &[FileDiff]) {
         self.diff_scroll = 0;
-        if diffs.is_empty() {
-            self.diff_lines = vec!["(no file changes in this step)".into()];
-            return;
-        }
-        let mut lines = Vec::new();
-        for d in diffs {
-            lines.push(format!("=== [{}] {} ===", d.status, d.path));
-            match &d.content {
-                DiffContent::Text(t) => {
-                    for l in t.lines() {
-                        lines.push(l.to_string());
-                    }
-                }
-                DiffContent::MetadataOnly(m) => lines.push(format!("  {m}")),
-                DiffContent::Bytes {
-                    old_len,
-                    new_len,
-                    total_differing_bytes,
-                    hunks,
-                } => {
-                    lines.push(format!(
-                        "  binary/byte diff: {old_len}B -> {new_len}B ({total_differing_bytes} bytes differ)"
-                    ));
-                    for h in hunks {
-                        lines.push(format!(
-                            "  @0x{:08x}: old={:02x?}  new={:02x?}",
-                            h.offset, h.old_bytes, h.new_bytes
-                        ));
-                    }
+        self.diff_lines = format_diffs(diffs, "(no file changes in this step)");
+    }
+}
+
+/// Display lines of a snapshot diff (`empty` when nothing changed).
+pub fn format_diffs(diffs: &[FileDiff], empty: &str) -> Vec<String> {
+    if diffs.is_empty() {
+        return vec![empty.to_string()];
+    }
+    let mut lines = Vec::new();
+    for d in diffs {
+        lines.push(format!("=== [{}] {} ===", d.status, d.path));
+        match &d.content {
+            DiffContent::Text(t) => {
+                for l in t.lines() {
+                    lines.push(l.to_string());
                 }
             }
-            lines.push(String::new());
+            DiffContent::MetadataOnly(m) => lines.push(format!("  {m}")),
+            DiffContent::Bytes {
+                old_len,
+                new_len,
+                total_differing_bytes,
+                hunks,
+            } => {
+                lines.push(format!(
+                    "  binary/byte diff: {old_len}B -> {new_len}B ({total_differing_bytes} bytes differ)"
+                ));
+                for h in hunks {
+                    lines.push(format!(
+                        "  @0x{:08x}: old={:02x?}  new={:02x?}",
+                        h.offset, h.old_bytes, h.new_bytes
+                    ));
+                }
+            }
         }
-        self.diff_lines = lines;
+        lines.push(String::new());
     }
+    lines
 }
 
 #[derive(Debug, Clone)]
@@ -572,6 +591,28 @@ pub enum WrapJoin {
     Direct,
     /// Soft-wrap where a single ASCII space was elided at the wrap boundary: join with `" "`.
     Space,
+}
+
+/// Hitboxes (inclusive display columns) of a branch badge's arrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchBadge {
+    pub user_node_id: u64,
+    pub index: usize,
+    pub total: usize,
+    pub prev_cols: (u16, u16),
+    pub next_cols: (u16, u16),
+}
+
+impl BranchBadge {
+    /// Branch delta of a click at `col`.
+    pub fn hit(&self, col: u16) -> Option<isize> {
+        let on = |(c0, c1): (u16, u16)| (c0..=c1).contains(&col);
+        if on(self.prev_cols) {
+            Some(-1)
+        } else {
+            on(self.next_cols).then_some(1)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -813,6 +854,8 @@ pub struct AppState {
     pub visible_row_texts: Vec<String>,
     /// Per-row copy metadata (gutter width, soft-wrap join mode, one-click copy payload).
     pub visible_row_meta: Vec<RowCopyMeta>,
+    /// `◀ 2/3 ▶` branch badges from the most recent draw, by screen row.
+    pub visible_badges: Vec<(usize, BranchBadge)>,
     /// Held-prompt seam row from the most recent draw: `(screen_row, user_block_idx)`.
     pub visible_seam: Option<(usize, usize)>,
     /// Mouse drag selection in screen coordinates: `(screen_row, col)`.
@@ -869,6 +912,14 @@ pub struct AppState {
     pub deferred_owner: String,
     /// Next session up the rollover chain to load once `deferred_timeline` is exhausted.
     pub deferred_parent_session_id: Option<String>,
+    /// Parent of the live session in the rollover chain.
+    session_parent_id: Option<String>,
+    /// Undone turns that can be stepped forward into.
+    pub ahead_turns: usize,
+    /// Inline rewind mode, when active.
+    pub rewind: Option<InlineRewind>,
+    /// Undone prompt last offered in the input box, withdrawn if it is redone unedited.
+    pub rewind_prefill: Option<String>,
     /// `(block index, line offset)` to restore in `Manual` scroll mode on the next draw, so
     /// prepending history keeps the current view in place.
     pub scroll_pin: Option<(usize, usize)>,
@@ -933,6 +984,7 @@ impl AppState {
             visible_row_blocks: Vec::new(),
             visible_row_texts: Vec::new(),
             visible_row_meta: Vec::new(),
+            visible_badges: Vec::new(),
             visible_seam: None,
             selection_anchor: None,
             selection_head: None,
@@ -962,6 +1014,10 @@ impl AppState {
             deferred_timeline: timeline[..window_start].to_vec(),
             deferred_owner,
             deferred_parent_session_id: None,
+            session_parent_id: None,
+            ahead_turns: 0,
+            rewind: None,
+            rewind_prefill: None,
             scroll_pin: None,
             render_cache: ConversationCache::default(),
         };
@@ -977,8 +1033,37 @@ impl AppState {
         parent_session_id: Option<String>,
     ) {
         self.sessions_dir = sessions_dir;
+        self.session_parent_id = parent_session_id.clone();
         self.deferred_parent_session_id = parent_session_id;
         self.sync_load_earlier_banner();
+    }
+
+    /// Show `timeline` of the live session instead of the current conversation.
+    pub fn replace_timeline(&mut self, timeline: &[TimelineEntry]) {
+        let start = safe_split(timeline, timeline.len().saturating_sub(INITIAL_HYDRATE_ENTRIES));
+        self.blocks = hydrate_owned(&timeline[start..], &self.session_id);
+        self.deferred_timeline = timeline[..start].to_vec();
+        self.deferred_owner = self.session_id.clone();
+        self.deferred_parent_session_id = self.session_parent_id.clone();
+        self.selected_block = None;
+        self.scroll_mode = ScrollMode::Bottom;
+        self.scroll_pin = None;
+        self.render_cache.clear();
+        self.sync_load_earlier_banner();
+    }
+
+    /// The log rolled over into a child session: what is on screen now belongs to its parent,
+    /// whose tree nodes cannot be checked out.
+    pub fn session_rolled_over(&mut self, session_id: String) {
+        self.exit_rewind();
+        self.session_parent_id = Some(std::mem::replace(&mut self.session_id, session_id));
+        self.ahead_turns = 0;
+        for b in &mut self.blocks {
+            if let Block::User { node_id, branch, .. } = b {
+                (*node_id, *branch) = (None, None);
+            }
+        }
+        strip_nodes(&mut self.deferred_timeline);
     }
 
     /// Replace the first `remove` blocks with `insert`, remapping every stored block index
@@ -1057,6 +1142,7 @@ impl AppState {
             match opened {
                 Ok(Some(session)) => {
                     self.deferred_timeline = session.timeline();
+                    strip_nodes(&mut self.deferred_timeline);
                     self.deferred_parent_session_id =
                         session.parent_session_id().map(str::to_string);
                     self.deferred_owner = parent;
@@ -1345,17 +1431,26 @@ impl AppState {
         job.exit_desc = Some(desc.clone());
         job.exit_ok = Some(ok);
         self.set_status_notice(format!("shell: {desc}"));
-        let row = self.blocks.iter_mut().rev().find_map(|b| match b {
-            Block::ShellJob { job_id, running, exit_desc, exit_ok, .. } if *job_id == id => {
-                Some((running, exit_desc, exit_ok))
+        let finish = |blocks: &mut Vec<Block>| {
+            let row = blocks.iter_mut().rev().find_map(|b| match b {
+                Block::ShellJob { job_id, running, exit_desc, exit_ok, .. } if *job_id == id => {
+                    Some((running, exit_desc, exit_ok))
+                }
+                _ => None,
+            });
+            let found = row.is_some();
+            if let Some((running, exit_desc, exit_ok)) = row {
+                *running = false;
+                *exit_desc = Some(desc.clone());
+                *exit_ok = Some(ok);
             }
-            _ => None,
-        });
-        if let Some((running, exit_desc, exit_ok)) = row {
-            *running = false;
-            *exit_desc = Some(desc);
-            *exit_ok = Some(ok);
-        } else {
+            found
+        };
+        let mut found = finish(&mut self.blocks);
+        if let Some(r) = &mut self.rewind {
+            found = finish(r.saved_blocks_mut());
+        }
+        if !found {
             self.push_notice(notice, !ok);
         }
 
@@ -1416,6 +1511,8 @@ impl AppState {
         self.blocks.push(Block::User {
             text: prompt,
             sent_at,
+            node_id: None,
+            branch: None,
         });
         self.streaming = true;
         self.unseen_completion = false;
@@ -1511,7 +1608,12 @@ impl AppState {
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
-        self.blocks.push(Block::Notice {
+        // The rewind mode only borrows the screen: log to the conversation behind it.
+        let blocks = match &mut self.rewind {
+            Some(r) => r.saved_blocks_mut(),
+            None => &mut self.blocks,
+        };
+        blocks.push(Block::Notice {
             text: text.into(),
             is_error,
         });
@@ -1614,6 +1716,14 @@ impl AppState {
             AgentEvent::Notice(msg) => {
                 self.push_notice(msg.clone(), false);
                 self.set_status_notice(msg);
+            }
+            AgentEvent::PromptRecorded { node_id: id, branch: b } => {
+                self.ahead_turns = 0;
+                if let Some(Block::User { node_id: node_id @ None, branch, .. }) =
+                    self.blocks.iter_mut().rev().find(|b| matches!(b, Block::User { .. }))
+                {
+                    (*node_id, *branch) = (Some(id), b);
+                }
             }
             AgentEvent::AvailableEfforts(efforts) => self.available_efforts = efforts,
             AgentEvent::TurnFinished => self.stop_streaming(),
@@ -1778,6 +1888,7 @@ impl AppState {
     /// `/effort ` levels. `None` when hidden or nothing matches.
     pub fn active_slash_menu(&self) -> Option<SlashMenu> {
         if self.focus != FocusMode::Input
+            || self.rewind.is_some()
             || !matches!(self.overlay, Overlay::None)
             || self.slash_menu_dismissed
             || self.input.contains('\n')
@@ -2556,7 +2667,15 @@ pub fn hydrate_timeline(timeline: &[TimelineEntry]) -> Vec<Block> {
             TimelineEntry::Message {
                 message,
                 ts_unix_ms,
-            } => hydrate_message(message, *ts_unix_ms, &mut blocks),
+                node_id,
+                branch,
+            } => {
+                let first = blocks.len();
+                hydrate_message(message, *ts_unix_ms, &mut blocks);
+                if let Some(Block::User { node_id: n, branch: b, .. }) = blocks.get_mut(first) {
+                    (*n, *b) = (*node_id, *branch);
+                }
+            }
             TimelineEntry::Boundary { kind, summary } => {
                 blocks.push(Block::divider(*kind, summary.clone()))
             }
@@ -2578,6 +2697,8 @@ fn hydrate_message(msg: &Message, ts_unix_ms: Option<u64>, blocks: &mut Vec<Bloc
                         blocks.push(Block::User {
                             text: text.clone(),
                             sent_at: ts_unix_ms.filter(|&ms| ms > 0).map(|ms| ms / 1000),
+                            node_id: None,
+                            branch: None,
                         });
                     }
                     ContentBlock::ToolResult {
@@ -3156,7 +3277,7 @@ mod tests {
     fn reading_first_scroll_never_yanks_past_turn_start() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         // Previous turn takes 50 lines (block 0 at line 0, block 1 at line 3)
-        st.blocks.push(Block::User { text: "old".into(), sent_at: None });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None });
         st.blocks.push(Block::Assistant { text: "old reply".into() });
         // New turn starts at block 2 (visual line 50)
         st.push_user_turn("new question".into());
@@ -3174,7 +3295,7 @@ mod tests {
     #[test]
     fn sticky_bottom_keeps_last_line_visible_when_input_grows() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "q".into(), sent_at: None });
+        st.blocks.push(Block::User { text: "q".into(), sent_at: None, node_id: None, branch: None });
         st.blocks.push(Block::Assistant { text: "a".into() });
         let starts = vec![0, 2];
 
@@ -3208,7 +3329,7 @@ mod tests {
     #[test]
     fn finished_anchor_turn_at_bottom_stays_pinned_when_viewport_shrinks() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "old".into(), sent_at: None });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None });
         st.push_user_turn("q".into());
         st.apply_agent_event(AgentEvent::TextDelta("ans".into()));
         st.apply_agent_event(AgentEvent::TurnFinished);
@@ -4214,13 +4335,13 @@ mod tests {
         assert!(ts[0] > 0 && ts[0] <= ts[1]);
 
         let blocks = hydrate_timeline(&tl);
-        assert!(matches!(&blocks[0], Block::User { text, sent_at: Some(t) } if text == "first" && *t == ts[0] / 1000));
-        assert!(matches!(&blocks[1], Block::User { text, sent_at: Some(t) } if text == "second" && *t == ts[1] / 1000));
+        assert!(matches!(&blocks[0], Block::User { text, sent_at: Some(t), .. } if text == "first" && *t == ts[0] / 1000));
+        assert!(matches!(&blocks[1], Block::User { text, sent_at: Some(t), .. } if text == "second" && *t == ts[1] / 1000));
 
         // Messages without a recorded (or with a zero) timestamp hydrate without a time.
         let blocks = hydrate_timeline(&[
             TimelineEntry::from(Message::user_text("a")),
-            TimelineEntry::Message { message: Message::user_text("b"), ts_unix_ms: Some(0) },
+            TimelineEntry::Message { message: Message::user_text("b"), ts_unix_ms: Some(0), node_id: None, branch: None },
         ]);
         assert!(blocks.iter().all(|b| matches!(b, Block::User { sent_at: None, .. })));
     }
