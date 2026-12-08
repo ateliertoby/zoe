@@ -128,6 +128,8 @@ struct SavedView {
     scroll_mode: ScrollMode,
     scroll_top: usize,
     selected_block: Option<usize>,
+    selected_code: Option<(usize, usize)>,
+    code_pan_x: HashMap<(usize, usize), usize>,
 }
 
 pub struct InlineRewind {
@@ -235,6 +237,8 @@ impl AppState {
             scroll_mode: self.scroll_mode,
             scroll_top: self.scroll_top,
             selected_block: self.selected_block,
+            selected_code: self.selected_code,
+            code_pan_x: self.code_pan_x.clone(),
         };
         self.clear_selection();
         if needs_preview {
@@ -279,6 +283,9 @@ impl AppState {
         self.scroll_mode = v.scroll_mode;
         self.scroll_top = v.scroll_top;
         self.selected_block = v.selected_block;
+        self.selected_code = v.selected_code;
+        self.code_pan_x = v.code_pan_x;
+        self.pending_reveal = None;
         self.scroll_pin = None;
         self.render_cache.clear();
     }

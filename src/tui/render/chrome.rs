@@ -175,7 +175,7 @@ pub(super) fn build_status_rows(
         return (vec![Line::from("")], None);
     }
 
-    let browse_badge = state.focus == FocusMode::Browse && !state.streaming;
+    let browse_badge = state.focus == FocusMode::Browse;
     let notice = state.active_status_notice().map(|n| {
         let is_err = n.contains("failed") || n.contains("error");
         let (prefix, color) = if is_err { ("✗", Color::Red) } else { ("✓", Color::Green) };
@@ -284,7 +284,10 @@ pub(super) fn build_status_rows(
     } else if state.rewind.is_none() {
         let hint_style = Style::default().fg(Color::DarkGray);
         let hints: &[&str] = match state.focus {
-            FocusMode::Input => &["Esc:browse", "Ctrl+R:rewind", "Ctrl+O:toggle", "/help"],
+            FocusMode::Input => &["Shift+Tab:browse", "Ctrl+R:rewind", "Ctrl+O:toggle", "/help"],
+            FocusMode::Browse if state.selected_code.is_some() => {
+                &["↑/↓:select", "←/→:pan", "w:wrap", "c:copy", "Esc:input"]
+            }
             FocusMode::Browse => &["↑/↓:select", "Enter:toggle", "End:bottom", "Esc:input"],
         };
         for &h in hints {
@@ -424,7 +427,11 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
             (
                 vec![
                     Span::styled(format!(" {frame} streaming"), Style::default().fg(Color::Cyan)),
-                    Span::styled(" · Esc cancel ", Style::default().fg(Color::DarkGray)),
+                    // In Browse mode Esc returns to the input instead.
+                    Span::styled(
+                        if focused { " · Esc cancel " } else { " · Ctrl+C cancel " },
+                        Style::default().fg(Color::DarkGray),
+                    ),
                     Span::styled("──", rule_style),
                 ],
                 vec![

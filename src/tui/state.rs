@@ -8,6 +8,7 @@ use crate::session::{
     BlobRef, BoundaryKind, ContentBlock, Message, Role, Session, TimelineEntry, read_blob,
 };
 use ratatui::layout::Rect;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -384,6 +385,29 @@ pub enum FocusMode {
     Browse,
 }
 
+/// Something Browse mode can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseTarget {
+    /// A whole block, by index in `AppState::blocks`.
+    Block(usize),
+    /// `(block_idx, code_idx)` of a wide code block in an `Assistant` block.
+    Code(usize, usize),
+}
+
+impl BrowseTarget {
+    pub fn block_idx(self) -> usize {
+        self.order().0
+    }
+
+    /// Sort key for visual order (no block is both a `Block` and a `Code` target).
+    fn order(self) -> (usize, usize) {
+        match self {
+            Self::Block(b) => (b, 0),
+            Self::Code(b, c) => (b, c),
+        }
+    }
+}
+
 /// Idle prompt-cache keepwarm status shown in the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeepwarmState {
@@ -629,9 +653,13 @@ pub struct RowCopyMeta {
     /// Inclusive display columns of a shell code block's `[run]` button, which prefills the
     /// input with `! <copy_payload>`.
     pub run_col_range: Option<(u16, u16)>,
-    /// Inclusive display columns of a wide code block's `[view]` button, which opens
-    /// `copy_payload` unwrapped in `Overlay::Code`.
+    /// Inclusive display columns of a wide code block's `[wide]` / `[wrap]` button, which
+    /// toggles between wrapping and unwrapped panning.
     pub view_col_range: Option<(u16, u16)>,
+    /// `(block_idx, code_idx)` of the fenced code block this row belongs to.
+    pub code_block_id: Option<(usize, usize)>,
+    /// Decorative columns at the right end of the row (a `▶` indicator) to strip when copying.
+    pub tail_cols: usize,
 }
 
 /// `/ps` overlay: running subprocesses, with an optional live log tail of the selection.
@@ -795,63 +823,6 @@ impl ShellModal {
     }
 }
 
-/// Unwrapped, pannable view of one code block (`[view]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodeModal {
-    pub title: String,
-    /// Display lines: tabs expanded, control chars dropped.
-    pub lines: Vec<String>,
-    /// Verbatim code, as copied by `c`.
-    pub raw: String,
-    pub scroll_y: usize,
-    /// First visible display column.
-    pub scroll_x: usize,
-    /// Visible rows / columns as of the most recent draw.
-    pub page_y: usize,
-    pub page_x: usize,
-}
-
-impl CodeModal {
-    pub fn new(title: impl Into<String>, raw: String) -> Self {
-        let lines = raw
-            .split('\n')
-            .map(|l| super::render::expand_tabs(l).replace(char::is_control, ""))
-            .collect();
-        Self {
-            title: title.into(),
-            lines,
-            raw,
-            scroll_y: 0,
-            scroll_x: 0,
-            page_y: 0,
-            page_x: 0,
-        }
-    }
-
-    pub fn scroll_y_by(&mut self, delta: isize) {
-        let max = self.lines.len().saturating_sub(self.page_y.max(1));
-        self.scroll_y = self.scroll_y.saturating_add_signed(delta).min(max);
-    }
-
-    pub fn scroll_x_by(&mut self, delta: isize) {
-        let max = self.max_line_width().saturating_sub(self.page_x.max(1));
-        self.scroll_x = self.scroll_x.saturating_add_signed(delta).min(max);
-    }
-
-    /// Display width of the longest line.
-    pub fn max_line_width(&self) -> usize {
-        self.lines.iter().map(|l| display_cols(l)).max().unwrap_or(0)
-    }
-
-    /// Record the viewport size and re-clamp.
-    pub fn sync_layout(&mut self, page_y: usize, page_x: usize) {
-        self.page_y = page_y;
-        self.page_x = page_x;
-        self.scroll_y_by(0);
-        self.scroll_x_by(0);
-    }
-}
-
 /// Display width of `line`, summed per grapheme (as the cell buffer lays it out).
 pub fn display_cols(line: &str) -> usize {
     line.graphemes(true).map(grapheme_display_width).sum()
@@ -884,7 +855,6 @@ pub enum Overlay {
     ModelPicker(ModelPickerModal),
     Procs(ProcsModal),
     Shell(ShellModal),
-    Code(CodeModal),
 }
 
 pub struct AppState {
@@ -922,7 +892,15 @@ pub struct AppState {
     pub input: String,
     pub cursor_byte: usize,
     pub focus: FocusMode,
+    /// Browse selection: at most one of `selected_block` and `selected_code` is set.
     pub selected_block: Option<usize>,
+    /// `(block_idx, code_idx)` of the selected code block.
+    pub selected_code: Option<(usize, usize)>,
+    /// Code blocks shown unwrapped, by `(block_idx, code_idx)`: first visible column. All
+    /// others are wrapped.
+    pub code_pan_x: HashMap<(usize, usize), usize>,
+    /// Scroll this into view on the next draw (once its rows are known).
+    pub pending_reveal: Option<BrowseTarget>,
 
     pub scroll_mode: ScrollMode,
     pub scroll_top: usize,
@@ -981,8 +959,6 @@ pub struct AppState {
     next_shell_job_id: u64,
     /// `Overlay::Shell` popup outer area from the most recent draw.
     pub shell_popup_rect: Option<Rect>,
-    /// `Overlay::Code` popup outer area from the most recent draw.
-    pub code_popup_rect: Option<Rect>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
     /// or while background subprocesses run (quarter circle, every second tick).
     pub title_spinner: usize,
@@ -1062,6 +1038,9 @@ impl AppState {
             cursor_byte: 0,
             focus: FocusMode::Input,
             selected_block: None,
+            selected_code: None,
+            code_pan_x: HashMap::new(),
+            pending_reveal: None,
             scroll_mode: initial_scroll,
             scroll_top: 0,
             last_total_lines: 0,
@@ -1094,7 +1073,6 @@ impl AppState {
             shell_jobs: Vec::new(),
             next_shell_job_id: 0,
             shell_popup_rect: None,
-            code_popup_rect: None,
             title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
@@ -1136,6 +1114,9 @@ impl AppState {
         self.deferred_owner = self.session_id.clone();
         self.deferred_parent_session_id = self.session_parent_id.clone();
         self.selected_block = None;
+        self.selected_code = None;
+        self.code_pan_x.clear();
+        self.pending_reveal = None;
         self.scroll_mode = ScrollMode::Bottom;
         self.scroll_pin = None;
         self.render_cache.clear();
@@ -1181,6 +1162,16 @@ impl AppState {
         self.blocks.splice(0..remove, insert);
         self.render_cache.splice_front(remove, added);
         self.selected_block = self.selected_block.and_then(map);
+        let map_code = |(b, c): (usize, usize)| map(b).map(|nb| (nb, c));
+        self.selected_code = self.selected_code.and_then(map_code);
+        self.code_pan_x = std::mem::take(&mut self.code_pan_x)
+            .into_iter()
+            .filter_map(|(id, x)| map_code(id).map(|id| (id, x)))
+            .collect();
+        self.pending_reveal = self.pending_reveal.and_then(|t| match t {
+            BrowseTarget::Block(b) => map(b).map(BrowseTarget::Block),
+            BrowseTarget::Code(b, c) => map(b).map(|nb| BrowseTarget::Code(nb, c)),
+        });
         if let ScrollMode::AnchorTurn { anchor_block } = &mut self.scroll_mode {
             *anchor_block = map(*anchor_block).unwrap_or(0);
         }
@@ -1365,8 +1356,51 @@ impl AppState {
     }
 
     pub fn toggle_selected(&mut self) -> bool {
-        self.selected_block
-            .is_some_and(|idx| self.toggle_block_at(idx))
+        match self.browse_target() {
+            Some(BrowseTarget::Block(idx)) => self.toggle_block_at(idx),
+            Some(BrowseTarget::Code(b, c)) => self.toggle_code_wide((b, c)),
+            None => false,
+        }
+    }
+
+    /// Switch a code block between wrapping and unwrapped panning, in place.
+    pub fn toggle_code_wide(&mut self, id: (usize, usize)) -> bool {
+        if self.code_pan_x.remove(&id).is_none() {
+            if self.render_cache.wide_code_source(id).is_none() {
+                return false;
+            }
+            self.code_pan_x.insert(id, 0);
+        }
+        self.pending_reveal = Some(BrowseTarget::Code(id.0, id.1));
+        true
+    }
+
+    /// Pan a code block by `delta` columns (clamped), unwrapping it first if needed. Returns
+    /// `false` if it is not on record as wide.
+    pub fn pan_code(&mut self, id: (usize, usize), delta: isize) -> bool {
+        let Some(max) = self.render_cache.max_code_pan(id) else {
+            return false;
+        };
+        let cur = self.code_pan_x.get(&id).copied();
+        // The stored offset can exceed `max` after the window grew.
+        let x = cur.unwrap_or(0).min(max).saturating_add_signed(delta).min(max);
+        self.code_pan_x.insert(id, x);
+        if cur.is_none() {
+            self.pending_reveal = Some(BrowseTarget::Code(id.0, id.1));
+        }
+        true
+    }
+
+    /// Code block a horizontal swipe at screen `row` pans: the one under the pointer, else the
+    /// Browse selection, else the first unwrapped one on screen.
+    pub fn swipe_code_target(&self, row: usize) -> Option<(usize, usize)> {
+        let is_wide = |id: &(usize, usize)| self.render_cache.wide_code_source(*id).is_some();
+        let hovered = self.visible_row_meta.get(row).and_then(|m| m.code_block_id);
+        let browsed = self.selected_code.filter(|_| self.focus == FocusMode::Browse);
+        hovered.filter(is_wide).or(browsed.filter(is_wide)).or_else(|| {
+            let mut visible = self.visible_row_meta.iter().filter_map(|m| m.code_block_id);
+            visible.find(|id| self.code_pan_x.contains_key(id))
+        })
     }
 
     /// The in-flight turn/command ended (finished, failed, or cancelled).
@@ -1558,14 +1592,6 @@ impl AppState {
     pub fn shell_click(&mut self, row: usize, col: u16) {
         let pos = ratatui::layout::Position::new(col, row.min(u16::MAX as usize) as u16);
         if self.shell_popup_rect.is_some_and(|r| !r.contains(pos)) {
-            self.overlay = Overlay::None;
-        }
-    }
-
-    /// Plain (non-drag) left click while `Overlay::Code` is open: outside the popup closes it.
-    pub fn code_click(&mut self, row: usize, col: u16) {
-        let pos = ratatui::layout::Position::new(col, row.min(u16::MAX as usize) as u16);
-        if self.code_popup_rect.is_some_and(|r| !r.contains(pos)) {
             self.overlay = Overlay::None;
         }
     }
@@ -1910,6 +1936,22 @@ impl AppState {
         }
     }
 
+    /// Scroll the least needed to show rows `row..row + count` (at least the first), clear of
+    /// the held prompt at the top. Returns the resulting `scroll_top`.
+    pub fn reveal_rows(&mut self, row: usize, count: usize) -> usize {
+        /// Max rows of the held prompt and its seam.
+        const HELD_ROWS: usize = 4;
+        let height = self.last_viewport_height;
+        let top = row.saturating_sub(HELD_ROWS.min(height / 2));
+        let max_scroll = self.last_total_lines.saturating_sub(height);
+        let next = self.scroll_top.max((row + count).saturating_sub(height)).min(top).min(max_scroll);
+        if next != self.scroll_top {
+            self.scroll_top = next;
+            self.scroll_mode = ScrollMode::Manual;
+        }
+        next
+    }
+
     pub fn jump_bottom(&mut self) {
         self.scroll_mode = ScrollMode::Bottom;
         self.scroll_top = self.last_total_lines.saturating_sub(self.last_viewport_height);
@@ -1927,36 +1969,60 @@ impl AppState {
         }
     }
 
-    pub fn select_next_collapsible(&mut self, backwards: bool) {
-        let indices: Vec<usize> = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.is_selectable())
-            .map(|(i, _)| i)
-            .collect();
-        if indices.is_empty() {
-            self.selected_block = None;
+    pub fn browse_target(&self) -> Option<BrowseTarget> {
+        match self.selected_code {
+            Some((b, c)) => Some(BrowseTarget::Code(b, c)),
+            None => self.selected_block.map(BrowseTarget::Block),
+        }
+    }
+
+    /// Everything Browse mode can select, in visual order.
+    pub fn browse_targets(&self) -> Vec<BrowseTarget> {
+        let mut out = Vec::new();
+        for (idx, b) in self.blocks.iter().enumerate() {
+            if b.is_selectable() {
+                out.push(BrowseTarget::Block(idx));
+            } else if matches!(b, Block::Assistant { .. }) {
+                let code = self.render_cache.wide_code_blocks(idx);
+                out.extend(code.map(|(c, _)| BrowseTarget::Code(idx, c)));
+            }
+        }
+        out
+    }
+
+    fn select_target(&mut self, target: Option<BrowseTarget>) {
+        (self.selected_block, self.selected_code) = match target {
+            Some(BrowseTarget::Block(idx)) => (Some(idx), None),
+            Some(BrowseTarget::Code(b, c)) => (None, Some((b, c))),
+            None => (None, None),
+        };
+        self.pending_reveal = target;
+    }
+
+    pub fn select_next_target(&mut self, backwards: bool) {
+        let targets = self.browse_targets();
+        let (first, last) = (targets.first(), targets.last());
+        // The current target may be gone (e.g. its code fits after a resize).
+        let next = match self.browse_target().map(BrowseTarget::order) {
+            None if backwards => last,
+            None => first,
+            Some(cur) if backwards => targets.iter().rfind(|t| t.order() < cur).or(first),
+            Some(cur) => targets.iter().find(|t| t.order() > cur).or(last),
+        };
+        self.select_target(next.copied());
+    }
+
+    /// Switch between typing and Browse mode, which starts at the latest target if nothing
+    /// (still) selectable is selected.
+    pub fn toggle_browse(&mut self) {
+        if self.focus == FocusMode::Browse {
+            self.focus = FocusMode::Input;
             return;
         }
-        let next = match self.selected_block {
-            None => {
-                if backwards {
-                    *indices.last().unwrap()
-                } else {
-                    indices[0]
-                }
-            }
-            Some(cur) => {
-                let pos = indices.iter().position(|&i| i == cur).unwrap_or(0);
-                if backwards {
-                    indices[pos.saturating_sub(1)]
-                } else {
-                    indices[(pos + 1).min(indices.len() - 1)]
-                }
-            }
-        };
-        self.selected_block = Some(next);
+        self.focus = FocusMode::Browse;
+        let targets = self.browse_targets();
+        let current = self.browse_target().filter(|t| targets.contains(t));
+        self.select_target(current.or(targets.last().copied()));
     }
 
     /// Any edit re-opens a dismissed slash palette and resets its highlight.
@@ -2328,7 +2394,10 @@ impl AppState {
             } else {
                 gutter
             };
-            let col_end = if row == end_row { c1 as usize } else { usize::MAX };
+            let mut col_end = if row == end_row { c1 as usize } else { usize::MAX };
+            if let Some(tail) = meta.map(|m| m.tail_cols).filter(|&t| t > 0) {
+                col_end = col_end.min(display_cols(line).saturating_sub(tail + 1));
+            }
 
             let next_is_soft = row < end_row
                 && self
@@ -3070,7 +3139,7 @@ mod tests {
         ));
 
         // Opens while running, by keyboard.
-        s.select_next_collapsible(false);
+        s.select_next_target(false);
         assert_eq!(s.selected_block, Some(0));
         assert!(s.toggle_selected());
         assert_eq!(s.visible_shell_job().map(|j| j.id), Some(id));
@@ -4068,9 +4137,9 @@ mod tests {
             "│ echo done".into(),
         ];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, ..RowCopyMeta::default() },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, ..RowCopyMeta::default() },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, ..RowCopyMeta::default() },
         ];
 
         // Full drag starting at col 0 across all 3 visual rows.
@@ -4095,8 +4164,8 @@ mod tests {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         st.visible_row_texts = vec!["hello".into(), "world".into()];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, ..RowCopyMeta::default() },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, ..RowCopyMeta::default() },
         ];
         st.selection_anchor = Some((0, 0));
         st.selection_head = Some((1, 4));

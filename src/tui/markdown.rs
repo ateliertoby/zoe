@@ -6,9 +6,10 @@
 //! streaming chunks (unclosed fences or inline delimiters fall back cleanly to literal text).
 
 use super::math;
-use super::state::{RowCopyMeta, WrapJoin};
+use super::state::{RowCopyMeta, WrapJoin, display_cols, viewport_cols};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MATH_COLOR: Color = Color::LightCyan;
@@ -39,7 +40,30 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 /// Render Markdown text into wrapped lines with per-row copy metadata.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> {
+    let pan_x = HashMap::new();
+    render_markdown_with_code_pan(text, width, CodeView { block_idx: 0, pan_x: &pan_x, selected: None })
+}
+
+/// How the fenced code blocks of one conversation block are shown. Code blocks are identified
+/// by `(block_idx, code_idx)`, `code_idx` counting the fences within the block.
+#[derive(Clone, Copy)]
+pub struct CodeView<'a> {
+    pub block_idx: usize,
+    /// First visible column of each code block shown unwrapped; the others are wrapped.
+    pub pan_x: &'a HashMap<(usize, usize), usize>,
+    /// Code block selected in Browse mode.
+    pub selected: Option<(usize, usize)>,
+}
+
+/// [`render_markdown_with_meta`] with some code blocks unwrapped and panned.
+pub fn render_markdown_with_code_pan(
+    text: &str,
+    width: usize,
+    code: CodeView<'_>,
+) -> Vec<MarkdownLine> {
+    let mut code_idx = 0usize;
     let width = width.max(1);
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<MarkdownLine> = Vec::new();
@@ -67,7 +91,11 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                 code_lines.push(raw_lines[i]);
                 i += 1;
             }
-            render_code_block(&code_lines, lang, width, &mut out);
+            let id = (code.block_idx, code_idx);
+            code_idx += 1;
+            let pan_x = code.pan_x.get(&id).copied();
+            let selected = code.selected == Some(id);
+            render_code_block(&code_lines, lang, width, id, pan_x, selected, &mut out);
             continue;
         }
 
@@ -135,7 +163,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
-                        view_col_range: None,
+                        ..RowCopyMeta::default()
                     },
                 });
             }
@@ -161,7 +189,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
-                        view_col_range: None,
+                        ..RowCopyMeta::default()
                     },
                 });
             }
@@ -204,7 +232,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
-                        view_col_range: None,
+                        ..RowCopyMeta::default()
                     },
                 });
             }
@@ -223,7 +251,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                     copy_payload: None,
                     skip_copy: false,
                     run_col_range: None,
-                    view_col_range: None,
+                    ..RowCopyMeta::default()
                 },
             });
         }
@@ -266,6 +294,9 @@ fn render_code_block(
     code_lines: &[&str],
     lang: &str,
     width: usize,
+    id: (usize, usize),
+    pan_x: Option<usize>,
+    selected: bool,
     out: &mut Vec<MarkdownLine>,
 ) {
     let border = Style::default().fg(Color::DarkGray);
@@ -277,6 +308,12 @@ fn render_code_block(
 
     let inner_w = width.saturating_sub(2).max(1);
     let any_overflow = code_lines.iter().any(|l| l.width() > inner_w);
+    // Unwrapped display lines and the clamped pan offset.
+    let panned = pan_x.map(|x| {
+        let lines: Vec<String> = code_lines.iter().map(|l| pan_line(l)).collect();
+        let widest = lines.iter().map(|l| display_cols(l)).max().unwrap_or(0);
+        (lines, x.min(widest.saturating_sub(pan_body_width(width))))
+    });
 
     if !lang.is_empty() || raw_payload.is_some() {
         let mut hdr = vec![Span::styled("┌─ ", border)];
@@ -307,9 +344,24 @@ fn render_code_block(
             if is_shell_lang(lang) {
                 run_col_range = push_button("[run]", Color::Green);
             }
-            if any_overflow {
-                view_col_range = push_button("[view]", Color::Cyan);
+            if let Some((_, x)) = &panned {
+                view_col_range = push_button("[wrap]", Color::Cyan);
+                if any_overflow || *x > 0 {
+                    hdr.push(Span::styled(
+                        format!("  col {}", x + 1),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            } else if any_overflow {
+                view_col_range = push_button("[wide]", Color::Cyan);
             }
+        }
+        if selected {
+            let highlight = Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            hdr.iter_mut().for_each(|s| s.style = highlight);
         }
         out.push(MarkdownLine {
             line: Line::from(hdr),
@@ -320,11 +372,41 @@ fn render_code_block(
                 skip_copy: false,
                 run_col_range,
                 view_col_range,
+                code_block_id: Some(id),
+                ..RowCopyMeta::default()
             },
         });
     }
 
     let code_style = Style::default().fg(Color::Gray);
+    if let Some((lines, x)) = panned {
+        let body_w = pan_body_width(width);
+        for line in &lines {
+            let line_w = display_cols(line);
+            // The indicators sit in the gutter and the reserved last column, never over code.
+            let left = if x > 0 && line_w > 0 { "◀" } else { " " };
+            let mut spans = vec![
+                Span::styled("│", border),
+                Span::styled(left, border),
+                Span::styled(viewport_cols(line, x, body_w), code_style),
+            ];
+            let clipped = line_w > x + body_w;
+            if clipped {
+                spans.push(Span::styled("▶", border));
+            }
+            out.push(MarkdownLine {
+                line: Line::from(spans),
+                meta: RowCopyMeta {
+                    gutter_cols: 2,
+                    tail_cols: usize::from(clipped),
+                    code_block_id: Some(id),
+                    ..RowCopyMeta::default()
+                },
+            });
+        }
+        return;
+    }
+
     let is_text = lang.is_empty()
         || lang.eq_ignore_ascii_case("text")
         || lang.eq_ignore_ascii_case("txt");
@@ -353,11 +435,28 @@ fn render_code_block(
                 meta: RowCopyMeta {
                     gutter_cols,
                     wrap_join,
+                    code_block_id: Some(id),
                     ..RowCopyMeta::default()
                 },
             });
         }
     }
+}
+
+/// Code columns visible per unwrapped row: all but the `│◀` gutter and the `▶` column.
+fn pan_body_width(width: usize) -> usize {
+    width.saturating_sub(3).max(1)
+}
+
+/// Display form of an unwrapped code line: tabs expanded, control chars dropped.
+fn pan_line(line: &str) -> String {
+    super::render::expand_tabs(line).replace(char::is_control, "")
+}
+
+/// Largest useful pan offset of `code` rendered unwrapped at `width`.
+pub fn max_code_pan(code: &str, width: usize) -> usize {
+    let widest = code.split('\n').map(|l| display_cols(&pan_line(l))).max().unwrap_or(0);
+    widest.saturating_sub(pan_body_width(width))
 }
 
 /// Length in chars of a code line's leading indentation and tree guides (`│   ├── `).
@@ -1656,9 +1755,9 @@ let x = 1;
     fn code_block_emits_copy_payload_gutter_and_soft_wrap_meta() {
         let md = "```\nxxxxxxxxxxx.json\necho ok\n```";
         let lines = render_markdown_with_meta(md, 15);
-        // Header row has `[copy]`, `[view]` (the first line overflows) and the exact raw payload without borders or wrap breaks.
+        // Header row has `[copy]`, `[wide]` (the first line overflows) and the exact raw payload without borders or wrap breaks.
         let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(hdr, "┌─ [copy]  [view]");
+        assert_eq!(hdr, "┌─ [copy]  [wide]");
         assert_eq!(
             lines[0].meta.copy_payload.as_deref(),
             Some("xxxxxxxxxxx.json\necho ok")
@@ -1949,7 +2048,7 @@ let x = 1;
         assert_eq!(
             trimmed[..6],
             [
-                "┌─ text  [copy]  [view]",
+                "┌─ text  [copy]  [wide]",
                 "│ example.com/",
                 "│ ├── content/",
                 "│ │   ├── work/  # alpha.md,",
@@ -1969,7 +2068,7 @@ let x = 1;
             let inner = width.saturating_sub(2).max(1);
             let overflow = TREE.lines().any(|l| l.width() > inner);
             assert_eq!(lines[0].meta.view_col_range.is_some(), overflow, "@{width}");
-            assert_eq!(rendered[0].contains("[view]"), overflow, "@{width}");
+            assert_eq!(rendered[0].contains("[wide]"), overflow, "@{width}");
             assert!(lines[1..].iter().all(|l| l.meta.view_col_range.is_none()));
             if width >= 4 {
                 assert!(rendered[1..].iter().all(|r| r.trim_end().width() <= width), "@{width} {rendered:#?}");
@@ -1986,11 +2085,11 @@ let x = 1;
     }
 
     #[test]
-    fn view_button_follows_run_and_only_text_blocks_compact_gaps() {
+    fn wide_button_follows_run_and_only_text_blocks_compact_gaps() {
         let long = "cargo run      # comment padded out";
         let lines = render_markdown_with_meta(&format!("```bash\n{long}\n```"), 24);
         let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(hdr, "┌─ bash  [copy]  [run]  [view]");
+        assert_eq!(hdr, "┌─ bash  [copy]  [run]  [wide]");
         assert_eq!(lines[0].meta.run_col_range, Some((17, 21)));
         assert_eq!(lines[0].meta.view_col_range, Some((24, 29)));
         assert_eq!(rejoin_code(&lines[1..]), long);
@@ -1998,6 +2097,39 @@ let x = 1;
         assert_eq!(compact_comment_gap("a/     # x   # y").as_deref(), Some("a/  # x   # y"));
         assert_eq!(compact_comment_gap("a/  # x"), None);
         assert_eq!(compact_comment_gap("│       # whole-line comment"), None);
+    }
+
+    #[test]
+    fn unwrapped_code_pans_cjk_on_exact_columns() {
+        // 1 + 2 * 30 columns: wide chars straddle an edge at every other offset.
+        let md = format!("```text\na{}\n\n{}\n```", "中".repeat(30), "0123456789".repeat(6));
+        let render = |width: usize, x: usize| {
+            let pan_x = HashMap::from([((0, 0), x)]);
+            let code = CodeView { block_idx: 0, pan_x: &pan_x, selected: None };
+            render_markdown_with_code_pan(&md, width, code)
+        };
+        let max = 61 - 17;
+        for x in 0..=max + 5 {
+            let lines = render(20, x);
+            let x = x.min(max);
+            let rows = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
+            assert_eq!(rows.len(), 4);
+            assert!(rows[0].ends_with(&format!("[wrap]  col {}", x + 1)), "{}", rows[0]);
+            assert!(rows[1..].iter().all(|r| r.width() <= 20), "{rows:#?}");
+            let arrow = |on: bool, s| if on { s } else { "" };
+            assert_eq!(rows[1].starts_with("│◀"), x > 0);
+            assert_eq!(rows[1].ends_with('▶'), x < max);
+            assert_eq!(rows[2].trim_end(), "│", "blank lines get no indicator");
+            let digits = &"0123456789".repeat(6)[x..(x + 17).min(60)];
+            let left = if x > 0 { "◀" } else { " " };
+            assert_eq!(rows[3], format!("│{left}{digits}{}", arrow(60 > x + 17, "▶")));
+            for l in &lines {
+                assert_eq!(l.meta.code_block_id, Some((0, 0)));
+            }
+        }
+        for width in 1..8 {
+            render(width, 3);
+        }
     }
 
     #[test]

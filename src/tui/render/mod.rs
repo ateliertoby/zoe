@@ -11,7 +11,7 @@ use super::state::{AppState, Overlay, RowCopyMeta, WrapJoin, compute_input_layou
 use chrome::{build_header_rows, build_rewind_bar, build_status_rows, draw_bar, draw_input};
 use conversation::draw_conversation;
 use overlays::{
-    draw_code_overlay, draw_model_picker_overlay, draw_procs_overlay, draw_rewind_overlay, draw_rewind_pane,
+    draw_model_picker_overlay, draw_procs_overlay, draw_rewind_overlay, draw_rewind_pane,
     draw_shell_overlay, draw_slash_menu,
 };
 use ratatui::Frame;
@@ -109,7 +109,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.procs_list_rect = None;
     state.procs_popup_rect = None;
     state.shell_popup_rect = None;
-    state.code_popup_rect = None;
     match &state.overlay {
         Overlay::None => {}
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
@@ -123,20 +122,13 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
             draw_shell_overlay(frame, area, state, &mut m);
             state.overlay = Overlay::Shell(m);
         }
-        Overlay::Code(_) => {
-            // Taken out rather than cloned: the code can be large.
-            if let Overlay::Code(mut m) = std::mem::replace(&mut state.overlay, Overlay::None) {
-                draw_code_overlay(frame, area, state, &mut m);
-                state.overlay = Overlay::Code(m);
-            }
-        }
     }
 
     // Highlight the active mouse drag selection across the full screen (header, output, status,
-    // prompt) — after overlays, so a drag inside `/ps` or a shell / code panel is visible on top of the popup.
+    // prompt) — after overlays, so a drag inside `/ps` or a shell panel is visible on top of the popup.
     if matches!(
         state.overlay,
-        Overlay::None | Overlay::Procs(_) | Overlay::Shell(_) | Overlay::Code(_)
+        Overlay::None | Overlay::Procs(_) | Overlay::Shell(_)
     ) && let Some(((r0, c0), (r1, c1))) = state.selection_bounds()
     {
         let buf = frame.buffer_mut();
@@ -729,73 +721,6 @@ mod tests {
             assert_eq!(on_screen, "[run]");
             let text = &st.visible_row_texts[row];
             assert_eq!(c0 as usize, text[..text.find("[run]").unwrap()].width());
-        }
-    }
-
-    #[test]
-    fn code_overlay_pans_cjk_and_drag_copies() {
-        use crate::tui::state::CodeModal;
-        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
-        st.push_notice("N".repeat(3_000), false);
-        // 1 + 2 * 60 columns: wide chars straddle the edge at every even offset.
-        let wide = format!("a{}", "中".repeat(60));
-        let raw = format!("{wide}\n\tshort\n{}END", "0123456789".repeat(12));
-        st.overlay = Overlay::Code(CodeModal::new("text", raw.clone()));
-        let buf = draw_once(&mut st, 60, 20);
-        let popup = st.code_popup_rect.expect("popup rect");
-        let (x, top) = (popup.x + 2, popup.y + 1);
-        let right = popup.x + popup.width - 2;
-        let row = |buf: &ratatui::buffer::Buffer, y: u16| screen_row(buf, y);
-        assert!(row(&buf, popup.y).contains(" text "));
-        assert_eq!(buf[(x, top)].symbol(), "a");
-        assert_eq!(buf[(x + 1, top)].symbol(), "中");
-        assert_eq!(buf[(x + 8, top + 1)].symbol(), "s");
-        assert_eq!((buf[(right, top)].symbol(), buf[(right, top)].fg), ("▶", Color::DarkGray));
-        assert_eq!(buf[(right, top + 1)].symbol(), " ");
-        assert_eq!(buf[(x - 1, top)].symbol(), " ");
-        let footer = row(&buf, popup.y + popup.height - 2);
-        assert!(footer.contains("line 1/3 · col 1"), "{footer}");
-        assert!(footer.contains("←/→:pan"), "{footer}");
-
-        fn modal(st: &mut AppState) -> &mut CodeModal {
-            let Overlay::Code(m) = &mut st.overlay else { panic!() };
-            m
-        }
-        // Column 2 is the second half of the first wide char: padded, never drawn halfway.
-        modal(&mut st).scroll_x_by(2);
-        let buf = draw_once(&mut st, 60, 20);
-        assert_eq!(buf[(x, top)].symbol(), " ");
-        assert_eq!(buf[(x + 1, top)].symbol(), "中");
-        assert_eq!((buf[(x - 1, top)].symbol(), buf[(x - 1, top)].fg), ("◀", Color::DarkGray));
-        assert_eq!(buf[(x, top + 2)].symbol(), "2");
-
-        // Drag-copy yields code only: no borders, indicators or text beside the popup.
-        st.selection_anchor = Some((top as usize + 1, 0));
-        st.selection_head = Some((top as usize + 2, 59));
-        let width = modal(&mut st).page_x;
-        let digits = &raw.lines().nth(2).unwrap()[2..2 + width];
-        assert_eq!(st.extract_selected_text().unwrap(), format!("      short\n{digits}"));
-        let buf = draw_once(&mut st, 60, 20);
-        assert!(buf[(x, top + 2)].modifier.contains(Modifier::REVERSED));
-        st.clear_selection();
-
-        modal(&mut st).scroll_x_by(isize::MAX);
-        let buf = draw_once(&mut st, 60, 20);
-        assert!(row(&buf, top + 2).contains("END"), "{}", row(&buf, top + 2));
-        assert_eq!(buf[(right, top + 2)].symbol(), " ");
-        let max = modal(&mut st).scroll_x;
-        assert_eq!(max, 123 - width);
-
-        // Every offset lines up with the source columns, and no size panics.
-        for off in 0..=max {
-            modal(&mut st).scroll_x = off;
-            let buf = draw_once(&mut st, 60, 20);
-            let digit = char::from(b'0' + (off % 10) as u8).to_string();
-            assert_eq!(buf[(x, top + 2)].symbol(), digit);
-            assert_ne!(buf[(x + width as u16 - 1, top)].symbol(), "中");
-        }
-        for (w, h) in [(1, 1), (5, 3), (12, 9), (30, 10)] {
-            draw_once(&mut st, w, h);
         }
     }
 

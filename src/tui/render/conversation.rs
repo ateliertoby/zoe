@@ -3,13 +3,17 @@
 use super::{
     INDENT, LEFT, RIGHT, STUB_LEN, expand_tabs, margin_span, truncate_with_ellipsis, wrap_prose,
 };
-use crate::tui::state::{AppState, Block, BranchBadge, FocusMode, RowCopyMeta, WrapJoin};
+use crate::tui::markdown::CodeView;
+use crate::tui::state::{
+    AppState, Block, BranchBadge, BrowseTarget, FocusMode, RowCopyMeta, WrapJoin,
+};
 use crate::tui::{markdown, tool_view};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as RBlock, Borders, Paragraph};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use unicode_width::UnicodeWidthStr;
 
 /// Rendered visual line of one block, cached across frames.
@@ -30,6 +34,8 @@ struct BlockCacheKey {
     flags: u8,
     lens: [usize; 5],
     aux: Option<usize>,
+    /// Pan and selection state of an `Assistant` block's code blocks.
+    code_sig: u64,
 }
 
 struct CachedBlock {
@@ -68,6 +74,60 @@ impl ConversationCache {
         self.entries
             .splice(0..remove, std::iter::repeat_with(|| None).take(added));
     }
+
+    /// Code blocks of block `idx` that are unwrapped or too wide to show unwrapped, in order,
+    /// as of the most recent draw: `code_idx` and header metadata.
+    pub fn wide_code_blocks(&self, idx: usize) -> impl Iterator<Item = (usize, &RowCopyMeta)> {
+        let lines = self.entries.get(idx).and_then(Option::as_ref).map_or(&[][..], |c| &c.lines);
+        lines.iter().filter_map(|l| {
+            let (_, code_idx) = l.meta.code_block_id?;
+            l.meta.view_col_range.map(|_| (code_idx, &l.meta))
+        })
+    }
+
+    /// Verbatim source of a code block listed by [`Self::wide_code_blocks`].
+    pub fn wide_code_source(&self, (idx, code_idx): (usize, usize)) -> Option<&str> {
+        self.wide_code_blocks(idx).find(|&(c, _)| c == code_idx)?.1.copy_payload.as_deref()
+    }
+
+    /// Largest useful pan offset of a code block listed by [`Self::wide_code_blocks`].
+    pub fn max_code_pan(&self, id: (usize, usize)) -> Option<usize> {
+        let code = self.wide_code_source(id)?;
+        Some(markdown::max_code_pan(code, output_width(self.width)))
+    }
+
+    /// `(first row, row count)` of `target` within its block: a block's header, or a whole
+    /// code block.
+    fn target_rows(&self, target: BrowseTarget) -> Option<(usize, usize)> {
+        let BrowseTarget::Code(idx, code_idx) = target else {
+            return Some((0, 1));
+        };
+        let lines = &self.entries.get(idx)?.as_ref()?.lines;
+        let is_row = |l: &CachedLine| l.meta.code_block_id.is_some_and(|(_, c)| c == code_idx);
+        let first = lines.iter().position(is_row)?;
+        Some((first, lines[first..].iter().take_while(|l| is_row(l)).count()))
+    }
+}
+
+/// Width of output blocks in a conversation pane `width` columns wide.
+fn output_width(width: usize) -> usize {
+    width.saturating_sub(LEFT + INDENT + RIGHT).max(10)
+}
+
+/// Fingerprint of everything in `code` that affects its block. Includes the block index, which
+/// the rendered rows carry in `RowCopyMeta::code_block_id`.
+fn code_sig(code: CodeView<'_>) -> u64 {
+    let hash = |v: (usize, usize)| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+    let idx = code.block_idx;
+    let selected = code.selected.filter(|&(b, _)| b == idx).map_or(0, |(_, c)| c + 1);
+    code.pan_x
+        .iter()
+        .filter(|&(&(b, _), _)| b == idx)
+        .fold(hash((idx, selected)), |sig, (&(_, c), &x)| sig.wrapping_add(hash((c, x))))
 }
 
 fn len_of(s: &Option<String>) -> usize {
@@ -82,6 +142,7 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize, has_reply: bool) -> Bl
         flags: 0,
         lens: [0; 5],
         aux: None,
+        code_sig: 0,
     };
     match blk {
         Block::User { text, sent_at, node_id, branch } => {
@@ -179,7 +240,7 @@ fn deco_line(line: Line<'static>) -> CachedLine {
     }
 }
 
-/// Move a row's `[run]` / `[view]` hit ranges right along with its text.
+/// Move a row's `[run]` / `[wide]` hit ranges right along with its text.
 fn shift_col_ranges(meta: &mut RowCopyMeta, cols: u16) {
     for (c0, c1) in [&mut meta.run_col_range, &mut meta.view_col_range].into_iter().flatten() {
         *c0 += cols;
@@ -303,9 +364,10 @@ fn render_block(
     width: usize,
     turn: usize,
     has_reply: bool,
+    code: CodeView<'_>,
     key: BlockCacheKey,
 ) -> CachedBlock {
-    let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
+    let out_width = output_width(width);
     let mut lines: Vec<CachedLine> = Vec::new();
     let mut margin = LEFT + INDENT;
     let mut badge = None;
@@ -441,7 +503,7 @@ fn render_block(
             }
         }
         Block::Assistant { text } => {
-            for ml in markdown::render_markdown_with_meta(text, out_width) {
+            for ml in markdown::render_markdown_with_code_pan(text, out_width, code) {
                 lines.push(CachedLine {
                     line: ml.line,
                     clickable: false,
@@ -706,10 +768,11 @@ fn held_prompt_seam(hidden: usize, width: usize) -> CachedLine {
 
 pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let width = (area.width as usize).max(10);
-    let out_width = width.saturating_sub(LEFT + INDENT + RIGHT).max(10);
+    let out_width = output_width(width);
     let browse = state.focus == FocusMode::Browse;
     let selected = state.selected_block;
     let rewind_block = state.rewind_block();
+    let selected_code = state.selected_code.filter(|_| browse && state.rewind.is_none());
 
     // Turns still deferred (not hydrated) precede the window, so numbering stays absolute.
     let turn_offset = state.turn_offset();
@@ -734,12 +797,16 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
             None => browse && selected == Some(idx),
         };
         let has_reply = idx + 1 < state.blocks.len();
-        let key = block_key(blk, is_selected, turn, has_reply);
+        let code = CodeView { block_idx: idx, pan_x: &state.code_pan_x, selected: selected_code };
+        let mut key = block_key(blk, is_selected, turn, has_reply);
+        if matches!(blk, Block::Assistant { .. }) {
+            key.code_sig = code_sig(code);
+        }
         let entry = &mut cache.entries[idx];
         match entry {
             Some(c) if c.key == key => cache.hits += 1,
             _ => {
-                *entry = Some(render_block(blk, is_selected, width, turn, has_reply, key));
+                *entry = Some(render_block(blk, is_selected, width, turn, has_reply, code, key));
                 cache.misses += 1;
             }
         }
@@ -777,7 +844,15 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
     // 2. Resolve the viewport. A held prompt overlays the top rows, so the body below it
     //    starts at `scroll_top + held_height` and still ends at `total_lines` at the bottom.
     let viewport_height = area.height as usize;
-    let scroll_top = state.resolve_scroll(total_lines, viewport_height, &block_start_lines);
+    let mut scroll_top = state.resolve_scroll(total_lines, viewport_height, &block_start_lines);
+    if let Some(target) = state.pending_reveal.take() {
+        let idx = target.block_idx();
+        if let (Some(start), Some(gap), Some((first, count))) =
+            (block_start_lines.get(idx), gaps.get(idx), state.render_cache.target_rows(target))
+        {
+            scroll_top = state.reveal_rows(start + gap + first, count);
+        }
+    }
     let held = compute_held_prompt(
         state,
         &block_start_lines,
@@ -901,7 +976,9 @@ mod tests {
             [(0, false, Color::Green), (0, true, Color::Green), (1, false, Color::Red)]
         {
             let blk = &st.blocks[idx];
-            let cb = render_block(blk, selected, 80, 0, true, block_key(blk, selected, 0, true));
+            let code = CodeView { block_idx: idx, pan_x: &st.code_pan_x, selected: None };
+            let key = block_key(blk, selected, 0, true);
+            let cb = render_block(blk, selected, 80, 0, true, code, key);
             assert_eq!(cb.lines.len(), 1);
             assert!(cb.lines[0].clickable);
             let spans = &cb.lines[0].line.spans; // margin, arrow, command, gap, status

@@ -1,10 +1,9 @@
-//! Floating overlays: slash palette, rewind, model picker, `/ps`, shell and code panels.
+//! Floating overlays: slash palette, rewind, model picker, `/ps` and shell panels.
 
 use super::{expand_tabs, truncate_with_ellipsis, wrap_text};
 use crate::tui::rewind::RewindPane;
 use crate::tui::state::{
-    AppState, CodeModal, ModelPickerModal, ProcsModal, RowCopyMeta, ShellModal, SlashMenu, WrapJoin,
-    display_cols, viewport_cols,
+    AppState, ModelPickerModal, ProcsModal, RowCopyMeta, ShellModal, SlashMenu, WrapJoin,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -601,75 +600,6 @@ pub(super) fn draw_shell_overlay(frame: &mut Frame, area: Rect, state: &mut AppS
             meta.gutter_cols = gutter;
         } else {
             meta.skip_copy = true;
-        }
-    }
-}
-
-/// Unwrapped code block panned by `m.scroll_x` / `m.scroll_y`.
-pub(super) fn draw_code_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &mut CodeModal) {
-    let popup = centered_rect(94, 82, area);
-    frame.render_widget(Clear, popup);
-    state.code_popup_rect = Some(popup);
-
-    let muted = Style::default().fg(Color::DarkGray);
-    let outer = RBlock::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" {} ", m.title));
-    let inner = outer.inner(popup);
-    frame.render_widget(outer, popup);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-    // One column on each side is reserved for the `◀` / `▶` indicators.
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
-        .split(rows[0]);
-    let (left, body, right) = (cols[0], cols[1], cols[2]);
-    let footer = Rect { x: body.x, width: body.width, ..rows[1] };
-
-    m.sync_layout(body.height as usize, body.width as usize);
-    let end_x = m.scroll_x + m.page_x;
-    let mut visible: Vec<String> = Vec::with_capacity(m.page_y);
-    let (mut lefts, mut rights) = (Vec::new(), Vec::new());
-    for line in m.lines.iter().skip(m.scroll_y).take(m.page_y) {
-        let width = display_cols(line);
-        visible.push(viewport_cols(line, m.scroll_x, m.page_x));
-        lefts.push(Line::styled(if m.scroll_x > 0 && width > 0 { "◀" } else { "" }, muted));
-        rights.push(Line::styled(if width > end_x { "▶" } else { "" }, muted));
-    }
-    frame.render_widget(Paragraph::new(lefts), left);
-    frame.render_widget(Paragraph::new(rights), right);
-    let code_style = Style::default().fg(Color::Gray);
-    let lines: Vec<Line<'_>> =
-        visible.iter().map(|l| Line::styled(l.as_str(), code_style)).collect();
-    frame.render_widget(Paragraph::new(lines), body);
-    let hint = format!(
-        "line {}/{} · col {}  ←/→:pan  ↑/↓:scroll  c:copy  Esc:close",
-        m.scroll_y + 1,
-        m.lines.len(),
-        m.scroll_x + 1,
-    );
-    frame.render_widget(Paragraph::new(Span::styled(hint, muted)), footer);
-
-    // Drag-copy yields the visible code only: no borders, indicators or text beside the popup.
-    capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
-    let gutter = (body.x - area.x) as usize;
-    for y in popup.y..popup.y + popup.height {
-        let row = (y - area.y) as usize;
-        let (Some(text), Some(meta)) =
-            (state.visible_row_texts.get_mut(row), state.visible_row_meta.get_mut(row))
-        else {
-            break;
-        };
-        match y.checked_sub(body.y).and_then(|i| visible.get(i as usize)) {
-            Some(line) => {
-                *text = format!("{}{line}", " ".repeat(gutter));
-                meta.gutter_cols = gutter;
-            }
-            None => meta.skip_copy = true,
         }
     }
 }

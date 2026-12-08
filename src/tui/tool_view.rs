@@ -633,7 +633,7 @@ fn wrap_and_cap(
                 copy_payload: None,
                 skip_copy: false,
                 run_col_range: None,
-                view_col_range: None,
+                ..RowCopyMeta::default()
             },
         });
     }
@@ -654,7 +654,7 @@ fn wrap_and_cap(
                 copy_payload: None,
                 skip_copy: false,
                 run_col_range: None,
-                view_col_range: None,
+                ..RowCopyMeta::default()
             },
         });
     }

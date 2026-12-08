@@ -12,7 +12,19 @@ pub enum Copied {
     Osc52,
 }
 
+// Last text copied on this thread; tests must not touch the real clipboard.
+#[cfg(test)]
+thread_local! {
+    pub static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn copy(text: &str, out: &mut impl Write) -> Copied {
+    #[cfg(test)]
+    TEST_CLIPBOARD.set(Some(text.to_string()));
+    if cfg!(test) {
+        return Copied::Local;
+    }
+
     let is_remote =
         std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some();
 
