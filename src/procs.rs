@@ -16,6 +16,10 @@ use std::sync::Mutex;
 /// Max display width of [`SubprocessInfo::label`].
 const LABEL_MAX_CHARS: usize = 72;
 
+/// How long [`terminate_process`] waits between `SIGTERM` and `SIGKILL`.
+#[cfg(unix)]
+const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// One meaningful running descendant of the observed root process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubprocessInfo {
@@ -98,10 +102,19 @@ fn run_ps() -> Option<String> {
     run_ps_with_pid().map(|(raw, _)| raw)
 }
 
+/// Trusted absolute path of `ps`: a sandbox-writable `PATH` entry must never decide what the
+/// unsandboxed parent executes.
+fn ps_binary() -> &'static str {
+    ["/bin/ps", "/usr/bin/ps"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("/bin/ps")
+}
+
 /// Run `ps`, returning its output and its own PID (so callers can drop the `ps` row itself).
 fn run_ps_with_pid() -> Option<(String, u32)> {
     // `-A` (= BSD `-ax`) and `-ww` (no width truncation) behave the same on macOS and procps.
-    let child = std::process::Command::new("ps")
+    let child = std::process::Command::new(ps_binary())
         .args(["-A", "-ww", "-o", PS_FORMAT])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -611,8 +624,9 @@ pub fn read_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Vec<Str
         .collect()
 }
 
-/// Send `SIGTERM` to `pid`, but only if it is still a descendant of this process (guards against
-/// a PID that exited and was recycled by an unrelated program).
+/// Send `SIGTERM` to `pid` and all of its descendants, then `SIGKILL` to those still running
+/// [`TERMINATE_GRACE`] later (blocks until they exit or that elapses), but only if `pid` is still a descendant of
+/// this process (guards against a PID that exited and was recycled by an unrelated program).
 pub fn terminate_process(pid: u32) -> io::Result<()> {
     let me = std::process::id();
     if pid == me || pid == 0 {
@@ -627,17 +641,581 @@ pub fn terminate_process(pid: u32) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        let pid = i32::try_from(pid)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID out of range"))?;
-        // SAFETY: plain syscall on a PID verified above to be our own descendant.
-        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-            return Err(io::Error::last_os_error());
+        let mut tracked = descendant_pids(&raw, pid);
+        tracked.remove(&me);
+        tracked.remove(&pid);
+        let res = signal_pid(pid, libc::SIGTERM);
+        for &child in &tracked {
+            // Best-effort: it may already have exited along with its parent.
+            let _ = signal_pid(child, libc::SIGTERM);
         }
-        Ok(())
+        tracked.insert(pid);
+        let deadline = std::time::Instant::now() + TERMINATE_GRACE;
+        loop {
+            // Without a fresh table, a tracked PID may have been recycled: do not signal it.
+            let Some(raw) = run_ps() else { return res };
+            let running: HashSet<u32> = parse_rows(&raw).iter().map(|r| r.pid).collect();
+            tracked.retain(|p| running.contains(p));
+            if tracked.is_empty() {
+                return res;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        for &survivor in &tracked {
+            let _ = signal_pid(survivor, libc::SIGKILL);
+        }
+        res
     }
     #[cfg(not(unix))]
     {
         Err(io::Error::new(io::ErrorKind::Unsupported, "terminate is only supported on unix"))
+    }
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, sig: libc::c_int) -> io::Result<()> {
+    // `kill(0)` and negative PIDs address whole groups.
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PID out of range"))?;
+    // SAFETY: plain syscall on a validated single PID.
+    if unsafe { libc::kill(pid, sig) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Signal every member of process group `pgid`; refuses zoe's own group and special values.
+#[cfg(unix)]
+fn signal_pgid(pgid: u32, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: getpgrp has no preconditions and cannot fail.
+    let own = unsafe { libc::getpgrp() };
+    // Out-of-range values must not wrap: `kill(-(-1))` would hit init, `kill(-1)` everything.
+    let pgid = libc::pid_t::try_from(pgid)
+        .ok()
+        .filter(|&p| p > 1 && p != own)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "refusing to signal this group"))?;
+    // SAFETY: plain syscall on a validated group ID.
+    if unsafe { libc::kill(-pgid, sig) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `(leader is listed, some member is running)` for group `pgid` in `ps -o pid=,pgid=,stat=` rows.
+#[cfg(unix)]
+fn parse_group_rows(raw: &str, pgid: u32) -> (bool, bool) {
+    let (mut leader, mut running) = (false, false);
+    for line in raw.lines() {
+        let mut fields = line.split_whitespace();
+        let mut num = || fields.next()?.parse::<u32>().ok();
+        let (Some(pid), Some(group)) = (num(), num()) else { continue };
+        leader |= pid == pgid;
+        running |= group == pgid && fields.next().is_some_and(|stat| !stat.starts_with('Z'));
+    }
+    (leader, running)
+}
+
+/// [`parse_group_rows`] of the live process table; `None` if `ps` is unavailable.
+#[cfg(unix)]
+fn scan_group(pgid: u32) -> Option<(bool, bool)> {
+    let out = std::process::Command::new(ps_binary())
+        .args(["-A", "-o", "pid=,pgid=,stat="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_group_rows(&String::from_utf8_lossy(&out.stdout), pgid))
+}
+
+/// Process group `pgid` still has a running (non-zombie) member.
+pub(crate) fn pgid_has_members(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // The syscall settles the common (empty) case without spawning `ps`.
+        signal_pgid(pgid, 0).is_ok() && scan_group(pgid).is_none_or(|(_, running)| running)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+/// `SIGTERM` process group `pgid` (never zoe's own group, `0` or `1`), immediately followed by
+/// `SIGKILL`, for callers that cannot wait. Best-effort.
+pub(crate) fn kill_pgid(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = signal_pgid(pgid, libc::SIGTERM);
+        let _ = signal_pgid(pgid, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// `SIGTERM` every descendant of this process, wait up to `grace` for them to exit, then
+/// `SIGKILL` the survivors. Blocking; returns as soon as none remain.
+pub fn terminate_all_descendants(grace: std::time::Duration) {
+    terminate_descendants_of(std::process::id(), grace);
+}
+
+fn terminate_descendants_of(root: u32, grace: std::time::Duration) {
+    #[cfg(unix)]
+    {
+        let me = std::process::id();
+        // Descendants seen so far that are still running. They stay tracked when their parent
+        // dies first and they are reparented out of our tree.
+        let mut tracked: HashSet<u32> = HashSet::new();
+        let mut scan = || {
+            let (raw, ps_pid) = run_ps_with_pid()?;
+            tracked.extend(descendant_pids(&raw, root));
+            let running: HashSet<u32> = parse_rows(&raw).iter().map(|r| r.pid).collect();
+            tracked.retain(|p| running.contains(p) && ![0, me, ps_pid].contains(p));
+            Some(tracked.clone())
+        };
+        let signal_all = |pids: &HashSet<u32>, sig| {
+            for &pid in pids {
+                let _ = signal_pid(pid, sig);
+            }
+        };
+        let deadline = std::time::Instant::now() + grace;
+        let Some(mut alive) = scan() else { return };
+        signal_all(&alive, libc::SIGTERM);
+        while !alive.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                signal_all(&alive, libc::SIGKILL);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            match scan() {
+                Some(now) => alive = now,
+                None => return,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (root, grace);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orphan lease: macOS has no `PR_SET_PDEATHSIG`, so a SIGKILLed zoe cannot take its children with
+// it. Instead every zoe lists the process groups it owns in a file it keeps `flock`ed. The kernel
+// drops the lock when zoe dies however it dies, so the next zoe that can take the lock knows the
+// owner is gone and reaps what it left behind.
+// ---------------------------------------------------------------------------------------------
+
+/// One process group left behind by a dead zoe and terminated by [`reap_dead_leases`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReapedOrphan {
+    pub owner_pid: u32,
+    pub pgid: u32,
+}
+
+/// Process group registered in the lease for as long as this value lives; dropping it kills
+/// the group and unregisters it.
+pub(crate) struct OwnedPgid(u32);
+
+impl OwnedPgid {
+    pub(crate) fn register(pgid: u32) -> Self {
+        register_owned_pgid(pgid);
+        Self(pgid)
+    }
+}
+
+impl Drop for OwnedPgid {
+    fn drop(&mut self) {
+        kill_pgid(self.0);
+        unregister_owned_pgid(self.0);
+    }
+}
+
+/// Dedicated OS-sandbox-protected directory for orphan process-group leases
+/// (`~/.config/zoe/leases`). Protected from sandbox writes via `protected_write_paths` so a
+/// sandboxed agent can never forge a dead lease to signal host processes (Red Line 1).
+pub fn lease_dir() -> Option<PathBuf> {
+    crate::secrets::config_dir().map(|d| d.join("leases"))
+}
+
+/// Ensure [`lease_dir`] exists with owner-only (`0700`) permissions.
+pub fn ensure_lease_dir() -> Option<PathBuf> {
+    let dir = lease_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(dir)
+}
+
+#[cfg(unix)]
+pub use lease::{
+    init_lease, reap_dead_leases, register_owned_pgid, release_lease, terminate_leased_groups,
+    unregister_owned_pgid,
+};
+
+#[cfg(not(unix))]
+mod lease_stub {
+    pub fn init_lease() {}
+    pub fn register_owned_pgid(_pgid: u32) {}
+    pub fn unregister_owned_pgid(_pgid: u32) {}
+    pub fn release_lease() {}
+    pub fn terminate_leased_groups() {}
+    pub fn reap_dead_leases() -> Vec<super::ReapedOrphan> {
+        Vec::new()
+    }
+}
+#[cfg(not(unix))]
+pub use lease_stub::*;
+
+#[cfg(unix)]
+mod lease {
+    use super::{
+        ReapedOrphan, ensure_lease_dir, is_own_regular_file, lease_dir, ps_binary, scan_group,
+        signal_pgid,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read};
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    /// A lease is a handful of short entries; never slurp more than this.
+    const MAX_LEASE_BYTES: u64 = 1 << 20;
+    /// How long reaped groups get between `SIGTERM` and `SIGKILL`.
+    const REAP_GRACE: Duration = Duration::from_millis(500);
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub(super) struct Entry {
+        pub(super) pgid: u32,
+        /// Start time of the group leader, so a recycled PID is never mistaken for it.
+        pub(super) lstart: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub(super) struct Lease {
+        pub(super) owner_pid: u32,
+        /// OS boot timestamp (seconds since Unix epoch) when the lease was created, so leases left
+        /// in `~/.config/zoe/leases` across a reboot are deleted without signalling new-boot PIDs.
+        #[serde(default)]
+        pub(super) boot_time: Option<i64>,
+        pub(super) entries: Vec<Entry>,
+    }
+
+    fn system_boot_time() -> Option<i64> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+            let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::timeval>();
+            // SAFETY: querying fixed-size `timeval` via `KERN_BOOTTIME`.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    (&mut tv as *mut libc::timeval).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0 && tv.tv_sec > 0).then_some(tv.tv_sec)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            stat.lines()
+                .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<i64>().ok())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    /// The open, `flock`ed lease file (the lock lives exactly as long as `file`).
+    pub(super) struct LeaseHandle {
+        path: PathBuf,
+        file: File,
+        lease: Lease,
+    }
+
+    static LEASE: Mutex<Option<LeaseHandle>> = Mutex::new(None);
+
+    fn lease_slot() -> MutexGuard<'static, Option<LeaseHandle>> {
+        LEASE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lease_prefix() -> String {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        format!("zoe-lease-{}-", unsafe { libc::geteuid() })
+    }
+
+    pub(super) fn lease_path_in_dir(dir: &Path, owner_pid: u32) -> PathBuf {
+        dir.join(format!("{}{owner_pid}.json", lease_prefix()))
+    }
+
+    /// `ps` start time of `pid`; locale and timezone are pinned so that two zoe processes with
+    /// different environments read the same string.
+    pub(super) fn process_lstart(pid: u32) -> Option<String> {
+        let out = std::process::Command::new(ps_binary())
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let lstart = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !lstart.is_empty()).then_some(lstart)
+    }
+
+    fn try_lock(file: &File) -> io::Result<()> {
+        // SAFETY: valid open descriptor; LOCK_NB never blocks.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `path` still names the inode behind `file` (nobody unlinked or replaced it meanwhile).
+    fn is_same_file(file: &File, path: &Path) -> bool {
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    impl LeaseHandle {
+        pub(super) fn create_in_dir(dir: &Path, owner_pid: u32) -> Option<Self> {
+            let path = lease_path_in_dir(dir, owner_pid);
+            // A concurrent reaper may lock (and unlink) the file between our open and flock.
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                    .ok()?;
+                if try_lock(&file).is_err()
+                    || !is_own_regular_file(&path)
+                    || !is_same_file(&file, &path)
+                {
+                    continue;
+                }
+                let handle = Self {
+                    path,
+                    file,
+                    lease: Lease {
+                        owner_pid,
+                        boot_time: system_boot_time(),
+                        entries: Vec::new(),
+                    },
+                };
+                handle.save();
+                return Some(handle);
+            }
+            None
+        }
+
+        pub(super) fn register(&mut self, pgid: u32) {
+            let Some(lstart) = process_lstart(pgid) else { return };
+            // Also forget groups that are gone by now (finished background jobs): the fewer stale
+            // entries, the fewer recycled IDs to tell apart later.
+            self.lease.entries.retain(|e| {
+                e.pgid != pgid
+                    && !signal_pgid(e.pgid, 0)
+                        .is_err_and(|err| err.raw_os_error() == Some(libc::ESRCH))
+            });
+            self.lease.entries.push(Entry { pgid, lstart });
+            self.save();
+        }
+
+        pub(super) fn unregister(&mut self, pgid: u32) {
+            self.lease.entries.retain(|e| e.pgid != pgid);
+            self.save();
+        }
+
+        /// Overwrite first and truncate second, so dying in between leaves a complete document
+        /// (plus ignored trailing bytes) rather than an empty file.
+        fn save(&self) {
+            if let Ok(json) = serde_json::to_vec(&self.lease)
+                && self.file.write_all_at(&json, 0).is_ok()
+            {
+                let _ = self.file.set_len(json.len() as u64);
+            }
+        }
+
+        pub(super) fn release(self) {
+            if is_same_file(&self.file, &self.path) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    /// Create and lock this process's lease file. Until this succeeds, registering is a no-op.
+    pub fn init_lease() {
+        let mut slot = lease_slot();
+        if slot.is_none()
+            && let Some(dir) = ensure_lease_dir()
+        {
+            *slot = LeaseHandle::create_in_dir(&dir, std::process::id());
+        }
+    }
+
+    /// Record a process group to be reaped by a later zoe should this one die without cleanup.
+    pub fn register_owned_pgid(pgid: u32) {
+        if let Some(handle) = lease_slot().as_mut() {
+            handle.register(pgid);
+        }
+    }
+
+    pub fn unregister_owned_pgid(pgid: u32) {
+        if let Some(handle) = lease_slot().as_mut() {
+            handle.unregister(pgid);
+        }
+    }
+
+    /// Terminate every group still leased by this process, such as background jobs that outlived
+    /// the `Bash` command that started them (reparented, so no longer our descendants). Blocking.
+    pub fn terminate_leased_groups() {
+        let entries = match lease_slot().as_mut() {
+            Some(handle) => std::mem::take(&mut handle.lease.entries),
+            None => return,
+        };
+        // The file keeps listing them until `release_lease`, in case we die halfway.
+        reap_groups(entries);
+    }
+
+    /// Remove the lease file and drop its lock.
+    pub fn release_lease() {
+        if let Some(handle) = lease_slot().take() {
+            handle.release();
+        }
+    }
+
+    /// Terminate process groups left behind by zoe processes that died without cleanup.
+    pub fn reap_dead_leases() -> Vec<ReapedOrphan> {
+        let Some(dir) = lease_dir() else {
+            return Vec::new();
+        };
+        reap_dead_leases_in_dir(&dir, std::process::id())
+    }
+
+    pub(super) fn reap_dead_leases_in_dir(dir: &Path, me: u32) -> Vec<ReapedOrphan> {
+        let Ok(dir_entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let prefix = lease_prefix();
+        let mut reaped = Vec::new();
+        for path in dir_entries.flatten().map(|e| e.path()) {
+            let owner = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".json")?.parse::<u32>().ok());
+            if let Some(owner_pid) = owner
+                && owner_pid != me
+            {
+                reap_lease(&path, owner_pid, &mut reaped);
+            }
+        }
+        reaped
+    }
+
+    /// Is the group now known as `e.pgid` the one that was leased? `leader` is the current start
+    /// time of PID `e.pgid`; `scan` (see [`scan_group`]) is consulted only if there is none.
+    pub(super) fn still_leased_group(
+        e: &Entry,
+        leader: Option<&str>,
+        scan: impl FnOnce() -> Option<(bool, bool)>,
+    ) -> bool {
+        match leader {
+            // A different start time means the PID was recycled.
+            Some(lstart) => lstart == e.lstart,
+            // The leader is gone, but a PGID cannot be reused while any member is alive, so
+            // survivors are the leased group's. A leader that is listed after all has an unknown
+            // start time: leave it alone.
+            None => scan().is_some_and(|(leader_listed, running)| !leader_listed && running),
+        }
+    }
+
+    fn should_reap(e: &Entry) -> bool {
+        still_leased_group(e, process_lstart(e.pgid).as_deref(), || scan_group(e.pgid))
+    }
+
+    /// `SIGTERM` the leased groups, then `SIGKILL` what is left after [`REAP_GRACE`]. Returns the
+    /// groups that were signalled.
+    fn reap_groups(entries: Vec<Entry>) -> Vec<u32> {
+        // `signal_pgid` refuses unsafe groups.
+        let mut pending: Vec<Entry> = entries
+            .into_iter()
+            .filter(|e| should_reap(e) && signal_pgid(e.pgid, libc::SIGTERM).is_ok())
+            .collect();
+        let signalled = pending.iter().map(|e| e.pgid).collect();
+
+        let deadline = Instant::now() + REAP_GRACE;
+        loop {
+            pending.retain(|e| signal_pgid(e.pgid, 0).is_ok());
+            if pending.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        for e in pending.iter().filter(|e| should_reap(e)) {
+            let _ = signal_pgid(e.pgid, libc::SIGKILL);
+        }
+        signalled
+    }
+
+    fn reap_lease(path: &Path, owner_pid: u32, reaped: &mut Vec<ReapedOrphan>) {
+        if !is_own_regular_file(path) {
+            return;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        else {
+            return;
+        };
+        // A held lock means the owner is alive (or another zoe is already reaping this lease).
+        if try_lock(&file).is_err() || !is_same_file(&file, path) {
+            return;
+        }
+        let mut raw = Vec::new();
+        let _ = (&file).take(MAX_LEASE_BYTES).read_to_end(&mut raw);
+        // First JSON value only: see `LeaseHandle::save` about trailing bytes.
+        let current_boot = system_boot_time();
+        let entries = serde_json::Deserializer::from_slice(&raw)
+            .into_iter::<Lease>()
+            .next()
+            .and_then(Result::ok)
+            .filter(|l| match (l.boot_time, current_boot) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            })
+            .map(|l| l.entries)
+            .unwrap_or_default();
+        let groups = reap_groups(entries);
+        reaped.extend(groups.into_iter().map(|pgid| ReapedOrphan { owner_pid, pgid }));
+        // Still locked, so this cannot unlink the lease of a new zoe that reused the PID.
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -906,5 +1484,305 @@ mod tests {
     fn terminate_refuses_non_descendants() {
         assert!(terminate_process(std::process::id()).is_err());
         assert!(terminate_process(1).is_err());
+    }
+
+    /// Running and not a zombie.
+    #[cfg(unix)]
+    fn is_running(pid: u32) -> bool {
+        run_ps().is_some_and(|raw| parse_rows(&raw).iter().any(|r| r.pid == pid))
+    }
+
+    #[cfg(unix)]
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("timed out: {what}");
+    }
+
+    /// Group-leading `sh -c script`, SIGKILLed as a group on drop so failures leak nothing.
+    #[cfg(unix)]
+    struct TestGroup(std::process::Child);
+
+    #[cfg(unix)]
+    impl TestGroup {
+        fn spawn(script: &str) -> Self {
+            use std::os::unix::process::CommandExt;
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        /// Wait for `n` descendants and return them.
+        fn descendants(&self, n: usize) -> Vec<u32> {
+            let mut found = Vec::new();
+            wait_until("descendants", || {
+                found = descendant_pids(&run_ps().unwrap(), self.pid()).into_iter().collect();
+                found.len() == n
+            });
+            found
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestGroup {
+        fn drop(&mut self) {
+            let _ = signal_pgid(self.pid(), libc::SIGKILL);
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_kills_shell_and_grandchild() {
+        if run_ps().is_none() {
+            return; // `ps` is unavailable inside some sandboxes.
+        }
+        let sh = TestGroup::spawn("sleep 60 & wait");
+        let grandchild = sh.descendants(1)[0];
+        terminate_process(sh.pid()).unwrap();
+        wait_until("shell and grandchild exit", || {
+            !is_running(sh.pid()) && !is_running(grandchild)
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_descendants_escalates_to_sigkill() {
+        if run_ps().is_none() {
+            return;
+        }
+        // (`terminate_all_descendants` itself would kill other tests' children.)
+        // The middle shell dies on SIGTERM, orphaning a grandchild that ignores it.
+        let root = TestGroup::spawn(
+            "sh -c '(trap \"\" TERM; exec sleep 60) & wait' & wait; exec sleep 60",
+        );
+        // The trap must be in place before the signal: wait for the final `exec`.
+        wait_until("grandchild exec", || {
+            let raw = run_ps().unwrap();
+            let d = descendant_pids(&raw, root.pid());
+            d.len() == 2
+                && parse_rows(&raw).iter().any(|r| d.contains(&r.pid) && r.command == "sleep 60")
+        });
+        let pids = root.descendants(2);
+        terminate_descendants_of(root.pid(), std::time::Duration::from_millis(300));
+        wait_until("descendants exit", || pids.iter().all(|&p| !is_running(p)));
+        assert!(is_running(root.pid()), "the root itself is not signalled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_pgid_refuses_unsafe_groups() {
+        // SAFETY: getpgrp has no preconditions.
+        let own = unsafe { libc::getpgrp() } as u32;
+        for pgid in [0, 1, own, u32::MAX, u32::MAX - 1, 1 << 31] {
+            let err = signal_pgid(pgid, 0).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{pgid}");
+        }
+    }
+
+    /// PID that owns the leases written by the tests below.
+    #[cfg(unix)]
+    const LEASE_OWNER: u32 = 4_000_001;
+
+    /// Leave behind the lease of a zoe that died while owning `entries`.
+    #[cfg(unix)]
+    fn write_dead_lease(dir: &Path, entries: &[(u32, &str)]) -> PathBuf {
+        let path = lease::lease_path_in_dir(dir, LEASE_OWNER);
+        let lease = lease::Lease {
+            owner_pid: LEASE_OWNER,
+            boot_time: None,
+            entries: entries
+                .iter()
+                .map(|&(pgid, lstart)| lease::Entry { pgid, lstart: lstart.to_string() })
+                .collect(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_lifecycle_records_entries_and_removes_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if run_ps().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let group = TestGroup::spawn("sleep 60; true");
+        let path = lease::lease_path_in_dir(dir.path(), LEASE_OWNER);
+        // Entries of a dead predecessor with the same PID are not carried over.
+        write_dead_lease(dir.path(), &[(7, "stale"), (8, "stale")]);
+        let mut handle = lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).unwrap();
+        let read = || -> lease::Lease {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        assert!(read().entries.is_empty());
+
+        handle.register(group.pid());
+        handle.register(group.pid());
+        let lease = read();
+        assert_eq!(lease.owner_pid, LEASE_OWNER);
+        assert_eq!(lease.entries.len(), 1);
+        assert_eq!(lease.entries[0].pgid, group.pid());
+        assert_eq!(Some(&lease.entries[0].lstart), lease::process_lstart(group.pid()).as_ref());
+
+        handle.unregister(group.pid());
+        assert!(read().entries.is_empty());
+        handle.release();
+        assert!(!path.exists());
+
+        // Fresh files are private, and symlinks are never followed.
+        let handle = lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        handle.release();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).is_none());
+        assert!(lease::reap_dead_leases_in_dir(dir.path(), 1).is_empty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_skips_locked_lease_and_own_lease() {
+        if run_ps().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let group = TestGroup::spawn("sleep 60; true");
+        let path = lease::lease_path_in_dir(dir.path(), LEASE_OWNER);
+        let mut handle = lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).unwrap();
+        handle.register(group.pid());
+        assert!(lease::reap_dead_leases_in_dir(dir.path(), 1).is_empty());
+        assert!(path.exists() && is_running(group.pid()), "owner is alive");
+
+        drop(handle); // Unlocks without removing the file, like a crash.
+        assert!(lease::reap_dead_leases_in_dir(dir.path(), LEASE_OWNER).is_empty());
+        assert!(path.exists() && is_running(group.pid()), "own lease is skipped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_kills_groups_of_dead_owner_and_removes_lease() {
+        if run_ps().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let group = TestGroup::spawn("sleep 60 & wait");
+        let grandchild = group.descendants(1)[0];
+        let mut handle = lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).unwrap();
+        handle.register(group.pid());
+        drop(handle);
+        let reaped = lease::reap_dead_leases_in_dir(dir.path(), 1);
+        assert_eq!(reaped, vec![ReapedOrphan { owner_pid: LEASE_OWNER, pgid: group.pid() }]);
+        wait_until("group exits", || !is_running(group.pid()) && !is_running(grandchild));
+        assert!(!lease::lease_path_in_dir(dir.path(), LEASE_OWNER).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_kills_survivors_of_dead_leader() {
+        if run_ps().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The survivor ignores SIGTERM, so this also covers escalation without a leader.
+        let mut leader = std::mem::ManuallyDrop::new(TestGroup::spawn(
+            "(trap '' TERM; exec sleep 60) & sleep 1",
+        ));
+        let mut handle = lease::LeaseHandle::create_in_dir(dir.path(), LEASE_OWNER).unwrap();
+        handle.register(leader.pid());
+        drop(handle);
+        // Reap the leader, as launchd/init would once its zoe is gone.
+        leader.0.wait().unwrap();
+        // From here the group is only valid while the survivor lives.
+        assert!(pgid_has_members(leader.pid()));
+        let reaped = lease::reap_dead_leases_in_dir(dir.path(), 1);
+        let mut gone = false;
+        for _ in 0..200 {
+            gone = !pgid_has_members(leader.pid());
+            if gone {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !gone {
+            kill_pgid(leader.pid());
+        }
+        assert!(gone, "survivor was not reaped");
+        assert_eq!(reaped, vec![ReapedOrphan { owner_pid: LEASE_OWNER, pgid: leader.pid() }]);
+    }
+
+    /// The decision itself, so that it is covered where sandboxes forbid (setuid) `ps`.
+    #[cfg(unix)]
+    #[test]
+    fn leased_group_is_identified_by_leader_or_survivors() {
+        let e = lease::Entry { pgid: 70, lstart: "then".to_string() };
+        let decide = |leader: Option<&str>, table: Option<&str>| {
+            lease::still_leased_group(&e, leader, || table.map(|t| parse_group_rows(t, e.pgid)))
+        };
+        let survivor = Some("    1     1 Ss\n   71    70 S+\n");
+        assert!(decide(Some("then"), None), "leader alive");
+        assert!(!decide(Some("now"), survivor), "recycled PID");
+        assert!(decide(None, survivor), "dead leader, live member");
+        assert!(!decide(None, Some("   71    70 Z\n   72     7 S\n")), "only a zombie member");
+        assert!(!decide(None, Some("   70    70 S\n")), "leader with unknown start time");
+        assert!(!decide(None, Some("")), "empty group");
+        assert!(!decide(None, None), "no `ps`");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_escalates_to_sigkill() {
+        if run_ps().is_none() {
+            return;
+        }
+        let root = TestGroup::spawn("trap '' TERM; sleep 60 & exec sleep 61");
+        // Both `exec`s done, so the inherited SIG_IGN is in place.
+        wait_until("execs", || {
+            let raw = run_ps().unwrap();
+            let rows = parse_rows(&raw);
+            let d = descendant_pids(&raw, root.pid());
+            rows.iter().any(|r| r.pid == root.pid() && r.command == "sleep 61")
+                && rows.iter().any(|r| d.contains(&r.pid) && r.command == "sleep 60")
+        });
+        let child = root.descendants(1)[0];
+        terminate_process(root.pid()).unwrap();
+        wait_until("both exit", || !is_running(root.pid()) && !is_running(child));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_spares_recycled_pid_but_removes_lease() {
+        if run_ps().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut group = TestGroup::spawn("sleep 60; true");
+        let path = write_dead_lease(dir.path(), &[(group.pid(), "Thu Jan  1 00:00:00 1970")]);
+        assert!(lease::reap_dead_leases_in_dir(dir.path(), 1).is_empty());
+        assert!(!path.exists());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(group.0.try_wait().unwrap().is_none(), "unrelated process was killed");
+
+        // Corrupt leases are simply removed.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(lease::reap_dead_leases_in_dir(dir.path(), 1).is_empty());
+        assert!(!path.exists());
     }
 }

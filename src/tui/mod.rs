@@ -861,8 +861,7 @@ fn set_tty_modes(fd: RawFd, modes: &libc::termios) {
 
 /// Run `cmd` as a foreground job of `tty` in its own process group.
 ///
-/// zoe's agent subprocesses share zoe's process group, so running the shell there would let
-/// Ctrl+C in the shell SIGINT zoe and all of them.
+/// Running the shell in zoe's own process group would let Ctrl+C in the shell SIGINT zoe.
 fn run_foreground(cmd: &mut std::process::Command, tty: Option<&File>) -> io::Result<ExitStatus> {
     let Some(tty) = tty else {
         return cmd.status();
@@ -2070,6 +2069,7 @@ pub async fn run_tui(
             }
             keepwarm.reset_timer();
         }
+        agent
     });
 
     let guard = TerminalGuard::enter()?;
@@ -2256,8 +2256,13 @@ pub async fn run_tui(
 
     stop_shell_jobs(&mut state, &mut shell_ev_rx, shell_tasks, &cmd_tx).await;
     drop(cmd_tx);
-    let _ = worker_handle.await;
+    let agent = worker_handle.await;
     drop(guard);
+    if state.reload_exit.is_none() {
+        // Before `agent` drops: killing its subprocess would reparent (and so hide) the rest.
+        crate::procs::terminate_all_descendants(Duration::from_millis(500));
+    }
+    drop(agent);
 
     Ok(state.reload_exit.take().unwrap_or(TuiExit::Quit))
 }

@@ -14,6 +14,7 @@ use crate::session::ContentBlock;
 use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled};
 use crate::config::{CLAUDE_COMMAND, ResolvedModel};
 use crate::physics::PhysicsRuntime;
+use crate::procs::OwnedPgid;
 use crate::provider::Usage;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -379,6 +380,9 @@ impl ClaudeTurnResult {
 }
 
 struct Conn {
+    /// Declared before `child` so the group is signalled before its leader can be reaped.
+    /// `None` for one-shot runs, which stay in the caller's group and die with it.
+    _group: Option<OwnedPgid>,
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
@@ -415,7 +419,18 @@ impl Conn {
                 }
             });
         }
-        Ok(Self { child, stdin, stdout, stderr_tail })
+        Ok(Self { _group: None, child, stdin, stdout, stderr_tail })
+    }
+
+    /// [`Conn::spawn`] in its own process group, owned (and leased) by the returned value.
+    fn spawn_in_group(mut cmd: Command, program: &str) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let mut conn = Self::spawn(cmd, program)?;
+        conn._group = conn.child.id().map(OwnedPgid::register);
+        Ok(conn)
     }
 
     fn alive(&mut self) -> bool {
@@ -484,7 +499,7 @@ pub async fn run_oneshot(
     let mut cmd = Command::new(program);
     cmd.args(claude_args(&resolved.model, resolved.reasoning_effort.as_deref(), &resolved.args))
         .current_dir(workdir);
-    let Conn { mut child, mut stdin, mut stdout, stderr_tail } = Conn::spawn(cmd, program)?;
+    let Conn { mut child, mut stdin, mut stdout, stderr_tail, .. } = Conn::spawn(cmd, program)?;
     let mut never = watch::channel(false).1;
     let res = run_turn(&mut stdin, &mut stdout, prompt, None, events, &mut never).await;
     drop(stdin);
@@ -588,7 +603,7 @@ impl ClaudeClient {
         self.reasoning_effort = effort;
     }
 
-    /// Kill the subprocess (if any).
+    /// Kill the subprocess (if any) with its process group.
     pub fn shutdown(&mut self) {
         if let Some(mut c) = self.conn.take() {
             let _ = c.child.start_kill();
@@ -626,7 +641,7 @@ impl ClaudeClient {
         if fresh {
             let args = claude_args(&self.model, self.reasoning_effort.as_deref(), &self.args);
             let cmd = physics.build_sandboxed_command(&self.command, &args);
-            self.conn = Some(Conn::spawn(cmd, &self.command)?);
+            self.conn = Some(Conn::spawn_in_group(cmd, &self.command)?);
         }
         let body = if fresh {
             compose_prompt(self.instructions.as_deref(), self.pending_context.as_deref(), text)

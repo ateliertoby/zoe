@@ -13,6 +13,9 @@ use zoe::physics::sandbox::{SandboxConfig, build_shell_command};
 use zoe::physics::snapshot::{DiffContent, SnapshotEngine};
 use zoe::session::Session;
 
+/// How long subprocesses get to exit on SIGTERM when zoe quits.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Parser)]
 #[command(
     name = "zoe",
@@ -720,6 +723,8 @@ async fn run_chat_plain(
             eprintln!("\x1b[31m[error]\x1b[0m {e:#}");
         }
     }
+    // Before `agent` drops: killing its subprocess would reparent (and so hide) the rest.
+    zoe::procs::terminate_all_descendants(EXIT_GRACE);
     Ok(zoe::tui::TuiExit::Quit)
 }
 
@@ -799,6 +804,8 @@ fn exec_reload(
         // this image will wait on them again), and tell the new image which still-running ones
         // it inherits so `/ps` scans can reap them once they exit instead of leaking zombies.
         zoe::procs::reap_zombies();
+        // Same PID after `exec()`: let the new image start its own lease from scratch.
+        zoe::procs::release_lease();
         let mut cmd = std::process::Command::new(&exe_path);
         cmd.args(&args);
         match zoe::procs::inherited_children_env_value() {
@@ -816,6 +823,80 @@ fn exec_reload(
     {
         let _ = (exe_path, args);
         bail!("/reload is only supported on Unix (macOS/Linux)");
+    }
+}
+
+/// Reap what dead sessions left behind, start this session's orphan lease, and make fatal
+/// signals clean up too.
+fn start_process_hygiene() {
+    let reaped = zoe::procs::reap_dead_leases();
+    if !reaped.is_empty() {
+        eprintln!(
+            "[zoe] reaped {} orphan process group(s) from dead session(s)",
+            reaped.len()
+        );
+    }
+    zoe::procs::init_lease();
+    clean_up_on_fatal_signals();
+}
+
+/// Stop every remaining subprocess and drop the lease: nothing may outlive this session.
+fn stop_process_hygiene() {
+    zoe::procs::terminate_all_descendants(EXIT_GRACE);
+    zoe::procs::terminate_leased_groups();
+    zoe::procs::release_lease();
+}
+
+/// [`start_process_hygiene`] now and [`stop_process_hygiene`] on drop, so that no early return
+/// bypasses cleanup.
+struct HygieneGuard {
+    armed: bool,
+}
+
+impl HygieneGuard {
+    fn start() -> Self {
+        start_process_hygiene();
+        Self { armed: true }
+    }
+
+    /// Leave subprocesses running, for a reload that hands them to the new image.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HygieneGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            stop_process_hygiene();
+        }
+    }
+}
+
+/// Children run in their own process groups, so the terminal no longer delivers Ctrl+C or a
+/// hangup to them: pass it on before dying of it.
+fn clean_up_on_fatal_signals() {
+    #[cfg(unix)]
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: a null `act` only queries the disposition into the zeroed `old`.
+        let ignored = unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+        };
+        // Keep honoring `nohup zoe ...`.
+        if ignored {
+            continue;
+        }
+        let kind = tokio::signal::unix::SignalKind::from_raw(sig);
+        if let Ok(mut stream) = tokio::signal::unix::signal(kind) {
+            tokio::spawn(async move {
+                if stream.recv().await.is_some() {
+                    stop_process_hygiene();
+                    std::process::exit(128 + sig);
+                }
+            });
+        }
     }
 }
 
@@ -850,6 +931,7 @@ async fn main() -> Result<()> {
                 cli.store,
                 zoe::workspace::create_scratch_workspace,
             )?;
+            let hygiene = HygieneGuard::start();
             let exit = if flags.plain {
                 run_chat_plain(&wd, &st, flags.clone(), binary_watch.clone(), startup_notice)
                     .await?
@@ -898,6 +980,8 @@ async fn main() -> Result<()> {
                             None
                         }
                     });
+                    hygiene.disarm();
+                    // Returns only on failure, when there is no new image to inherit anything.
                     exec_reload(
                         binary_watch.as_ref(),
                         &wd,
@@ -907,9 +991,11 @@ async fn main() -> Result<()> {
                         &session_id,
                         continue_prompt.as_deref(),
                         orig_wd.as_deref(),
-                    )?;
+                    )
+                    .inspect_err(|_| stop_process_hygiene())?;
                 }
                 zoe::tui::TuiExit::Quit => {
+                    drop(hygiene);
                     if let Some(orig) = flags.initial_workdir.as_ref()
                         && *orig != wd
                     {
@@ -928,8 +1014,12 @@ async fn main() -> Result<()> {
                 bail!("prompt cannot be empty");
             }
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
+            let hygiene = HygieneGuard::start();
             let (mut agent, _, _) = init_agent(&wd, &st, &flags, true).await?;
-            run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await?;
+            let res = run_turn_cli(&mut agent, &prompt_text, flags.show_thinking).await;
+            // Before `agent` drops: killing its subprocess would reparent (and so hide) the rest.
+            drop(hygiene);
+            res?;
         }
         Commands::Auth { action } => match action {
             AuthAction::Set { name } => {
@@ -996,6 +1086,7 @@ async fn main() -> Result<()> {
                 default_config_path(),
             )
             .await?;
+            clean_up_on_fatal_signals();
             let out = rt.run_command(&cmd).await?;
             if !out.stdout.is_empty() {
                 print!("{}", out.stdout);

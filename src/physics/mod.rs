@@ -7,7 +7,62 @@ use proxy::MitmProxy;
 use sandbox::{SandboxBackend, SandboxConfig, build_program_command, build_shell_command};
 use snapshot::{Snapshot, SnapshotEngine};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+
+/// Kills a command's whole process group unless disarmed, so grandchildren never outlive a
+/// timed-out or cancelled `Bash` future. The group is leased meanwhile.
+struct PgidGuard(Option<u32>);
+
+impl PgidGuard {
+    fn lease(pgid: Option<u32>) -> Self {
+        let guard = Self(pgid);
+        if let Some(pgid) = pgid {
+            crate::procs::register_owned_pgid(pgid);
+        }
+        guard
+    }
+
+    /// The command completed: spare the group. Background jobs still running in it stay leased,
+    /// so that zoe quitting or crashing cleans them up.
+    fn disarm(&mut self) {
+        if let Some(pgid) = self.0.take()
+            && !crate::procs::pgid_has_members(pgid)
+        {
+            crate::procs::unregister_owned_pgid(pgid);
+        }
+    }
+}
+
+impl Drop for PgidGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            crate::procs::kill_pgid(pgid);
+            crate::procs::unregister_owned_pgid(pgid);
+        }
+    }
+}
+
+/// Run `cmd` to completion in its own process group, which dies with the returned future.
+async fn output_in_group(mut cmd: tokio::process::Command) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    let pgid = child.id();
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    // Declared after `wait` to drop first: the group is signalled while the unreaped leader
+    // still pins its ID.
+    let mut guard = PgidGuard::lease(pgid);
+    let output = wait.as_mut().await?;
+    guard.disarm();
+    Ok(output)
+}
 
 #[derive(Debug)]
 pub struct RunOutcome {
@@ -127,6 +182,11 @@ impl PhysicsRuntime {
         {
             protected_write_paths.push(cfg_path);
         }
+        // Protect `~/.config/zoe/leases` from sandbox writes so an agent cannot forge a dead
+        // orphan lease to make the next zoe launch signal host processes (Red Line 1).
+        if let Some(ldir) = crate::procs::ensure_lease_dir() {
+            protected_write_paths.push(ldir);
+        }
         let mut protected_secret_paths = Vec::new();
         if let Some(sdir) = crate::secrets::secrets_dir() {
             let _ = crate::secrets::ensure_secrets_dir_at(&sdir);
@@ -159,27 +219,16 @@ impl PhysicsRuntime {
     /// commands, without recording a snapshot step. Returns `(exit_code, stdout, stderr)`.
     pub async fn run_readonly(&self, shell_cmd: &str) -> Result<(i32, Vec<u8>, Vec<u8>)> {
         let sandbox_cfg = self.sandbox_config();
-        let (mut cmd, _) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // A timed-out or cancelled `Bash` future must not orphan its child.
-            .kill_on_drop(true);
-        let output = cmd.output().await?;
+        let (cmd, _) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
+        let output = output_in_group(cmd).await?;
         Ok((output.status.code().unwrap_or(-1), output.stdout, output.stderr))
     }
 
     /// Execute one shell command under all 3 physics laws and record its post-command snapshot.
     pub async fn run_command(&mut self, shell_cmd: &str) -> Result<RunOutcome> {
         let sandbox_cfg = self.sandbox_config();
-        let (mut cmd, backend) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // A timed-out or cancelled `Bash` future must not orphan its child.
-            .kill_on_drop(true);
-
-        let output = cmd.output().await?;
+        let (cmd, backend) = build_shell_command(shell_cmd, &self.workdir, &sandbox_cfg);
+        let output = output_in_group(cmd).await?;
         let exit_code = output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -196,5 +245,80 @@ impl PhysicsRuntime {
             deleted: snap.diff.deleted.clone(),
             snapshot_ms: snap.duration_ms,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// PIDs written by a test command, one per line.
+    fn read_pids(path: &Path) -> Vec<i32> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    async fn assert_all_exit(pids: &[i32]) {
+        for _ in 0..200 {
+            if !pids.iter().any(|&p| exists(p)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        for &p in pids {
+            // SAFETY: cleanup of processes this test started.
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        panic!("orphaned processes: {pids:?}");
+    }
+
+    /// The shell and a grandchild that ignores SIGTERM both record their PIDs, then hang.
+    const HANG: &str = "(trap '' TERM; exec sleep 60) & echo $$ > pids; echo $! >> pids; wait";
+
+    #[tokio::test]
+    async fn timed_out_commands_leave_no_grandchildren() {
+        let work = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        // Unsandboxed so it also runs inside zoe's own (non-nestable) Seatbelt.
+        let mut rt = PhysicsRuntime::start(work.path(), store.path(), false).await.unwrap();
+        let pid_file = work.path().join("pids");
+        let limit = Duration::from_millis(1000);
+
+        assert!(tokio::time::timeout(limit, rt.run_command(HANG)).await.is_err());
+        let pids = read_pids(&pid_file);
+        assert_eq!(pids.len(), 2, "command started");
+        assert_all_exit(&pids).await;
+
+        std::fs::remove_file(&pid_file).unwrap();
+        assert!(tokio::time::timeout(limit, rt.run_readonly(HANG)).await.is_err());
+        let pids = read_pids(&pid_file);
+        assert_eq!(pids.len(), 2, "command started");
+        assert_all_exit(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn completed_command_keeps_detached_background_job() {
+        let work = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut rt = PhysicsRuntime::start(work.path(), store.path(), false).await.unwrap();
+        let out = rt
+            .run_command("sleep 60 >/dev/null 2>&1 & echo $! > pids; echo hi; exit 3")
+            .await
+            .unwrap();
+        assert_eq!((out.exit_code, out.stdout.as_str()), (3, "hi\n"));
+        let pid = read_pids(&work.path().join("pids"))[0];
+        assert!(exists(pid), "guard is disarmed on normal completion");
+        // SAFETY: cleanup of the process started above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_all_exit(&[pid]).await;
     }
 }

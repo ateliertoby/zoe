@@ -7,6 +7,7 @@
 use crate::agent::{AgentEvent, TurnCancelled, is_turn_cancelled, wait_cancelled};
 use crate::config::ResolvedModel;
 use crate::physics::PhysicsRuntime;
+use crate::procs::OwnedPgid;
 use crate::provider::Usage;
 use crate::session::ContentBlock;
 use anyhow::{Context, Result, anyhow, bail};
@@ -429,6 +430,8 @@ pub(crate) fn compose_prompt(instructions: Option<&str>, handoff: Option<&str>, 
 }
 
 struct Conn {
+    /// Declared before `child` so the group is signalled before its leader can be reaped.
+    _group: Option<OwnedPgid>,
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
@@ -598,7 +601,7 @@ impl AcpClient {
         Ok(())
     }
 
-    /// Kill the subprocess (if any) and forget the session.
+    /// Kill the subprocess (if any) with its process group, and forget the session.
     pub fn shutdown(&mut self) {
         if let Some(mut c) = self.conn.take() {
             let _ = c.child.start_kill();
@@ -787,9 +790,14 @@ impl AcpClient {
     fn spawn(&mut self, physics: &PhysicsRuntime) -> Result<()> {
         let mut cmd = physics.build_sandboxed_command(&self.command, &self.args);
         cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn ACP agent `{}`", self.command))?;
+        let group = child.id().map(OwnedPgid::register);
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("ACP agent stdout")?).lines();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -812,7 +820,7 @@ impl AcpClient {
             });
         }
         self.session_id = None;
-        self.conn = Some(Conn { child, stdin, stdout, stderr_tail });
+        self.conn = Some(Conn { _group: group, child, stdin, stdout, stderr_tail });
         Ok(())
     }
 
