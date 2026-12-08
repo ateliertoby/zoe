@@ -60,13 +60,13 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let rewind_bar = build_rewind_bar(state, area.width as usize);
     let input_height = rewind_bar.as_ref().map_or(input_lines + 1, |bar| bar.len() as u16);
 
-    // Only expand bars to 2 rows when the terminal is tall enough that 1–2 extra rows of
-    // chrome won't starve the conversation viewport.
+    // Only expand the header to 2 rows when the terminal is tall enough that the extra row
+    // won't starve the conversation viewport. The footer is always 1 row, so the input box
+    // never jumps when notices, procs or scroll state change.
     let max_bar_rows = if area.height >= 16 { 2 } else { 1 };
     let header_rows = build_header_rows(state, area.width as usize, max_bar_rows);
-    let est_status_rows = build_status_rows(state, area.width as usize, max_bar_rows).0.len();
     let header_height = header_rows.len().max(1) as u16;
-    let status_height = est_status_rows.max(1) as u16;
+    let status_height = 1;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -74,7 +74,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
             Constraint::Length(header_height), // Header (1 row wide, up to 2 rows narrow)
             Constraint::Min(5),                // Conversation viewport
             Constraint::Length(input_height),  // Input box (top rule separates conversation)
-            Constraint::Length(status_height), // Status / scroll hint (bottom-most bar)
+            Constraint::Length(status_height), // Status footer (always 1 row)
         ])
         .split(area);
 
@@ -95,10 +95,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         Some(bar) => draw_bar(frame, chunks[2], state, bar),
         None => draw_input(frame, chunks[2], state, &input_layout),
     }
-    // Build the status bar *after* `draw_conversation` so `lines_below_viewport()` is fresh
-    // on the current frame (no 1-frame lag).
-    let (status_rows, procs_pill_rel) =
-        build_status_rows(state, chunks[3].width as usize, chunks[3].height.max(1) as usize);
+    let (status_rows, procs_pill_rel) = build_status_rows(state, chunks[3].width as usize, 1);
     state.procs_pill_span = procs_pill_rel.and_then(|(row_idx, c0, c1)| {
         (row_idx < chunks[3].height as usize)
             .then_some((chunks[3].y as usize + row_idx, c0, c1))
@@ -637,8 +634,16 @@ mod tests {
             }
         }
         assert!(n >= 2, "prompt wrapped");
-        // Before any reply arrives, a quiet inline spinner replaces the dangling dashed stub.
-        assert_eq!(st.visible_row_texts[sent + n], "  ⠋ thinking…");
+        // Before any reply arrives, the area below the prompt stays clean: no dashed stub and
+        // no inline spinner, even while streaming or cancelling.
+        for (streaming, cancelling) in [(false, false), (true, false), (true, true)] {
+            (st.streaming, st.cancelling) = (streaming, cancelling);
+            draw_once(&mut st, w, 24);
+            for row in sent + n..st.last_input_top_row {
+                assert_eq!(st.visible_row_texts[row].trim(), "", "row {row} below prompt");
+            }
+        }
+        (st.streaming, st.cancelling) = (true, false);
 
         // Once the assistant starts replying, the dashed stub appears to separate prompt & reply.
         st.apply_agent_event(crate::agent::AgentEvent::TextDelta("reply".into()));
@@ -952,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn header_and_status_bar_wrap_to_two_rows_on_narrow_tall_windows() {
+    fn header_wraps_to_two_rows_on_narrow_tall_windows_while_footer_stays_one_row() {
         let mut st = AppState::new(
             "gemini-4-neon".into(),
             "s1".into(),
@@ -984,7 +989,7 @@ mod tests {
         assert!(st.visible_row_texts[0].contains("5h: 12%"));
         assert_eq!(st.last_input_top_row, 27); // 30 - 1 status row - 2 input rows
 
-        // Narrow-and-tall window: header and status bar each expand to 2 rows.
+        // Narrow-and-tall window: the header expands to 2 rows.
         let buf = draw_once(&mut st, 64, 30);
         let hdr = format!("{}\n{}", st.visible_row_texts[0], st.visible_row_texts[1]);
         assert!(hdr.contains("zoe") && hdr.contains("neon · gemini-4-neon (medium)"));
@@ -992,21 +997,15 @@ mod tests {
         assert!(!st.visible_row_texts[0].contains("5h: 12%"), "wrapped onto row 2");
         assert!(st.visible_row_texts[1].contains("5h: 12%"));
 
-        // Status bar wraps onto 2 rows at bottom and procs_pill_span matches exact screen coords.
+        // The footer stays on 1 row and procs_pill_span matches exact screen coords.
         let (pill_row, c0, c1) = st.procs_pill_span.expect("procs pill span");
         let on_screen: String = (c0..=c1)
             .map(|x| buf[(x, pill_row as u16)].symbol().to_string())
             .collect();
         assert!(on_screen.starts_with(" ⚙ cargo build") && on_screen.ends_with("12s "), "{on_screen:?}");
-        let status_start = st.visible_row_texts.len() - 2;
-        assert_eq!(st.last_input_top_row, status_start - 2);
-        assert!(pill_row == status_start || pill_row == status_start + 1);
-        let status_joined = format!(
-            "{}\n{}",
-            st.visible_row_texts[status_start],
-            st.visible_row_texts[status_start + 1]
-        );
-        assert!(status_joined.contains("/reload"));
+        assert_eq!(st.last_input_top_row, 27);
+        assert_eq!(pill_row, 29);
+        assert!(st.visible_row_texts[29].contains("/reload"));
         // Streaming indicator embeds in-place on the input top rule (no status-bar jump).
         let input_rule = screen_row(&buf, st.last_input_top_row as u16);
         assert!(
@@ -1027,5 +1026,120 @@ mod tests {
         assert_eq!(st.last_input_top_row, 9); // 12 - 1 status row - 2 input rows
         assert!(st.visible_row_texts[0].contains("zoe"));
         assert!(!st.visible_row_texts[1].contains("5h: 12%"));
+    }
+
+    fn proc(label: &str) -> crate::procs::SubprocessInfo {
+        crate::procs::SubprocessInfo {
+            pid: 99,
+            ppid: 1,
+            elapsed: "1m12s".into(),
+            label: label.into(),
+            command: label.into(),
+            log_path: None,
+        }
+    }
+
+    fn scrolled_up_state() -> AppState {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let text = (0..60).map(|i| format!("line {i}\n\n")).collect::<String>();
+        st.apply_agent_event(crate::agent::AgentEvent::TextDelta(text));
+        st.apply_agent_event(crate::agent::AgentEvent::TurnFinished);
+        st.streaming = false;
+        st.scroll_mode = crate::tui::state::ScrollMode::Manual;
+        st.scroll_top = 5;
+        st
+    }
+
+    #[test]
+    fn input_rule_shows_one_slot_by_priority() {
+        let mut st = scrolled_up_state();
+        let rule = |st: &mut AppState, w: u16| {
+            let buf = draw_once(st, w, 24);
+            screen_row(&buf, st.last_input_top_row as u16)
+        };
+
+        // Scrolled up and idle: lines below, on the rule and not in the footer.
+        let row = rule(&mut st, 60);
+        let below = st.lines_below_viewport();
+        assert!(below > 1);
+        assert!(row.ends_with(&format!("─ ↓ {below} more lines · PgDn ──")), "{row:?}");
+        assert!(!st.visible_row_texts[23].contains('↓'), "{:?}", st.visible_row_texts[23]);
+        // Narrow: degrades to the bare count.
+        let row = rule(&mut st, 16);
+        let below = st.lines_below_viewport();
+        assert!(row.ends_with(&format!("─ ↓ {below} ")), "{row:?}");
+
+        // Streaming wins over lines below; a non-empty prompt keeps [copy] on the right and
+        // a compact streaming spinner on the left.
+        st.streaming = true;
+        let row = rule(&mut st, 60);
+        assert!(row.contains("streaming · Esc cancel") && !row.contains("more line"), "{row:?}");
+        st.input = "hi".into();
+        let row = rule(&mut st, 60);
+        assert!(row.contains("[copy]") && row.contains("streaming"), "{row:?}");
+
+        // At the bottom: plain rule.
+        st.input.clear();
+        st.streaming = false;
+        st.scroll_mode = crate::tui::state::ScrollMode::Bottom;
+        assert_eq!(rule(&mut st, 60), "─".repeat(60));
+    }
+
+    #[test]
+    fn footer_is_one_row_and_input_never_shifts() {
+        for w in [24u16, 40, 64, 80, 200] {
+            for mask in 0u32..64 {
+                let on = |bit: u32| mask & (1 << bit) != 0;
+                let mut st = scrolled_up_state();
+                st.streaming = on(0);
+                if on(1) {
+                    st.set_status_notice("copied 42 chars to the clipboard just now");
+                }
+                if on(2) {
+                    st.subprocesses = vec![proc("cargo build --release --workspace"), proc("agy")];
+                }
+                if !on(3) {
+                    st.scroll_mode = crate::tui::state::ScrollMode::Bottom;
+                }
+                if on(4) {
+                    st.new_build_available = true;
+                    st.ahead_turns = 3;
+                }
+                if on(5) {
+                    st.focus = FocusMode::Browse;
+                }
+                let buf = draw_once(&mut st, w, 30);
+                let ctx = format!("w={w} mask={mask:06b} footer={:?}", st.visible_row_texts[29]);
+                assert_eq!(st.last_input_top_row, 27, "{ctx}");
+                assert!(st.visible_row_texts[29].width() <= w as usize, "clipped: {ctx}");
+                if on(1) {
+                    assert!(st.visible_row_texts[29].contains("✓ cop"), "{ctx}");
+                }
+                assert_eq!(st.procs_pill_span.is_some(), on(2), "{ctx}");
+                if let Some((row, c0, c1)) = st.procs_pill_span {
+                    assert_eq!(row, 29, "{ctx}");
+                    let pill: String = (c0..=c1).map(|x| buf[(x, 29)].symbol()).collect();
+                    assert!(pill.starts_with(" ⚙ 2 ") && pill.ends_with(' '), "{pill:?} {ctx}");
+                    assert!((c0..=c1).all(|x| buf[(x, 29)].bg == Color::Cyan), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notice_replaces_footer_hints_in_place() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        draw_once(&mut st, 80, 24);
+        assert!(st.visible_row_texts[23].contains("/help"));
+
+        st.set_status_notice("copied 42 chars");
+        let buf = draw_once(&mut st, 80, 24);
+        assert_eq!(st.visible_row_texts[23], "✓ copied 42 chars");
+        assert_eq!(buf[(0, 23)].fg, Color::Green);
+        assert_eq!(buf[(0, 23)].bg, Color::Reset);
+
+        st.status_notice = None;
+        draw_once(&mut st, 80, 24);
+        assert!(st.visible_row_texts[23].contains("/help"));
     }
 }

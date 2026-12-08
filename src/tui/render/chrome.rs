@@ -10,12 +10,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-/// One atomic segment placed into a 1- or 2-row header/status bar.
+/// One atomic segment placed into a header/status bar.
 struct BarItem {
     spans: Vec<Span<'static>>,
     /// Separator inserted before this item when it is not first on its row.
     sep: &'static str,
-    /// When true, drop the item instead of overflowing past `max_rows` (used for hint text).
+    /// When true, drop the item instead of overflowing past `max_rows` (hints, secondary badges).
     optional: bool,
     /// Record this item's `(row_idx, start_col, end_col)` for mouse click hit-testing.
     is_procs_pill: bool,
@@ -71,7 +71,9 @@ fn pack_bar_rows(
         row_spans.extend(item.spans);
         *row_w += item_w;
         if item.is_procs_pill && item_w > 0 {
-            procs_pill = Some((row_idx, start as u16, (*row_w).saturating_sub(1) as u16));
+            // Clamp to the visible columns when the pill itself is clipped.
+            let end = (*row_w).min(max_width);
+            procs_pill = (start < end).then(|| (row_idx, start as u16, (end - 1) as u16));
         }
     }
 
@@ -160,87 +162,107 @@ fn keepwarm_pill(state: KeepwarmState) -> Option<Span<'static>> {
     ))
 }
 
-pub(super) fn build_status_rows(
-    state: &AppState,
-    max_width: usize,
-    max_rows: usize,
-) -> (Vec<Line<'static>>, Option<(usize, u16, u16)>) {
-    let below = state.lines_below_viewport();
+/// Width of `items` laid out on one row, separators included.
+fn row_width(items: &[BarItem]) -> usize {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| it.width() + if i > 0 { it.sep.width() } else { 0 })
+        .sum()
+}
+
+/// Persistent footer badges. With `compact_room`, shorten them to fit that many columns.
+fn status_badges(state: &AppState, max_width: usize, compact_room: Option<usize>) -> Vec<BarItem> {
+    let compact = compact_room.is_some();
+    let badge = Style::default().fg(Color::Black);
     let mut items: Vec<BarItem> = Vec::new();
 
     if state.focus == FocusMode::Browse && !state.streaming {
         items.push(BarItem::new(
             vec![Span::styled(
                 " BROWSE ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                badge.bg(Color::Cyan).add_modifier(Modifier::BOLD),
             )],
             " ",
         ));
     }
+    let pill_idx = items.len();
 
-    if let Some(pill) = procs_pill_text(&state.subprocesses, max_width) {
+    if state.new_build_available {
+        let label = if compact { " ↑ /reload " } else { " ↑ new build · /reload " };
         let mut item = BarItem::new(
             vec![Span::styled(
-                pill,
-                Style::default().fg(Color::Black).bg(Color::Cyan),
+                label,
+                badge.bg(Color::Magenta).add_modifier(Modifier::BOLD),
             )],
             " ",
         );
-        item.is_procs_pill = true;
+        item.optional = true;
         items.push(item);
-    }
-
-    if state.new_build_available {
-        items.push(BarItem::new(
-            vec![Span::styled(
-                " ↑ new build · /reload ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            )],
-            " ",
-        ));
-    }
-
-    if let Some(notice) = state.active_status_notice() {
-        items.push(BarItem::new(
-            vec![Span::styled(
-                format!(" {notice} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )],
-            " ",
-        ));
-    }
-
-    if below > 0 {
-        items.push(BarItem::new(
-            vec![Span::styled(
-                format!("↓ {below} more lines [End/PgDn]"),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )],
-            "  ",
-        ));
     }
 
     if state.ahead_turns > 0 && state.rewind.is_none() {
         let n = state.ahead_turns;
         let s = if n == 1 { "" } else { "s" };
-        items.push(BarItem::new(
-            vec![Span::styled(
-                format!("⎇ {n} turn{s} ahead · Ctrl+R to step forward"),
-                Style::default().fg(Color::Cyan),
-            )],
-            "  ",
-        ));
+        let label = if compact {
+            format!("⎇ {n} ahead")
+        } else {
+            format!("⎇ {n} turn{s} ahead · Ctrl+R")
+        };
+        let mut item =
+            BarItem::new(vec![Span::styled(label, Style::default().fg(Color::Cyan))], "  ");
+        item.optional = true;
+        items.push(item);
+    }
+
+    // Sized last (it has the only elastic label), but placed before the optional badges.
+    let room = compact_room.map_or(max_width, |r| r.saturating_sub(row_width(&items) + 1));
+    if let Some(mut pill) = procs_pill_text(&state.subprocesses, room) {
+        if compact && pill.width() > room {
+            pill = format!(" ⚙ {} ", state.subprocesses.len());
+        }
+        let mut item = BarItem::new(vec![Span::styled(pill, badge.bg(Color::Cyan))], " ");
+        item.is_procs_pill = true;
+        items.insert(pill_idx, item);
+    }
+    items
+}
+
+pub(super) fn build_status_rows(
+    state: &AppState,
+    max_width: usize,
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Option<(usize, u16, u16)>) {
+    /// Columns a notice may claim from the badges before it is truncated instead.
+    const NOTICE_MIN: usize = 24;
+    const NOTICE_SEP: &str = "  ";
+
+    let notice = state.active_status_notice().map(|n| {
+        let is_err = n.contains("failed") || n.contains("error");
+        let (prefix, color) = if is_err { ("✗", Color::Red) } else { ("✓", Color::Green) };
+        (format!("{prefix} {n}"), color)
+    });
+    let sep_w = NOTICE_SEP.width();
+    let notice_w = notice.as_ref().map_or(0, |(n, _)| n.width() + sep_w);
+    let mut items = status_badges(state, max_width, None);
+    if row_width(&items) + notice_w > max_width {
+        let room = max_width.saturating_sub(notice_w.min(NOTICE_MIN + sep_w));
+        items = status_badges(state, max_width, Some(room));
+        while notice.is_some() && row_width(&items) > room && items.last().is_some_and(|i| i.optional) {
+            items.pop();
+        }
+    }
+
+    // A notice temporarily replaces the hints in-place.
+    if let Some((notice, color)) = notice {
+        let used = row_width(&items);
+        let room = max_width.saturating_sub(if used > 0 { used + sep_w } else { 0 });
+        let text = if notice.width() > room { truncate_with_ellipsis(&notice, room) } else { notice };
+        let mut item =
+            BarItem::new(vec![Span::styled(text, Style::default().fg(color))], NOTICE_SEP);
+        item.optional = true;
+        items.push(item);
+        return pack_bar_rows(items, max_width, max_rows);
     }
 
     let hint_style = Style::default().fg(Color::DarkGray);
@@ -305,14 +327,15 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
         .len()
         .saturating_sub(layout.scroll_row + layout.visible_rows.len());
 
-    // Top rule (borderless input area). Embeds calm in-place streaming status when active
-    // (zero layout shift, no yellow flash) and right-aligned `[copy]` + overflow indicator
-    // (`↑2 ↓3 · 6/11`) when the prompt is non-empty.
+    // Top rule (borderless input area) with a single right-aligned slot, so it never shifts
+    // layout. By priority: `[copy]` + overflow indicator (`↑2 ↓3 · 6/11`) when the prompt is
+    // non-empty, streaming status, lines hidden below the conversation viewport.
     let copy_label = " [copy] ";
     let copy_w = copy_label.width();
     let rule_style = Style::default().fg(rule_color);
     let mut right_spans: Vec<Span> = Vec::new();
     let mut right_w = 0usize;
+    let below = state.lines_below_viewport();
 
     if !state.input.is_empty() && full_w > copy_w + 2 {
         let mut indicator: Option<(String, String)> = None;
@@ -376,10 +399,46 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
             right_w = short_bw;
             right_spans = short_badge;
         }
+    } else if below > 0 {
+        let yellow = Style::default().fg(Color::Yellow);
+        let s = if below == 1 { "" } else { "s" };
+        let full = format!(" ↓ {below} more line{s} · PgDn ");
+        let short = format!(" ↓ {below} ");
+        if full_w >= full.width() + 4 {
+            right_w = full.width() + 2;
+            right_spans = vec![Span::styled(full, yellow), Span::styled("──", rule_style)];
+        } else if full_w >= short.width() + 2 {
+            right_w = short.width();
+            right_spans = vec![Span::styled(short, yellow)];
+        }
     }
 
-    let mut rule_spans: Vec<Span> = Vec::new();
-    rule_spans.push(Span::styled("─".repeat(full_w.saturating_sub(right_w)), rule_style));
+    let mut left_spans: Vec<Span> = Vec::new();
+    let mut left_w = 0usize;
+    // When drafting a prompt while streaming, keep a compact spinner on the left of the rule
+    // so `[copy]` on the right never hides active streaming/cancelling status.
+    if state.streaming && !state.input.is_empty() {
+        let frame = spinner_frame(state);
+        let badge = if state.cancelling {
+            Span::styled(
+                format!(" {frame} cancelling… "),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {frame} streaming "), Style::default().fg(Color::Cyan))
+        };
+        let bw = 2 + badge.content.width();
+        if full_w >= bw + right_w + 2 {
+            left_w = bw;
+            left_spans = vec![Span::styled("──", rule_style), badge];
+        }
+    }
+
+    let mut rule_spans: Vec<Span> = left_spans;
+    rule_spans.push(Span::styled(
+        "─".repeat(full_w.saturating_sub(left_w + right_w)),
+        rule_style,
+    ));
     rule_spans.extend(right_spans);
     if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
         meta.skip_copy = true;

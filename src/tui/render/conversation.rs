@@ -1,7 +1,7 @@
 //! Conversation viewport: per-block render cache, turn rules and the held prompt.
 
 use super::{
-    INDENT, LEFT, RIGHT, STUB_LEN, expand_tabs, margin_span, spinner_frame, truncate_with_ellipsis, wrap_prose,
+    INDENT, LEFT, RIGHT, STUB_LEN, expand_tabs, margin_span, truncate_with_ellipsis, wrap_prose,
 };
 use crate::tui::state::{AppState, Block, BranchBadge, FocusMode, RowCopyMeta, WrapJoin};
 use crate::tui::{markdown, tool_view};
@@ -774,32 +774,6 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
     };
     total_lines += placeholder.len();
 
-    // While waiting for the first reply chunk after a sent prompt, show a quiet inline
-    // thinking indicator right below the prompt instead of a dangling dashed stub.
-    let waiting: Option<CachedLine> = if state.streaming
-        && matches!(state.blocks.last(), Some(Block::User { .. }))
-    {
-        let label = if state.cancelling {
-            format!("{} cancelling…", spinner_frame(state))
-        } else {
-            format!("{} thinking…", spinner_frame(state))
-        };
-        let style = if state.cancelling {
-            Style::default().fg(Color::Red).add_modifier(Modifier::ITALIC)
-        } else {
-            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC)
-        };
-        Some(deco_line(Line::from(vec![
-            margin_span(LEFT + INDENT),
-            Span::styled(label, style),
-        ])))
-    } else {
-        None
-    };
-    if waiting.is_some() {
-        total_lines += 1;
-    }
-
     // 2. Resolve the viewport. A held prompt overlays the top rows, so the body below it
     //    starts at `scroll_top + held_height` and still ends at `total_lines` at the bottom.
     let viewport_height = area.height as usize;
@@ -841,8 +815,6 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
     for row in body_start..end {
         let (cl, block): (Option<&CachedLine>, Option<usize>) = if state.blocks.is_empty() {
             (placeholder.get(row), None)
-        } else if waiting.is_some() && row + 1 == total_lines {
-            (waiting.as_ref(), None)
         } else {
             let b = block_start_lines.partition_point(|&s| s <= row) - 1;
             let c = state.render_cache.entries[b]

@@ -2188,8 +2188,12 @@ pub async fn run_tui(
                 }
             }
             _ = title_spinner.tick(), if state.streaming || !state.subprocesses.is_empty() => {
-                // Only animates the OSC tab title; never triggers a full TUI redraw.
+                // Background procs only animate the OSC tab title; streaming also animates the
+                // inline spinner on the input top rule, which needs a redraw.
                 state.tick_title_spinner();
+                if state.streaming {
+                    dirty = true;
+                }
             }
             _ = tokio::time::sleep_until(pending_frame.unwrap_or(last_draw)), if pending_frame.is_some() => {
                 dirty = true;
