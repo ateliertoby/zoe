@@ -829,12 +829,17 @@ fn exec_reload(
 /// Reap what dead sessions left behind, start this session's orphan lease, and make fatal
 /// signals clean up too.
 fn start_process_hygiene() {
-    let reaped = zoe::procs::reap_dead_leases();
-    if !reaped.is_empty() {
-        eprintln!(
-            "[zoe] reaped {} orphan process group(s) from dead session(s)",
-            reaped.len()
-        );
+    let procs_cfg = zoe::config::load_file_config(None)
+        .map(|c| c.procs)
+        .unwrap_or_default();
+    if procs_cfg.reap_orphans_on_start {
+        let reaped = zoe::procs::reap_dead_leases();
+        if !reaped.is_empty() {
+            eprintln!(
+                "[zoe] reaped {} orphan process group(s) from dead session(s)",
+                reaped.len()
+            );
+        }
     }
     zoe::procs::init_lease();
     clean_up_on_fatal_signals();

@@ -182,6 +182,29 @@ impl Default for WebConfig {
     }
 }
 
+/// Subprocess hygiene (`[procs]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcsConfig {
+    /// Reap orphan process groups left behind by dead zoe sessions on startup (default true).
+    pub reap_orphans_on_start: bool,
+    /// Auto-terminate idle child subtrees after this many minutes of zero CPU activity
+    /// and no active ESTABLISHED TCP connections (default 0 = disabled).
+    pub idle_reap_mins: u64,
+    /// Case-insensitive command substrings that are never auto-reaped by the idle reaper.
+    pub keep_patterns: Vec<String>,
+}
+
+impl Default for ProcsConfig {
+    fn default() -> Self {
+        Self {
+            reap_orphans_on_start: true,
+            idle_reap_mins: 0,
+            keep_patterns: Vec::new(),
+        }
+    }
+}
+
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +218,7 @@ pub struct FileConfig {
     pub cache: CacheConfig,
     pub brief: BriefConfig,
     pub web: WebConfig,
+    pub procs: ProcsConfig,
     pub models: BTreeMap<String, ModelProfile>,
 }
 
@@ -208,6 +232,7 @@ impl Default for FileConfig {
             cache: CacheConfig::default(),
             brief: BriefConfig::default(),
             web: WebConfig::default(),
+            procs: ProcsConfig::default(),
             models: BTreeMap::new(),
         }
     }
@@ -1019,6 +1044,29 @@ fn is_local_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn procs_config_defaults_and_parses() {
+        for toml_str in ["", "[procs]\n"] {
+            let procs = toml::from_str::<FileConfig>(toml_str).unwrap().procs;
+            assert!(procs.reap_orphans_on_start);
+            assert_eq!(procs.idle_reap_mins, 0);
+            assert!(procs.keep_patterns.is_empty());
+        }
+
+        // Unset keys keep their defaults.
+        let cfg: FileConfig = toml::from_str("[procs]\nidle_reap_mins = 30\n").unwrap();
+        assert!(cfg.procs.reap_orphans_on_start);
+        assert_eq!(cfg.procs.idle_reap_mins, 30);
+
+        let cfg: FileConfig = toml::from_str(
+            "[procs]\nreap_orphans_on_start = false\nidle_reap_mins = 5\nkeep_patterns = [\"vite\", \"postgres\"]\n",
+        )
+        .unwrap();
+        assert!(!cfg.procs.reap_orphans_on_start);
+        assert_eq!(cfg.procs.idle_reap_mins, 5);
+        assert_eq!(cfg.procs.keep_patterns, ["vite", "postgres"]);
+    }
 
     #[test]
     fn profile_efforts_parse_and_resolve() {

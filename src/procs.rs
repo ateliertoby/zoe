@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Max display width of [`SubprocessInfo::label`].
 const LABEL_MAX_CHARS: usize = 72;
@@ -41,6 +42,8 @@ struct PsRow {
     pid: u32,
     ppid: u32,
     etime_secs: u64,
+    /// Only if the scan asked for it and it is readable.
+    cputime_centis: Option<u64>,
     command: String,
 }
 
@@ -113,9 +116,13 @@ fn ps_binary() -> &'static str {
 
 /// Run `ps`, returning its output and its own PID (so callers can drop the `ps` row itself).
 fn run_ps_with_pid() -> Option<(String, u32)> {
+    run_ps_format(PS_FORMAT)
+}
+
+fn run_ps_format(format: &str) -> Option<(String, u32)> {
     // `-A` (= BSD `-ax`) and `-ww` (no width truncation) behave the same on macOS and procps.
     let child = std::process::Command::new(ps_binary())
-        .args(["-A", "-ww", "-o", PS_FORMAT])
+        .args(["-A", "-ww", "-o", format])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -208,6 +215,11 @@ fn reap_pids(pids: &mut Vec<u32>) {
 }
 
 fn parse_rows(raw: &str) -> Vec<PsRow> {
+    parse_rows_with(raw, false)
+}
+
+/// Parse [`PS_FORMAT`] rows, or [`PS_IDLE_FORMAT`] ones if `with_cputime`.
+fn parse_rows_with(raw: &str, with_cputime: bool) -> Vec<PsRow> {
     raw.lines()
         .filter_map(|line| {
             let mut rest = line.trim_start();
@@ -220,6 +232,8 @@ fn parse_rows(raw: &str) -> Vec<PsRow> {
             let pid = next_field().parse().ok()?;
             let ppid = next_field().parse().ok()?;
             let stat = next_field().to_string();
+            let cputime_centis =
+                if with_cputime { parse_cputime_centis(next_field()) } else { None };
             let etime_secs = parse_etime(next_field())?;
             let command = rest.trim_end().to_string();
             // Zombies (`Z`, `Z+`; macOS `(agy)`, Linux `[agy] <defunct>`) have already exited:
@@ -228,6 +242,7 @@ fn parse_rows(raw: &str) -> Vec<PsRow> {
                 pid,
                 ppid,
                 etime_secs,
+                cputime_centis,
                 command,
             })
         })
@@ -252,7 +267,14 @@ fn children_map(rows: &[PsRow]) -> HashMap<u32, Vec<usize>> {
 /// the meaningful commands an operator cares about (oldest first). Pure: `log_path` is `None`.
 pub fn parse_ps_table(raw: &str, root_pid: u32) -> Vec<SubprocessInfo> {
     let rows = parse_rows(raw);
-    let kids = children_map(&rows);
+    fold_rows(&rows, &children_map(&rows), root_pid)
+}
+
+fn fold_rows(
+    rows: &[PsRow],
+    kids: &HashMap<u32, Vec<usize>>,
+    root_pid: u32,
+) -> Vec<SubprocessInfo> {
     let mut found: Vec<usize> = Vec::new();
     let mut visited: HashSet<u32> = HashSet::from([root_pid]);
     let mut stack: Vec<u32> = vec![root_pid];
@@ -276,7 +298,7 @@ pub fn parse_ps_table(raw: &str, root_pid: u32) -> Vec<SubprocessInfo> {
             let row = &rows[i];
             let mut label = summarize(&row.command);
             if zoe_subcommand(&row.command).is_some()
-                && let Some(child) = first_worker_child(&rows, &kids, row.pid)
+                && let Some(child) = first_worker_child(rows, kids, row.pid)
             {
                 label = format!("{label} → {child}");
             }
@@ -295,7 +317,14 @@ pub fn parse_ps_table(raw: &str, root_pid: u32) -> Vec<SubprocessInfo> {
 /// PIDs of every descendant of `root_pid` (unfiltered), from raw `ps` output.
 fn descendant_pids(raw: &str, root_pid: u32) -> HashSet<u32> {
     let rows = parse_rows(raw);
-    let kids = children_map(&rows);
+    descendants_in(&rows, &children_map(&rows), root_pid)
+}
+
+fn descendants_in(
+    rows: &[PsRow],
+    kids: &HashMap<u32, Vec<usize>>,
+    root_pid: u32,
+) -> HashSet<u32> {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack = vec![root_pid];
     while let Some(pid) = stack.pop() {
@@ -475,6 +504,47 @@ fn parse_etime(s: &str) -> Option<u64> {
         _ => return None,
     };
     Some(days * 86_400 + h * 3_600 + m * 60 + sec)
+}
+
+/// Parse `ps` `time` (macOS `mm:ss.cc` / `h:mm:ss`, Linux `[d-]hh:mm:ss`) into centiseconds.
+fn parse_cputime_centis(s: &str) -> Option<u64> {
+    fn num(s: &str) -> Option<u64> {
+        // `u64::from_str` alone would accept a leading `+`.
+        s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?
+    }
+    let (days, clock) = match s.split_once('-') {
+        Some((d, rest)) => (num(d)?, rest),
+        None => (0, s),
+    };
+    // macOS prints the locale's decimal separator.
+    let (clock, centis) = match clock.split_once(['.', ',']) {
+        Some((c, frac)) => {
+            let scale = match frac.len() {
+                1 => 10,
+                2 => 1,
+                _ => return None,
+            };
+            (c, num(frac)? * scale)
+        }
+        None => (clock, 0),
+    };
+    let parts: Vec<u64> = clock.split(':').map(num).collect::<Option<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [m, sec] => (0, *m, *sec),
+        [h, m, sec] => (*h, *m, *sec),
+        _ => return None,
+    };
+    if sec >= 60 {
+        return None;
+    }
+    days.checked_mul(24)?
+        .checked_add(h)?
+        .checked_mul(60)?
+        .checked_add(m)?
+        .checked_mul(60)?
+        .checked_add(sec)?
+        .checked_mul(100)?
+        .checked_add(centis)
 }
 
 /// Compact elapsed display: `18s`, `1m12s`, `1h05m`, `1d02h`.
@@ -802,6 +872,252 @@ fn terminate_descendants_of(root: u32, grace: std::time::Duration) {
     }
     #[cfg(not(unix))]
     let _ = (root, grace);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Idle reaper: terminates descendants that have done nothing for `[procs].idle_reap_mins`.
+// ---------------------------------------------------------------------------------------------
+
+/// Minimum time between two process-table polls of [`IdleReaper::tick`].
+const MIN_REAP_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// `lsof` can hang (e.g. on a dead network mount); give up after this long.
+const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`PS_FORMAT`] plus the accumulated CPU time.
+const PS_IDLE_FORMAT: &str = "pid=,ppid=,stat=,time=,etime=,command=";
+
+/// One idle subtree terminated by [`IdleReaper::tick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReapedIdle {
+    pub pid: u32,
+    pub label: String,
+    pub idle_secs: u64,
+}
+
+/// A meaningful descendant and the totals of the subtree it heads.
+#[derive(Debug, Clone)]
+struct IdleCandidate {
+    pid: u32,
+    label: String,
+    /// Age of the process; going backwards means the PID was recycled.
+    etime_secs: u64,
+    /// CPU time of the whole subtree.
+    cputime_centis: u64,
+    /// PIDs of the whole subtree, `pid` first.
+    pids: Vec<u32>,
+    /// Command lines of the whole subtree.
+    commands: Vec<String>,
+}
+
+#[derive(Debug)]
+struct IdleTrack {
+    last_cputime_centis: u64,
+    etime_secs: u64,
+    idle_since: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpActivity {
+    Established,
+    None,
+    /// Could not be determined: never kill on this.
+    Unknown,
+}
+
+/// Supervisor that terminates idle descendants. Poll [`IdleReaper::tick`] as often as convenient,
+/// from a thread that may block.
+pub struct IdleReaper {
+    idle_after: Duration,
+    /// Lowercased, non-empty.
+    keep_patterns: Vec<String>,
+    tracked: HashMap<u32, IdleTrack>,
+    last_poll: Option<Instant>,
+}
+
+impl IdleReaper {
+    pub fn new(cfg: &crate::config::ProcsConfig) -> Self {
+        Self {
+            idle_after: Duration::from_secs(cfg.idle_reap_mins.saturating_mul(60)),
+            keep_patterns: cfg
+                .keep_patterns
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| p.to_lowercase())
+                .collect(),
+            tracked: HashMap::new(),
+            last_poll: None,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.idle_after.is_zero()
+    }
+
+    /// Terminate the descendants of `root_pid` that have been idle for long enough. A cheap no-op
+    /// when disabled or within [`MIN_REAP_POLL_INTERVAL`] of the last poll; otherwise blocking.
+    pub fn tick(&mut self, root_pid: u32) -> Vec<ReapedIdle> {
+        let now = Instant::now();
+        if !self.poll_due(now) {
+            return Vec::new();
+        }
+        let Some((raw, _)) = run_ps_format(PS_IDLE_FORMAT) else {
+            return Vec::new();
+        };
+        let candidates = idle_candidates(&raw, root_pid);
+        self.evaluate_candidates(now, &candidates, established_tcp, terminate_process)
+    }
+
+    /// Whether to poll at `now`; if so, starts the next throttling interval.
+    fn poll_due(&mut self, now: Instant) -> bool {
+        let due = self.is_enabled()
+            && self
+                .last_poll
+                .is_none_or(|t| now.duration_since(t) >= MIN_REAP_POLL_INTERVAL);
+        if due {
+            self.last_poll = Some(now);
+        }
+        due
+    }
+
+    /// Reaping a candidate takes its whole subtree down, so a match anywhere in it counts.
+    fn is_kept(&self, c: &IdleCandidate) -> bool {
+        c.commands.iter().any(|cmd| {
+            let cmd = cmd.to_lowercase();
+            self.keep_patterns.iter().any(|p| cmd.contains(p))
+        })
+    }
+
+    fn evaluate_candidates(
+        &mut self,
+        now: Instant,
+        candidates: &[IdleCandidate],
+        mut has_active_tcp: impl FnMut(&[u32]) -> TcpActivity,
+        mut kill: impl FnMut(u32) -> io::Result<()>,
+    ) -> Vec<ReapedIdle> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let candidates: Vec<&IdleCandidate> =
+            candidates.iter().filter(|c| !self.is_kept(c)).collect();
+        let present: HashSet<u32> = candidates.iter().map(|c| c.pid).collect();
+        self.tracked.retain(|pid, _| present.contains(pid));
+
+        let mut reaped = Vec::new();
+        for c in candidates {
+            let track = self.tracked.entry(c.pid).or_insert(IdleTrack {
+                last_cputime_centis: c.cputime_centis,
+                etime_secs: c.etime_secs,
+                idle_since: now,
+            });
+            let recycled = c.etime_secs < track.etime_secs;
+            track.etime_secs = c.etime_secs;
+            if recycled || c.cputime_centis != track.last_cputime_centis {
+                track.last_cputime_centis = c.cputime_centis;
+                track.idle_since = now;
+            }
+            let idle = now.duration_since(track.idle_since);
+            if idle < self.idle_after {
+                continue;
+            }
+            match has_active_tcp(&c.pids) {
+                TcpActivity::Established => track.idle_since = now,
+                TcpActivity::Unknown => {}
+                TcpActivity::None => {
+                    self.tracked.remove(&c.pid);
+                    // An error means it exited by itself meanwhile, or cannot be signalled.
+                    if kill(c.pid).is_ok() {
+                        reaped.push(ReapedIdle {
+                            pid: c.pid,
+                            label: c.label.clone(),
+                            idle_secs: idle.as_secs(),
+                        });
+                    }
+                }
+            }
+        }
+        reaped
+    }
+}
+
+/// Meaningful descendants of `root_pid` in [`PS_IDLE_FORMAT`] output. A subtree with an unreadable
+/// CPU time is left out, as it cannot be proven idle.
+fn idle_candidates(raw: &str, root_pid: u32) -> Vec<IdleCandidate> {
+    let rows = parse_rows_with(raw, true);
+    let kids = children_map(&rows);
+    let by_pid: HashMap<u32, &PsRow> = rows.iter().map(|r| (r.pid, r)).collect();
+    fold_rows(&rows, &kids, root_pid)
+        .into_iter()
+        .filter_map(|info| {
+            let mut pids = vec![info.pid];
+            pids.extend(descendants_in(&rows, &kids, info.pid));
+            let subtree: Vec<&PsRow> = pids.iter().filter_map(|p| by_pid.get(p).copied()).collect();
+            Some(IdleCandidate {
+                pid: info.pid,
+                label: info.label,
+                etime_secs: by_pid.get(&info.pid)?.etime_secs,
+                cputime_centis: subtree.iter().map(|r| r.cputime_centis).sum::<Option<u64>>()?,
+                commands: subtree.iter().map(|r| r.command.clone()).collect(),
+                pids,
+            })
+        })
+        .collect()
+}
+
+/// Trusted absolute path of `lsof` (see [`ps_binary`]), if installed.
+fn lsof_binary() -> Option<&'static str> {
+    ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
+/// Does any of `pids` hold an `ESTABLISHED` TCP connection? Without `lsof` there is no way to
+/// tell, and CPU time alone decides.
+fn established_tcp(pids: &[u32]) -> TcpActivity {
+    let Some(lsof) = lsof_binary() else {
+        return TcpActivity::None;
+    };
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let child = std::process::Command::new(lsof)
+        // `-w`: warnings would be indistinguishable from errors.
+        .args(["-w", "-nP", "-a", "-p", &list.join(","), "-iTCP", "-sTCP:ESTABLISHED"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        return TcpActivity::Unknown;
+    };
+    let deadline = Instant::now() + LSOF_TIMEOUT;
+    // Output that overflows the pipe also ends in the timeout, which errs on the safe side.
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            // Reap it elsewhere: one stuck in the kernel may take a while to die.
+            std::thread::spawn(move || child.wait());
+            return TcpActivity::Unknown;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match child.wait_with_output() {
+        Ok(out) => interpret_lsof(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        Err(_) => TcpActivity::Unknown,
+    }
+}
+
+/// `lsof` exits with 1 both on errors and when any listed PID has nothing to report.
+fn interpret_lsof(code: Option<i32>, stdout: &str, stderr: &str) -> TcpActivity {
+    if stdout.contains("ESTABLISHED") {
+        TcpActivity::Established
+    } else if matches!(code, Some(0 | 1)) && stdout.trim().is_empty() && stderr.trim().is_empty() {
+        TcpActivity::None
+    } else {
+        TcpActivity::Unknown
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1784,5 +2100,239 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert!(lease::reap_dead_leases_in_dir(dir.path(), 1).is_empty());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn cputime_parsing() {
+        // macOS (the decimal separator follows the locale).
+        assert_eq!(parse_cputime_centis("0:01.23"), Some(123));
+        assert_eq!(parse_cputime_centis("0:01,23"), Some(123));
+        assert_eq!(parse_cputime_centis("12:34.56"), Some(75_456));
+        assert_eq!(parse_cputime_centis("123:00.00"), Some(738_000));
+        assert_eq!(parse_cputime_centis("1:02:03"), Some(372_300));
+        assert_eq!(parse_cputime_centis("0:00.5"), Some(50));
+        // Linux.
+        assert_eq!(parse_cputime_centis("00:00:05"), Some(500));
+        assert_eq!(parse_cputime_centis("2-03:04:05"), Some(18_384_500));
+        for bad in [
+            "", "-", "5", "a:b", "1:2:3:4", "0:60", "0:-1", "+1:00", "0:01.", "0:01.234", "0:01.x",
+            ":", "1-", "x-00:00:01", "99999999999999999-00:00:00",
+        ] {
+            assert_eq!(parse_cputime_centis(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn idle_candidates_sum_subtree_cpu_and_skip_plumbing() {
+        let raw = [
+            "  100     1 S  9:00.00 01:00:00 /usr/local/bin/zoe",
+            "  110   100 S  5:00.00    59:00 agy acp",
+            "  120   110 S  0:00.10    01:12 /bin/zsh -c cargo build",
+            "  121   120 S  0:01.00    01:11 cargo build",
+            "  122   121 S  0:02.50    00:30 rustc a",
+            "  123   122 R  1:00.25    00:20 ld b",
+            "  124   121 Z  0:07.00    00:30 (rustc)",
+            "  130   100 S  0:04.00    10:00 claude -p --input-format stream-json",
+            "  140   100 S  0:00.00    00:40 -zsh",
+            // Unreadable CPU time below 150: cannot be proven idle.
+            "  150   100 S  0:00.00    00:40 sleep 60",
+            "  151   150 S        -    00:40 sleep 61",
+            "  555     1 S  0:00.00    05:00 unrelated",
+        ]
+        .join("\n");
+        let found = idle_candidates(&raw, ROOT);
+        assert_eq!(found.len(), 1);
+        let c = &found[0];
+        assert_eq!((c.pid, c.label.as_str(), c.etime_secs), (121, "cargo build", 71));
+        assert_eq!(c.cputime_centis, 100 + 250 + 6_025);
+        assert_eq!(c.pids[0], 121);
+        assert_eq!(c.pids.iter().copied().collect::<HashSet<_>>(), HashSet::from([121, 122, 123]));
+        assert_eq!(
+            c.commands.iter().map(String::as_str).collect::<HashSet<_>>(),
+            HashSet::from(["cargo build", "rustc a", "ld b"])
+        );
+    }
+
+    #[test]
+    fn lsof_output_interpretation() {
+        let line = "node 1 u 20u IPv4 0x0 0t0 TCP 127.0.0.1:1->127.0.0.1:2 (ESTABLISHED)\n";
+        assert_eq!(interpret_lsof(Some(0), line, ""), TcpActivity::Established);
+        // Another listed PID had nothing to report.
+        assert_eq!(interpret_lsof(Some(1), line, ""), TcpActivity::Established);
+        assert_eq!(interpret_lsof(Some(1), "", ""), TcpActivity::None);
+        assert_eq!(interpret_lsof(Some(1), "", "lsof: illegal option\n"), TcpActivity::Unknown);
+        assert_eq!(interpret_lsof(None, "", ""), TcpActivity::Unknown);
+        assert_eq!(interpret_lsof(Some(2), "", ""), TcpActivity::Unknown);
+    }
+
+    fn mins(n: u64) -> Duration {
+        Duration::from_secs(n * 60)
+    }
+
+    fn reaper(idle_reap_mins: u64, keep: &[&str]) -> IdleReaper {
+        IdleReaper::new(&crate::config::ProcsConfig {
+            idle_reap_mins,
+            keep_patterns: keep.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        })
+    }
+
+    fn candidate(pid: u32, command: &str, cputime_centis: u64) -> IdleCandidate {
+        IdleCandidate {
+            pid,
+            label: command.to_string(),
+            etime_secs: 1_000,
+            cputime_centis,
+            pids: vec![pid, pid + 1],
+            commands: vec![command.to_string()],
+        }
+    }
+
+    /// Evaluate with a fixed TCP state; returns the reaped entries and every killed PID.
+    fn evaluate(
+        r: &mut IdleReaper,
+        now: Instant,
+        candidates: &[IdleCandidate],
+        tcp: TcpActivity,
+    ) -> (Vec<ReapedIdle>, Vec<u32>) {
+        let mut killed = Vec::new();
+        let reaped = r.evaluate_candidates(now, candidates, |_| tcp, |pid| {
+            killed.push(pid);
+            Ok(())
+        });
+        (reaped, killed)
+    }
+
+    #[test]
+    fn idle_reaper_disabled_by_default() {
+        let mut r = reaper(0, &[]);
+        assert!(!r.is_enabled());
+        assert!(reaper(1, &[]).is_enabled());
+        assert!(r.tick(std::process::id()).is_empty());
+        assert!(r.last_poll.is_none());
+        let t0 = Instant::now();
+        for now in [t0, t0 + mins(600)] {
+            let (reaped, killed) = evaluate(&mut r, now, &[candidate(7, "x", 5)], TcpActivity::None);
+            assert!(reaped.is_empty() && killed.is_empty());
+        }
+        assert!(r.tracked.is_empty());
+    }
+
+    #[test]
+    fn idle_reaper_throttles_polls() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        assert!(r.poll_due(t0));
+        assert!(!r.poll_due(t0 + Duration::from_secs(29)));
+        assert!(r.poll_due(t0 + Duration::from_secs(30)));
+        assert!(!r.poll_due(t0 + Duration::from_secs(59)));
+    }
+
+    #[test]
+    fn idle_reaper_reaps_only_after_unchanged_cpu_for_idle_after() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let c = [candidate(7, "vite", 5)];
+        let just_before = t0 + mins(10) - Duration::from_secs(1);
+        for now in [t0, t0 + mins(5), just_before] {
+            assert_eq!(evaluate(&mut r, now, &c, TcpActivity::None), (vec![], vec![]));
+        }
+        let mut asked = Vec::new();
+        let reaped = r.evaluate_candidates(
+            t0 + mins(10),
+            &c,
+            |pids| {
+                asked.push(pids.to_vec());
+                TcpActivity::None
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(reaped, [ReapedIdle { pid: 7, label: "vite".into(), idle_secs: 600 }]);
+        assert_eq!(asked, [vec![7, 8]], "the whole subtree is checked for connections");
+        assert!(r.tracked.is_empty());
+    }
+
+    #[test]
+    fn idle_reaper_resets_when_cpu_advances() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        evaluate(&mut r, t0, &[candidate(7, "x", 5)], TcpActivity::None);
+        let busy = [candidate(7, "x", 6)];
+        assert!(evaluate(&mut r, t0 + mins(10), &busy, TcpActivity::None).1.is_empty());
+        assert!(evaluate(&mut r, t0 + mins(19), &busy, TcpActivity::None).1.is_empty());
+        assert_eq!(evaluate(&mut r, t0 + mins(20), &busy, TcpActivity::None).1, [7]);
+
+        // A total that drops (a busy child exited) is activity too.
+        let mut r = reaper(10, &[]);
+        evaluate(&mut r, t0, &busy, TcpActivity::None);
+        let less = [candidate(7, "x", 1)];
+        assert!(evaluate(&mut r, t0 + mins(10), &less, TcpActivity::None).1.is_empty());
+    }
+
+    #[test]
+    fn idle_reaper_spares_active_tcp_and_resets_timer() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let c = [candidate(7, "x", 5)];
+        evaluate(&mut r, t0, &c, TcpActivity::None);
+        assert!(evaluate(&mut r, t0 + mins(10), &c, TcpActivity::Established).1.is_empty());
+        assert!(evaluate(&mut r, t0 + mins(19), &c, TcpActivity::None).1.is_empty());
+        assert_eq!(evaluate(&mut r, t0 + mins(20), &c, TcpActivity::None).1, [7]);
+    }
+
+    #[test]
+    fn idle_reaper_skips_cycle_when_tcp_is_unknown() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let c = [candidate(7, "x", 5)];
+        evaluate(&mut r, t0, &c, TcpActivity::None);
+        assert!(evaluate(&mut r, t0 + mins(10), &c, TcpActivity::Unknown).1.is_empty());
+        // The timer was not reset: the next conclusive answer decides.
+        assert_eq!(evaluate(&mut r, t0 + mins(11), &c, TcpActivity::None).1, [7]);
+    }
+
+    #[test]
+    fn idle_reaper_respects_keep_patterns() {
+        let mut r = reaper(10, &["", "  ", "ViTe"]);
+        let t0 = Instant::now();
+        let mut parent = candidate(30, "npm run dev", 5);
+        parent.commands.push("node .bin/vite".into());
+        let c = [candidate(10, "node /x/VITE --port 1", 5), candidate(20, "sleep 60", 5), parent];
+        evaluate(&mut r, t0, &c, TcpActivity::None);
+        assert_eq!(evaluate(&mut r, t0 + mins(10), &c, TcpActivity::None).1, [20]);
+    }
+
+    #[test]
+    fn idle_reaper_prunes_exited_pids() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let (a, b) = (candidate(7, "a", 5), candidate(17, "b", 5));
+        evaluate(&mut r, t0, &[a.clone(), b.clone()], TcpActivity::None);
+        assert_eq!(r.tracked.len(), 2);
+        evaluate(&mut r, t0 + mins(1), std::slice::from_ref(&b), TcpActivity::None);
+        assert_eq!(r.tracked.keys().copied().collect::<Vec<_>>(), [17]);
+        // Back under the same PID: starts from scratch.
+        assert_eq!(evaluate(&mut r, t0 + mins(10), &[a, b], TcpActivity::None).1, [17]);
+    }
+
+    #[test]
+    fn idle_reaper_restarts_for_recycled_pid() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let mut c = candidate(7, "x", 0);
+        evaluate(&mut r, t0, std::slice::from_ref(&c), TcpActivity::None);
+        c.etime_secs = 3;
+        assert!(evaluate(&mut r, t0 + mins(10), &[c], TcpActivity::None).1.is_empty());
+    }
+
+    #[test]
+    fn idle_reaper_does_not_report_failed_kills() {
+        let mut r = reaper(10, &[]);
+        let t0 = Instant::now();
+        let c = [candidate(7, "x", 5)];
+        evaluate(&mut r, t0, &c, TcpActivity::None);
+        let fail = |_| Err(io::Error::from(io::ErrorKind::NotFound));
+        let reaped = r.evaluate_candidates(t0 + mins(10), &c, |_| TcpActivity::None, fail);
+        assert!(reaped.is_empty() && r.tracked.is_empty());
     }
 }

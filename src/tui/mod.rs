@@ -43,6 +43,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
@@ -2088,6 +2089,8 @@ pub async fn run_tui(
     title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut proc_poll = tokio::time::interval(PROC_POLL_INTERVAL);
     proc_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let procs_cfg = reload_config().map(|c| c.procs).unwrap_or_default();
+    let idle_reaper = Arc::new(Mutex::new(crate::procs::IdleReaper::new(&procs_cfg)));
     let mut proc_scan: Option<tokio::task::JoinHandle<ProcScan>> = None;
     // Background `! <cmd>` jobs.
     let (shell_ev_tx, mut shell_ev_rx) = mpsc::unbounded_channel::<ShellEvent>();
@@ -2223,7 +2226,7 @@ pub async fn run_tui(
                 }
             }
             _ = proc_poll.tick(), if proc_scan.is_none() => {
-                proc_scan = Some(spawn_proc_scan(&mut state));
+                proc_scan = Some(spawn_proc_scan(&mut state, &idle_reaper));
                 // Tick the elapsed time in the shell panel.
                 dirty |= state.visible_shell_job().is_some_and(|j| j.is_running());
             }
@@ -2273,10 +2276,14 @@ struct ProcScan {
     /// Live log tail for `(pid, lines)` when the `/ps` log pane is open.
     tail: Option<(u32, Vec<String>)>,
     killed: Option<(u32, Result<(), String>)>,
+    reaped_idle: Vec<crate::procs::ReapedIdle>,
 }
 
-/// Run `ps` (and any queued kill) on the blocking pool so the event loop never stalls.
-fn spawn_proc_scan(state: &mut AppState) -> tokio::task::JoinHandle<ProcScan> {
+/// Run `ps` (and any queued kill or idle reaping) on the blocking pool so the event loop never stalls.
+fn spawn_proc_scan(
+    state: &mut AppState,
+    idle_reaper: &Arc<Mutex<crate::procs::IdleReaper>>,
+) -> tokio::task::JoinHandle<ProcScan> {
     let tail = match &state.overlay {
         Overlay::Procs(m) => m
             .tail_path(&state.subprocesses)
@@ -2285,11 +2292,17 @@ fn spawn_proc_scan(state: &mut AppState) -> tokio::task::JoinHandle<ProcScan> {
         _ => None,
     };
     let kill = state.pending_kill.take();
+    let idle_reaper = Arc::clone(idle_reaper);
     tokio::task::spawn_blocking(move || {
         let killed = kill.map(|pid| {
             let res = crate::procs::terminate_process(pid).map_err(|e| e.to_string());
             (pid, res)
         });
+        // Before the scan, so that reaped processes are no longer listed.
+        let reaped_idle = {
+            let mut reaper = idle_reaper.lock().unwrap_or_else(|e| e.into_inner());
+            if reaper.is_enabled() { reaper.tick(std::process::id()) } else { Vec::new() }
+        };
         let procs = crate::procs::scan_descendants(std::process::id());
         let tail = tail.map(|(pid, path)| {
             let lines =
@@ -2300,6 +2313,7 @@ fn spawn_proc_scan(state: &mut AppState) -> tokio::task::JoinHandle<ProcScan> {
             procs,
             tail,
             killed,
+            reaped_idle,
         }
     })
 }
@@ -2312,6 +2326,18 @@ fn apply_proc_scan(state: &mut AppState, scan: ProcScan) -> bool {
             Ok(()) => state.set_status_notice(format!("Sent SIGTERM to PID {pid}")),
             Err(e) => state.set_status_notice(format!("kill PID {pid} failed: {e}")),
         }
+        dirty = true;
+    }
+    for r in &scan.reaped_idle {
+        state.push_notice(
+            format!(
+                "[procs] reaped idle {} (pid {}, idle {})",
+                r.label,
+                r.pid,
+                crate::procs::format_elapsed(r.idle_secs)
+            ),
+            false,
+        );
         dirty = true;
     }
     dirty |= state.set_subprocesses(scan.procs);
