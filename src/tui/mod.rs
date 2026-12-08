@@ -2806,7 +2806,7 @@ fn handle_term_event(
                     {
                         // Single click on a code/math block header or prompt `[copy]` copies verbatim.
                         let kind = if state.last_input_top_row > 0
-                            && anchor_row >= state.last_input_top_row
+                            && anchor_row == state.last_input_top_row
                         {
                             "prompt"
                         } else if state

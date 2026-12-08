@@ -140,8 +140,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         .constraints([
             Constraint::Length(header_height), // Header (1 row wide, up to 2 rows narrow)
             Constraint::Min(5),                // Conversation viewport
-            Constraint::Length(status_height), // Status / scroll hint (1 row wide, up to 2 rows narrow)
-            Constraint::Length(input_height),  // Input box
+            Constraint::Length(input_height),  // Input box (top rule separates conversation)
+            Constraint::Length(status_height), // Status / scroll hint (bottom-most bar)
         ])
         .split(area);
 
@@ -154,26 +154,26 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.visible_row_blocks.resize(screen_h, None);
     state.visible_seam = None;
     state.visible_badges.clear();
-    state.last_input_top_row = chunks[3].y as usize;
+    state.last_input_top_row = chunks[2].y as usize;
 
     draw_bar(frame, chunks[0], state, header_rows);
     draw_conversation(frame, chunks[1], state);
+    match rewind_bar {
+        Some(bar) => draw_bar(frame, chunks[2], state, bar),
+        None => draw_input(frame, chunks[2], state, &input_layout),
+    }
     // Build the status bar *after* `draw_conversation` so `lines_below_viewport()` is fresh
     // on the current frame (no 1-frame lag).
     let (status_rows, procs_pill_rel) =
-        build_status_rows(state, chunks[2].width as usize, chunks[2].height.max(1) as usize);
+        build_status_rows(state, chunks[3].width as usize, chunks[3].height.max(1) as usize);
     state.procs_pill_span = procs_pill_rel.and_then(|(row_idx, c0, c1)| {
-        (row_idx < chunks[2].height as usize)
-            .then_some((chunks[2].y as usize + row_idx, c0, c1))
+        (row_idx < chunks[3].height as usize)
+            .then_some((chunks[3].y as usize + row_idx, c0, c1))
     });
-    draw_bar(frame, chunks[2], state, status_rows);
-    match rewind_bar {
-        Some(bar) => draw_bar(frame, chunks[3], state, bar),
-        None => draw_input(frame, chunks[3], state, &input_layout),
-    }
+    draw_bar(frame, chunks[3], state, status_rows);
     draw_rewind_pane(frame, area, state);
     if let Some(menu) = state.active_slash_menu() {
-        draw_slash_menu(frame, chunks[0], chunks[3], state, &menu);
+        draw_slash_menu(frame, chunks[0], chunks[2], state, &menu);
     }
 
     state.procs_list_rect = None;
@@ -2472,8 +2472,8 @@ mod tests {
         st.selection_head = Some((0, 3));
         assert_eq!(st.extract_selected_text().as_deref(), Some("zoe"));
 
-        // 2. Status bar (row right above the prompt rule) is drag-copyable.
-        let status_row = st.last_input_top_row - 1;
+        // 2. Status bar (bottom row, below the prompt box) is drag-copyable.
+        let status_row = st.visible_row_texts.len() - 1;
         st.selection_anchor = Some((status_row, 1));
         st.selection_head = Some((status_row, 6));
         assert_eq!(st.extract_selected_text().as_deref(), Some("BROWSE"));
@@ -2577,7 +2577,7 @@ mod tests {
         let sent = row_of(&st, |r| r.starts_with("❯ the quick"));
         let input = st.last_input_top_row + 1;
         let mut n = 0;
-        while st.visible_row_texts[input + n].starts_with(|c| c == '❯' || c == ' ')
+        while st.visible_row_meta[input + n].gutter_cols == 2
             && !st.visible_row_texts[input + n].is_empty()
         {
             let (a, b) = (&st.visible_row_texts[sent + n], &st.visible_row_texts[input + n]);
@@ -2725,9 +2725,8 @@ mod tests {
         let arrow_col = seam_text[..seam_text.find('↑').unwrap()].width() as u16;
         assert_eq!(buf[(arrow_col, seam_row as u16)].fg, Color::Cyan);
 
-        // The final line is still on screen, directly above the (1- or 2-row) status bar.
-        let status_start = row_of(&st, |r| r.starts_with("Enter:send"));
-        assert_eq!(st.visible_row_texts[status_start - 1], "  THE END");
+        // The final line is still on screen, directly above the input box's top rule.
+        assert_eq!(st.visible_row_texts[st.last_input_top_row - 1], "  THE END");
         assert_eq!(st.lines_below_viewport(), 0);
 
         // Hidden-row count matches the scroll geometry: total minus what is visible.
@@ -2932,11 +2931,11 @@ mod tests {
             log_path: None,
         }];
 
-        // Wide window: 1-row header + 1-row status bar (unchanged).
-        draw_once(&mut st, 160, 30);
+        // Wide window: 1-row header + 1-row status bar at bottom (2 input rows sit above it).
+        draw_once(&mut st, 200, 30);
         assert!(st.visible_row_texts[0].contains("shield:on"));
         assert!(st.visible_row_texts[0].contains("5h: 12%"));
-        assert_eq!(st.last_input_top_row, 28); // 30 - 2 input rows
+        assert_eq!(st.last_input_top_row, 27); // 30 - 1 status row - 2 input rows
 
         // Narrow-and-tall window: header and status bar each expand to 2 rows.
         let buf = draw_once(&mut st, 64, 30);
@@ -2946,13 +2945,14 @@ mod tests {
         assert!(!st.visible_row_texts[0].contains("5h: 12%"), "wrapped onto row 2");
         assert!(st.visible_row_texts[1].contains("5h: 12%"));
 
-        // Status bar wraps onto 2 rows and procs_pill_span matches exact screen coords.
+        // Status bar wraps onto 2 rows at bottom and procs_pill_span matches exact screen coords.
         let (pill_row, c0, c1) = st.procs_pill_span.expect("procs pill span");
         let on_screen: String = (c0..=c1)
             .map(|x| buf[(x, pill_row as u16)].symbol().to_string())
             .collect();
         assert!(on_screen.starts_with(" ⚙ cargo build") && on_screen.ends_with("12s "), "{on_screen:?}");
-        let status_start = st.last_input_top_row - 2;
+        let status_start = st.visible_row_texts.len() - 2;
+        assert_eq!(st.last_input_top_row, status_start - 2);
         assert!(pill_row == status_start || pill_row == status_start + 1);
         let status_joined = format!(
             "{}\n{}",
@@ -2961,9 +2961,9 @@ mod tests {
         );
         assert!(status_joined.contains("● streaming") && status_joined.contains("/reload"));
 
-        // Short window (< 14 rows): stays 1 row each so conversation viewport isn't starved.
+        // Short window (< 16 rows): stays 1 row each so conversation viewport isn't starved.
         draw_once(&mut st, 64, 12);
-        assert_eq!(st.last_input_top_row, 10);
+        assert_eq!(st.last_input_top_row, 9); // 12 - 1 status row - 2 input rows
         assert!(st.visible_row_texts[0].contains("zoe"));
         assert!(!st.visible_row_texts[1].contains("5h: 12%"));
     }
