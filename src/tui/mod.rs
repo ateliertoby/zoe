@@ -2907,7 +2907,18 @@ fn handle_term_event(
                         })
                         .and_then(|m| m.code_block_id)
                     {
-                        state.toggle_code_wide(id);
+                        if state.toggle_code_wide(id) {
+                            if state.code_pan_x.contains_key(&id) {
+                                // Focus the unwrapped block so `←`/`→` immediately pan it.
+                                state.focus = FocusMode::Browse;
+                                state.selected_block = None;
+                                state.selected_code = Some(id);
+                            } else if state.focus == FocusMode::Browse
+                                && state.selected_code == Some(id)
+                            {
+                                state.focus = FocusMode::Input;
+                            }
+                        }
                     } else if let Some(payload) = state
                         .visible_row_meta
                         .get(anchor_row)
@@ -3829,6 +3840,8 @@ mod tests {
             assert_eq!(label, "[wide]");
             d.click(c1, hdr);
             assert!(matches!(d.st.overlay, super::Overlay::None));
+            assert_eq!(d.st.focus, super::FocusMode::Browse);
+            assert_eq!(d.st.selected_code, Some(WIDE_ID));
             assert_eq!(d.st.code_pan_x.get(&WIDE_ID), Some(&0));
 
             let hdr = d.row("[wrap]");
@@ -3839,9 +3852,9 @@ mod tests {
             assert_eq!(rows[hdr + 2], "  │         short      # gap");
             assert!(rows[hdr + 3].contains("tail"));
 
-            // Drag-copy yields the visible code without indicators.
-            d.st.pan_code(WIDE_ID, 4);
-            d.draw();
+            // Arrow keys immediately pan after clicking `[wide]`; drag-copy strips indicators.
+            d.press(crossterm::event::KeyCode::Right);
+            assert_eq!(d.st.code_pan_x.get(&WIDE_ID), Some(&4));
             assert_eq!(d.st.visible_row_texts[hdr + 1], format!("  │◀{}▶", &code[4..57]));
             d.st.selection_anchor = Some((hdr + 1, 0));
             d.st.selection_head = Some((hdr + 2, 59));
@@ -3853,6 +3866,7 @@ mod tests {
 
             d.click(d.st.visible_row_meta[hdr].view_col_range.unwrap().0, hdr);
             assert!(d.st.code_pan_x.is_empty());
+            assert_eq!(d.st.focus, super::FocusMode::Input);
             assert_eq!(d.st.visible_row_texts, wrapped);
         }
     }
