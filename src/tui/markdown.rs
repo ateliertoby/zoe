@@ -2,13 +2,16 @@
 //!
 //! Renders headings, fenced code blocks, CJK-aware wrapped/aligned tables, bullet/numbered lists
 //! with hanging indents, blockquotes, horizontal rules, and inline styles (`**bold**`, `*italic*`,
-//! `` `code` ``, `[label](url)`) into `ratatui::text::Line<'static>`. Safe for partial streaming
-//! chunks (unclosed fences or inline delimiters fall back cleanly to literal text).
+//! `` `code` ``, `[label](url)`, LaTeX math) into `ratatui::text::Line<'static>`. Safe for partial
+//! streaming chunks (unclosed fences or inline delimiters fall back cleanly to literal text).
 
+use super::math;
 use super::state::{RowCopyMeta, WrapJoin};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const MATH_COLOR: Color = Color::LightCyan;
 
 /// A rendered Markdown visual line paired with copy metadata (gutter width, soft-wrap join,
 /// and optional one-click copy payload for fenced code blocks).
@@ -68,7 +71,14 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 2. Markdown table (header row + separator row `| --- | --- |`)
+        // 2. Display math block ($$...$$ or \[...\]); an unclosed one stays literal text.
+        if let Some((body, tail, consumed)) = parse_display_math(&raw_lines[i..]) {
+            render_math_block(&body, &tail, width, &mut out);
+            i += consumed;
+            continue;
+        }
+
+        // 3. Markdown table (header row + separator row `| --- | --- |`)
         if i + 1 < raw_lines.len()
             && looks_like_table_row(trimmed)
             && is_table_separator(raw_lines[i + 1].trim())
@@ -91,7 +101,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 3. Horizontal rule (---, ***, ___)
+        // 4. Horizontal rule (---, ***, ___)
         if is_horizontal_rule(trimmed) {
             let rule_w = width.min(60);
             out.push(MarkdownLine::plain(Line::from(Span::styled(
@@ -102,7 +112,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 4. ATX Heading (# .. ######)
+        // 5. ATX Heading (# .. ######)
         if let Some((level, content)) = parse_heading(trimmed) {
             let base = match level {
                 1 => Style::default()
@@ -132,7 +142,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 5. Blockquote (> ...)
+        // 6. Blockquote (> ...)
         if let Some(rest) = parse_blockquote(line) {
             let prefix = Span::styled("▎ ", Style::default().fg(Color::DarkGray));
             let base = Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC);
@@ -157,7 +167,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 6. Bullet or ordered list item
+        // 7. Bullet or ordered list item
         if let Some((indent, marker, content)) = parse_list_item(line) {
             let indent_spaces = " ".repeat(indent.min(width / 3));
             let prefix_w = indent_spaces.width() + marker.width();
@@ -199,7 +209,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
             continue;
         }
 
-        // 7. Regular paragraph line with inline markdown
+        // 8. Regular paragraph line with inline markdown
         let spans = parse_inline(line, Style::default());
         for (wrapped, wrap_join) in wrap_spans_with_join(&spans, width, width) {
             out.push(MarkdownLine {
@@ -337,6 +347,193 @@ fn render_code_block(
                 },
             });
         }
+    }
+}
+
+/// Byte offset of the first unescaped `close` delimiter (`$$`, `\]` or `\)`) in `s`.
+fn find_math_close(s: &str, close: &str) -> Option<usize> {
+    let mut j = 0usize;
+    while j < s.len() {
+        if s[j..].starts_with(close) {
+            return Some(j);
+        }
+        if s.as_bytes()[j] == b'\\' {
+            j += 1;
+        }
+        j += s[j..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// Recognize a closed display math block starting at `lines[0]`, returning its raw LaTeX body,
+/// any punctuation trailing the closer, and the number of source lines consumed.
+///
+/// A block cannot span a fenced code block, or a blank line other than directly inside its
+/// delimiters, so a stray opener never swallows the paragraphs that follow it.
+fn parse_display_math(lines: &[&str]) -> Option<(String, String, usize)> {
+    let first = lines.first()?.trim();
+    let (first, close) = if let Some(rest) = first.strip_prefix("$$") {
+        (rest, "$$")
+    } else {
+        (first.strip_prefix("\\[")?, "\\]")
+    };
+
+    let mut body: Vec<&str> = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = if idx == 0 { first } else { raw.trim() };
+        if let Some(end) = find_math_close(line, close) {
+            // Only sentence punctuation may trail the closer; prose makes it inline math.
+            let tail = line[end + close.len()..].trim();
+            if !matches!(tail, "" | "." | "," | ";" | ":" | "。" | "，" | "；" | "：") {
+                return None;
+            }
+            body.push(&line[..end]);
+            let body = body.join("\n").trim().to_string();
+            return (!body.is_empty()).then(|| (body, tail.to_string(), idx + 1));
+        }
+        if idx > 0 {
+            if parse_fence_open(line).is_some() {
+                return None;
+            }
+            let has_body = body.iter().any(|l| !l.trim().is_empty());
+            let closes_next = || {
+                let next = lines[idx + 1..].iter().find(|l| !l.trim().is_empty());
+                next.is_some_and(|l| l.trim().starts_with(close))
+            };
+            if line.is_empty() && has_body && !closes_next() {
+                return None;
+            }
+        }
+        body.push(if idx == 0 { line } else { *raw });
+    }
+    None
+}
+
+fn render_math_block(body: &str, tail: &str, width: usize, out: &mut Vec<MarkdownLine>) {
+    let border = Style::default().fg(Color::DarkGray);
+    out.push(MarkdownLine {
+        line: Line::from(vec![
+            Span::styled("┌─ ", border),
+            Span::styled("math", Style::default().fg(Color::Cyan)),
+            Span::raw("  "),
+            Span::styled(
+                "[copy]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::DIM),
+            ),
+        ]),
+        meta: RowCopyMeta {
+            copy_payload: Some(body.to_string()),
+            ..RowCopyMeta::default()
+        },
+    });
+
+    let inner_w = width.saturating_sub(2).max(1);
+    let style = Style::default().fg(MATH_COLOR);
+    let mut spans = math::render_math_spans(body, style);
+    spans.push(Span::styled(tail.to_string(), style));
+    for (wrapped, wrap_join) in wrap_spans_by(&spans, inner_w, inner_w, math::is_math_break) {
+        let mut row = vec![Span::styled("│ ", border)];
+        row.extend(wrapped);
+        out.push(MarkdownLine {
+            line: Line::from(row),
+            meta: RowCopyMeta {
+                gutter_cols: 2,
+                wrap_join,
+                ..RowCopyMeta::default()
+            },
+        });
+    }
+}
+
+/// Match inline math opening at byte `start`, returning its LaTeX and the offset past the
+/// closing delimiter.
+fn parse_inline_math(text: &str, start: usize) -> Option<(&str, usize)> {
+    let rest = &text[start..];
+    if rest.starts_with("\\(") || rest.starts_with("\\[") || rest.starts_with("$$") {
+        let close = match &rest[..2] {
+            "\\(" => "\\)",
+            "\\[" => "\\]",
+            dollars => dollars,
+        };
+        let inner = &rest[2..2 + find_math_close(&rest[2..], close)?];
+        if inner.trim().is_empty() || inner.contains('`') {
+            return None;
+        }
+        // Mid-line `\[x\]` may be escaped brackets and `$$` a shell PID, so ask for evidence.
+        let mathy = inner.contains(['\\', '^', '_']);
+        let ok = match close {
+            "\\)" => true,
+            "\\]" => mathy || inner.contains('='),
+            _ => mathy || inner.trim() == inner,
+        };
+        return ok.then_some((inner, start + 2 + inner.len() + 2));
+    }
+
+    // `$...$`
+    let rest = rest.strip_prefix('$')?;
+    if rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut nest = 0usize;
+    let mut j = 0usize;
+    let end = loop {
+        match *bytes.get(j)? {
+            b'\\' => j += 1,
+            b'{' => nest += 1,
+            b'}' => nest = nest.checked_sub(1)?,
+            b'`' | b'\n' => return None,
+            b'$' if nest == 0 => break j,
+            _ => {}
+        }
+        j += rest.get(j..)?.chars().next()?.len_utf8();
+    };
+    let inner = &rest[..end];
+    if inner.is_empty()
+        || inner.ends_with(char::is_whitespace)
+        || looks_like_prose_dollars(inner, rest[end + 1..].chars().next())
+    {
+        return None;
+    }
+    Some((inner, start + 1 + end + 1))
+}
+
+/// Whether `$inner$` followed by `next` is really currency, shell variables, or prose.
+fn looks_like_prose_dollars(inner: &str, next: Option<char>) -> bool {
+    let first = inner.chars().next().unwrap_or(' ');
+    if inner.contains("**") || next.is_some_and(|c| c.is_ascii_digit() || c == '$') {
+        return true;
+    }
+    // `$PATH:$HOME`, `${A}/${B}`, `$(a):$(b)`
+    let ident_len = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .count();
+    if next.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && ident_len >= 2
+        || matches!(first, '(' | '{') && next == Some(first)
+    {
+        return true;
+    }
+    // `$5 (or 5$)`: an amount followed by words rather than math.
+    first.is_ascii_digit()
+        && inner.contains(' ')
+        && !inner.contains(['\\', '^', '_', '='])
+        && (inner.chars().any(is_cjk_breakable)
+            || inner
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| word.len() >= 2))
+}
+
+/// End offset of a code span, escaped `\$`, or math span at `j`, whose contents must not be
+/// scanned for emphasis markers.
+fn skip_verbatim(text: &str, j: usize) -> Option<usize> {
+    match text.as_bytes()[j] {
+        b'`' => text[j + 1..].find('`').map(|rel| j + 1 + rel + 1),
+        b'\\' if text[j..].starts_with("\\$") => Some(j + 2),
+        b'$' | b'\\' => parse_inline_math(text, j).map(|(_, end)| end),
+        _ => None,
     }
 }
 
@@ -675,7 +872,8 @@ fn fit_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     widths
 }
 
-/// Parse inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`) into styled spans.
+/// Parse inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`, `$math$`) into
+/// styled spans.
 fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
@@ -703,6 +901,36 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
                     i = i + 1 + rel_end + 1;
                     continue;
                 }
+            }
+        }
+
+        // Escaped dollar: \$
+        if text[i..].starts_with("\\$") {
+            buf.push('$');
+            i += 2;
+            continue;
+        }
+
+        // Inline math: $...$, \(...\), and mid-line $$...$$ / \[...\]
+        if matches!(bytes[i], b'$' | b'\\') {
+            if let Some((inner, next_i)) = parse_inline_math(text, i) {
+                flush(&mut buf, &mut spans);
+                let style = if base.fg.is_some() { base } else { base.fg(MATH_COLOR) };
+                for mut span in math::render_math_spans(inner, style) {
+                    // Inline math stays on its line: rows read as `[1  2; 3  4]`.
+                    if span.content.contains('\n') {
+                        span.content = span.content.replace('\n', "; ").into();
+                    }
+                    spans.push(span);
+                }
+                i = next_i;
+                continue;
+            }
+            // An unmatched `$$` is literal as a unit, never half of a `$...$` span.
+            if text[i..].starts_with("$$") {
+                buf.push_str("$$");
+                i += 2;
+                continue;
             }
         }
 
@@ -833,10 +1061,8 @@ fn find_closing_triple_star(rest: &str) -> Option<usize> {
     let len = bytes.len();
     let mut j = 0usize;
     while j < len {
-        if bytes[j] == b'`'
-            && let Some(rel) = rest[j + 1..].find('`')
-        {
-            j = j + 1 + rel + 1;
+        if let Some(end) = skip_verbatim(rest, j) {
+            j = end;
             continue;
         }
         if bytes[j] == b'*' {
@@ -858,10 +1084,8 @@ fn find_closing_double_star(rest: &str) -> Option<usize> {
     let mut j = 0usize;
     let mut in_single = false;
     while j < len {
-        if bytes[j] == b'`'
-            && let Some(rel) = rest[j + 1..].find('`')
-        {
-            j = j + 1 + rel + 1;
+        if let Some(end) = skip_verbatim(rest, j) {
+            j = end;
             continue;
         }
         if bytes[j] == b'*' {
@@ -889,10 +1113,8 @@ fn find_closing_single_star(rest: &str) -> Option<usize> {
     let mut j = 0usize;
     let mut in_double = false;
     while j < len {
-        if bytes[j] == b'`'
-            && let Some(rel) = rest[j + 1..].find('`')
-        {
-            j = j + 1 + rel + 1;
+        if let Some(end) = skip_verbatim(rest, j) {
+            j = end;
             continue;
         }
         if bytes[j] == b'*' {
@@ -1057,6 +1279,20 @@ pub(super) fn word_wrap_rows(
     cont_width: usize,
     elide_spaces: bool,
 ) -> Vec<WrapRow> {
+    word_wrap_rows_by(units, first_width, cont_width, elide_spaces, is_break_between)
+}
+
+/// Break rule `(prev, a, b)`: whether a line may break between `a` and `b`.
+type BreakRule = fn(Option<char>, char, char) -> bool;
+
+/// `word_wrap_rows` with a custom break rule.
+fn word_wrap_rows_by(
+    units: &[(char, usize)],
+    first_width: usize,
+    cont_width: usize,
+    elide_spaces: bool,
+    can_break: BreakRule,
+) -> Vec<WrapRow> {
     let first_width = first_width.max(1);
     let cont_width = cont_width.max(1);
     let mut rows: Vec<WrapRow> = Vec::new();
@@ -1092,7 +1328,7 @@ pub(super) fn word_wrap_rows(
                 start = i;
                 join = WrapJoin::Direct;
             } else {
-                let k = word_break_at(units, start, i, cont_width).unwrap_or_else(|| {
+                let k = word_break_at(units, start, i, cont_width, can_break).unwrap_or_else(|| {
                     carry_start(&units[start..i], c).map_or(i, |k| start + k)
                 });
                 let mut end = k;
@@ -1119,10 +1355,16 @@ pub(super) fn word_wrap_rows(
 
 /// Rightmost break opportunity `k` in `start + 1..=i` (row `start..k`, carried tail `k..i`)
 /// for overflowing unit `i`, provided the carried tail plus unit `i` fits in `cont_width`.
-fn word_break_at(units: &[(char, usize)], start: usize, i: usize, cont_width: usize) -> Option<usize> {
+fn word_break_at(
+    units: &[(char, usize)],
+    start: usize,
+    i: usize,
+    cont_width: usize,
+    can_break: BreakRule,
+) -> Option<usize> {
     for k in (start + 1..=i).rev() {
         let prev = (k >= start + 2).then(|| units[k - 2].0);
-        if is_break_between(prev, units[k - 1].0, units[k].0) {
+        if can_break(prev, units[k - 1].0, units[k].0) {
             let carried: usize = units[k..=i].iter().map(|u| u.1).sum();
             return (carried <= cont_width).then_some(k);
         }
@@ -1135,6 +1377,15 @@ fn wrap_spans_with_join(
     first_width: usize,
     cont_width: usize,
 ) -> Vec<(Vec<Span<'static>>, WrapJoin)> {
+    wrap_spans_by(spans, first_width, cont_width, is_break_between)
+}
+
+fn wrap_spans_by(
+    spans: &[Span<'static>],
+    first_width: usize,
+    cont_width: usize,
+    can_break: BreakRule,
+) -> Vec<(Vec<Span<'static>>, WrapJoin)> {
     let chars: Vec<(char, Style)> = spans
         .iter()
         .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
@@ -1144,7 +1395,7 @@ fn wrap_spans_with_join(
         .map(|&(c, _)| (c, c.width().unwrap_or(0)))
         .collect();
 
-    word_wrap_rows(&units, first_width, cont_width, true)
+    word_wrap_rows_by(&units, first_width, cont_width, true, can_break)
         .into_iter()
         .map(|row| {
             let mut line: Vec<Span<'static>> = Vec::new();
@@ -1540,5 +1791,161 @@ let x = 1;
         assert_eq!(rendered[1..], ["│ abc d", "│ efghi", "│ j"]);
         assert_eq!(lines[2].meta.wrap_join, WrapJoin::Direct);
         assert_eq!(wrap_plain("abc defghij", 5), vec!["abc d", "efghi", "j"]);
+    }
+
+    const SCREENSHOT: &str = r"I_{\text{jpeg}} = \text{JPEG}_{4:2:0}\Big(\text{sRGB}\big(\text{Clip}\big(\mathbf{M}_{\text{CCM}}[\mathbf{A} + \mathbf{D}(y) \odot S(x,y)]\big)\big)\Big)";
+
+    fn md(text: &str) -> Vec<String> {
+        plain_lines(&render_markdown(text, 200))
+    }
+
+    #[test]
+    fn display_math_renders_block_with_raw_copy_payload() {
+        let lines = render_markdown_with_meta(&format!("before\n$${SCREENSHOT}$$\nafter"), 80);
+        let text = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            text,
+            [
+                "before",
+                "┌─ math  [copy]",
+                "│ I_jpeg = JPEG₄:₂:₀(sRGB(Clip(M_CCM[A + D(y) ⊙ S(x,y)])))",
+                "after",
+            ]
+        );
+        assert_eq!(lines[1].meta.copy_payload.as_deref(), Some(SCREENSHOT));
+        assert_eq!(lines[2].meta.gutter_cols, 2);
+        let bold: Vec<&str> = lines[2]
+            .line
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(bold, ["M", "A", "D"]);
+    }
+
+    #[test]
+    fn display_math_wraps_between_tokens_and_rejoins() {
+        let full = "I_jpeg = JPEG₄:₂:₀(sRGB(Clip(M_CCM[A + D(y) ⊙ S(x,y)])))";
+        for width in 14..70 {
+            let lines = render_markdown_with_meta(&format!("$${SCREENSHOT}$$"), width);
+            let rows: Vec<(String, WrapJoin)> = lines[1..]
+                .iter()
+                .map(|m| {
+                    let t: String = m.line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    assert!(t.width() <= width, "{t:?} @{width}");
+                    (t.strip_prefix("│ ").unwrap().to_string(), m.meta.wrap_join)
+                })
+                .collect();
+            assert_eq!(rejoin(&rows), full, "@{width}");
+            for token in ["I_jpeg", "JPEG₄:₂:₀(", "sRGB(", "Clip(", "M_CCM["] {
+                assert!(rows.iter().any(|(t, _)| t.contains(token)), "{token} split @{width}: {rows:?}");
+            }
+        }
+        // Tiny widths degrade to character wrapping without panicking.
+        for width in 0..14 {
+            render_markdown(&format!("$${SCREENSHOT}$$"), width);
+        }
+    }
+
+    #[test]
+    fn display_math_delimiter_forms() {
+        for src in [
+            "$$E = mc^2$$",
+            "  $$E = mc^2$$  ",
+            "$$\nE = mc^2\n$$",
+            "$$\n\nE = mc^2\n\n$$",
+            "$$E =\nmc^2$$",
+            "   $$\n   E = mc^2\n   $$",
+            r"\[E = mc^2\]",
+            "\\[\n  E = mc^2\n\\]",
+        ] {
+            assert_eq!(md(src), ["┌─ math  [copy]", "│ E = mc²"], "{src:?}");
+        }
+        assert_eq!(
+            md("\\[\n\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}\n\\]"),
+            ["┌─ math  [copy]", "│ a = b", "│ c = d"]
+        );
+        let lines = render_markdown_with_meta("$$x^2$$.", 40);
+        assert_eq!(lines[0].meta.copy_payload.as_deref(), Some("x^2"));
+        assert_eq!(md("$$x^2$$."), ["┌─ math  [copy]", "│ x²."]);
+        assert_eq!(md("$$a$$ and $$b$$ here"), ["a and b here"]);
+        assert_eq!(md(r"- \[E = mc^2\]"), ["• E = mc²"]);
+    }
+
+    #[test]
+    fn unclosed_display_math_stays_literal_without_swallowing_text() {
+        for src in [
+            r"$$I_{\text{jpeg",
+            "$$",
+            "$$$$",
+            "$$\n$$",
+            "$$\nx^2 +",
+            "\\[\nx^2",
+            "$$ is the shell PID\n\nNext paragraph\n\n$$ again",
+            r"$x +",
+            r"\(x +",
+            "$",
+            "\\",
+            "a \\",
+        ] {
+            assert_eq!(md(src), src.lines().collect::<Vec<_>>(), "{src:?}");
+        }
+        assert_eq!(
+            md("$$\nx\n```\ny $$\n```\n$$"),
+            ["$$", "x", "┌─ [copy]", "│ y $$", "$$"]
+        );
+        // Every streaming prefix renders, and keeps the text before the formula.
+        let src = format!("前文 $x^2$ text\n\n$${SCREENSHOT}$$\n\n\\[a\\]\n尾 \\(b\\)");
+        for (i, _) in src.char_indices() {
+            let lines = render_markdown(&src[..i], 30);
+            assert_eq!(lines.is_empty(), i == 0);
+        }
+    }
+
+    #[test]
+    fn inline_math_renders_in_prose() {
+        for (src, want) in [
+            ("電流 $V/R$ 及 $\\varepsilon$。", "電流 V/R 及 ε。"),
+            (r"$R = 10 \text{ \Omega}$", "R = 10 Ω"),
+            (r"需時 $4 \text{ 小時}$。", "需時 4 小時。"),
+            (r"$4 \text{ for $x$ }$", "4 for x"),
+            (r"\(F = ma\) holds", "F = ma holds"),
+            (r"$5 and $x^2$", "$5 and x²"),
+            (r"the $n$th and $I_0 + I_1$", "the nth and I₀ + I₁"),
+            (r"**bold $a*b$ and $x^*$ end**", "bold a*b and x* end"),
+            (r"$\begin{bmatrix}1\\2\end{bmatrix}$", "[1; 2]"),
+        ] {
+            assert_eq!(md(src), [want], "{src}");
+        }
+        let lines = render_markdown("a $x$", 20);
+        assert_eq!(lines[0].spans[1].style.fg, Some(MATH_COLOR));
+        // A base color (heading) wins over the math accent.
+        let lines = render_markdown("# a $x$", 20);
+        assert!(lines[0].spans.iter().all(|s| s.style.fg == Some(Color::Cyan)));
+    }
+
+    #[test]
+    fn currency_shell_and_code_are_not_math() {
+        for src in [
+            "$50",
+            "$5 to $10",
+            "from $5-$10 or US$5/US$6",
+            "$PATH and $HOME",
+            "$PATH:$HOME and ${A}/${B} and $(a):$(b)",
+            "$ 50 and 60$",
+            "$5 (or 5$)",
+            "kill $$ and echo $$",
+            r"\[note\] escaped",
+        ] {
+            assert_eq!(md(src), [src], "{src}");
+        }
+        assert_eq!(md(r"\$100 and \$200"), ["$100 and $200"]);
+        assert_eq!(md("**$x** and **$y**"), ["$x and $y"]);
+        assert_eq!(md("use `$x^2$` and `\\(a\\)`"), ["use $x^2$ and \\(a\\)"]);
+        assert_eq!(
+            md("```\n$$x^2$$\n\\[y\\]\n```"),
+            ["┌─ [copy]", "│ $$x^2$$", "│ \\[y\\]"]
+        );
     }
 }

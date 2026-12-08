@@ -1,5 +1,6 @@
 pub mod clip;
 pub mod markdown;
+pub mod math;
 pub mod render;
 pub mod rewind;
 pub mod state;
@@ -2803,11 +2804,17 @@ fn handle_term_event(
                         .get(anchor_row)
                         .and_then(|m| m.copy_payload.clone())
                     {
-                        // Single click on a code block header or prompt `[copy]` copies verbatim.
+                        // Single click on a code/math block header or prompt `[copy]` copies verbatim.
                         let kind = if state.last_input_top_row > 0
                             && anchor_row >= state.last_input_top_row
                         {
                             "prompt"
+                        } else if state
+                            .visible_row_texts
+                            .get(anchor_row)
+                            .is_some_and(|l| l.starts_with("┌─ math"))
+                        {
+                            "LaTeX"
                         } else {
                             "code block"
                         };
