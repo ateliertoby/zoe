@@ -1667,7 +1667,9 @@ fn build_acp_instructions(workdir: &Path, user_agents_path: Option<&Path>) -> St
          intermediate files in `/tmp/`. \
          To rename the current workspace or move this session into \
          another directory, run `zoe workspace rename <new-path>` or \
-         `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root).",
+         `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root). \
+         Put runnable commands meant for the operator in fenced ```bash blocks so zoe renders \
+         [copy] and [run] buttons on them.",
         workdir.display()
     );
     if let Some(text) = user_agents_path.and_then(read_nonempty_agents) {
@@ -1853,6 +1855,7 @@ fn build_system_prompt(
          - Every Bash command and Edit is automatically snapshotted on disk (CoW) so local changes are always reversible.\n\
          - Outbound GET/fetch requests pass freely; irreversible outbound requests (POST/PUT/PATCH/DELETE/git push) fail fast with 403 unless the host is in the operator's `[guard].allow_hosts`; if one is blocked, report it to the operator instead of retrying or working around it.\n\
          - To rename the current workspace or move this session into another directory, run `zoe workspace rename <new-path>` or `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root).\n\
+         - Put runnable commands meant for the operator in fenced ```bash blocks so zoe renders [copy] and [run] buttons on them.\n\
          - Work naturally, verify your changes with real builds/tests, and be concise.",
         workdir.display()
     );
