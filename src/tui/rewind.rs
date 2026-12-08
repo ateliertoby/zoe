@@ -618,7 +618,7 @@ mod tests {
         assert_eq!((st.input.as_str(), st.focus), ("q1", FocusMode::Input));
         st.status_notice = None;
         let rows = draw(&mut st, 100, 24);
-        assert!(rows.iter().any(|r| r.contains("⎇ 2 turns ahead")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("⎇ 2 ahead")), "{rows:#?}");
 
         // Redoing the turn withdraws the untouched prefill but never an edited draft.
         let redo = |s: &Session| CheckedOut {

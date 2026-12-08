@@ -33,10 +33,10 @@ const STUB_LEN: usize = 12;
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// Max visible prompt rows for a terminal of `terminal_height` rows: grows to ~1/3 of the
-/// screen (6..=12) while always reserving 8 rows for header, a minimal conversation
-/// viewport, status bar and the input's top rule.
+/// screen (6..=12) while always reserving 9 rows for header, a minimal conversation
+/// viewport, status bar and the input's top/bottom rules.
 pub(super) fn max_input_rows(terminal_height: u16) -> usize {
-    let avail = (terminal_height as usize).saturating_sub(8).max(1);
+    let avail = (terminal_height as usize).saturating_sub(9).max(1);
     ((terminal_height as usize) / 3).clamp(6, 12).min(avail)
 }
 
@@ -58,7 +58,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.input_scroll_row = input_layout.scroll_row;
     let input_lines = input_layout.visible_rows.len().clamp(1, max_rows) as u16;
     let rewind_bar = build_rewind_bar(state, area.width as usize);
-    let input_height = rewind_bar.as_ref().map_or(input_lines + 1, |bar| bar.len() as u16);
+    let input_height = rewind_bar.as_ref().map_or(input_lines + 2, |bar| bar.len() as u16);
 
     // Only expand the header to 2 rows when the terminal is tall enough that the extra row
     // won't starve the conversation viewport. The footer is always 1 row, so the input box
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(max_input_rows(60), 12);
         assert_eq!(max_input_rows(24), 8);
         assert_eq!(max_input_rows(18), 6);
-        assert_eq!(max_input_rows(12), 4);
+        assert_eq!(max_input_rows(12), 3);
         assert_eq!(max_input_rows(5), 1);
     }
 
@@ -512,8 +512,8 @@ mod tests {
 
         // 2. Status bar (bottom row, below the prompt box) is drag-copyable.
         let status_row = st.visible_row_texts.len() - 1;
-        st.selection_anchor = Some((status_row, 1));
-        st.selection_head = Some((status_row, 6));
+        st.selection_anchor = Some((status_row, 0));
+        st.selection_head = Some((status_row, 5));
         assert_eq!(st.extract_selected_text().as_deref(), Some("BROWSE"));
 
         // 3. Prompt top rule has one-click copy_payload for the full prompt.
@@ -983,11 +983,11 @@ mod tests {
             log_path: None,
         }];
 
-        // Wide window: 1-row header + 1-row status bar at bottom (2 input rows sit above it).
+        // Wide window: 1-row header + 1-row status bar at bottom (3 input rows: top rule, line, bottom rule).
         draw_once(&mut st, 200, 30);
         assert!(st.visible_row_texts[0].contains("shield:on"));
         assert!(st.visible_row_texts[0].contains("5h: 12%"));
-        assert_eq!(st.last_input_top_row, 27); // 30 - 1 status row - 2 input rows
+        assert_eq!(st.last_input_top_row, 26); // 30 - 1 status row - 3 input rows
 
         // Narrow-and-tall window: the header expands to 2 rows.
         let buf = draw_once(&mut st, 64, 30);
@@ -997,14 +997,15 @@ mod tests {
         assert!(!st.visible_row_texts[0].contains("5h: 12%"), "wrapped onto row 2");
         assert!(st.visible_row_texts[1].contains("5h: 12%"));
 
-        // The footer stays on 1 row and procs_pill_span matches exact screen coords.
+        // The footer stays on 1 row and right-aligned procs_pill_span matches exact screen coords.
         let (pill_row, c0, c1) = st.procs_pill_span.expect("procs pill span");
         let on_screen: String = (c0..=c1)
             .map(|x| buf[(x, pill_row as u16)].symbol().to_string())
             .collect();
-        assert!(on_screen.starts_with(" ⚙ cargo build") && on_screen.ends_with("12s "), "{on_screen:?}");
-        assert_eq!(st.last_input_top_row, 27);
+        assert!(on_screen.starts_with("⚙ cargo build") && on_screen.ends_with("12s"), "{on_screen:?}");
+        assert_eq!(st.last_input_top_row, 26);
         assert_eq!(pill_row, 29);
+        assert_eq!(c1, 63, "procs indicator anchored flush-right");
         assert!(st.visible_row_texts[29].contains("/reload"));
         // Streaming indicator embeds in-place on the input top rule (no status-bar jump).
         let input_rule = screen_row(&buf, st.last_input_top_row as u16);
@@ -1023,7 +1024,7 @@ mod tests {
 
         // Short window (< 16 rows): stays 1 row each so conversation viewport isn't starved.
         draw_once(&mut st, 64, 12);
-        assert_eq!(st.last_input_top_row, 9); // 12 - 1 status row - 2 input rows
+        assert_eq!(st.last_input_top_row, 8); // 12 - 1 status row - 3 input rows
         assert!(st.visible_row_texts[0].contains("zoe"));
         assert!(!st.visible_row_texts[1].contains("5h: 12%"));
     }
@@ -1110,17 +1111,18 @@ mod tests {
                 }
                 let buf = draw_once(&mut st, w, 30);
                 let ctx = format!("w={w} mask={mask:06b} footer={:?}", st.visible_row_texts[29]);
-                assert_eq!(st.last_input_top_row, 27, "{ctx}");
+                assert_eq!(st.last_input_top_row, 26, "{ctx}");
                 assert!(st.visible_row_texts[29].width() <= w as usize, "clipped: {ctx}");
                 if on(1) {
-                    assert!(st.visible_row_texts[29].contains("✓ cop"), "{ctx}");
+                    assert!(st.visible_row_texts[29].contains("✓ c"), "{ctx}");
                 }
                 assert_eq!(st.procs_pill_span.is_some(), on(2), "{ctx}");
                 if let Some((row, c0, c1)) = st.procs_pill_span {
                     assert_eq!(row, 29, "{ctx}");
+                    assert_eq!(c1, w - 1, "procs anchored flush-right: {ctx}");
                     let pill: String = (c0..=c1).map(|x| buf[(x, 29)].symbol()).collect();
-                    assert!(pill.starts_with(" ⚙ 2 ") && pill.ends_with(' '), "{pill:?} {ctx}");
-                    assert!((c0..=c1).all(|x| buf[(x, 29)].bg == Color::Cyan), "{ctx}");
+                    assert!(pill.starts_with("⚙ 2"), "{pill:?} {ctx}");
+                    assert!((c0..=c1).all(|x| buf[(x, 29)].fg == Color::Cyan && buf[(x, 29)].bg == Color::Reset), "{ctx}");
                 }
             }
         }

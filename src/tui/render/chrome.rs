@@ -162,147 +162,189 @@ fn keepwarm_pill(state: KeepwarmState) -> Option<Span<'static>> {
     ))
 }
 
-/// Width of `items` laid out on one row, separators included.
-fn row_width(items: &[BarItem]) -> usize {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| it.width() + if i > 0 { it.sep.width() } else { 0 })
-        .sum()
-}
-
-/// Persistent footer badges. With `compact_room`, shorten them to fit that many columns.
-fn status_badges(state: &AppState, max_width: usize, compact_room: Option<usize>) -> Vec<BarItem> {
-    let compact = compact_room.is_some();
-    let badge = Style::default().fg(Color::Black);
-    let mut items: Vec<BarItem> = Vec::new();
-
-    if state.focus == FocusMode::Browse && !state.streaming {
-        items.push(BarItem::new(
-            vec![Span::styled(
-                " BROWSE ",
-                badge.bg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )],
-            " ",
-        ));
-    }
-    let pill_idx = items.len();
-
-    if state.new_build_available {
-        let label = if compact { " ↑ /reload " } else { " ↑ new build · /reload " };
-        let mut item = BarItem::new(
-            vec![Span::styled(
-                label,
-                badge.bg(Color::Magenta).add_modifier(Modifier::BOLD),
-            )],
-            " ",
-        );
-        item.optional = true;
-        items.push(item);
-    }
-
-    if state.ahead_turns > 0 && state.rewind.is_none() {
-        let n = state.ahead_turns;
-        let s = if n == 1 { "" } else { "s" };
-        let label = if compact {
-            format!("⎇ {n} ahead")
-        } else {
-            format!("⎇ {n} turn{s} ahead · Ctrl+R")
-        };
-        let mut item =
-            BarItem::new(vec![Span::styled(label, Style::default().fg(Color::Cyan))], "  ");
-        item.optional = true;
-        items.push(item);
-    }
-
-    // Sized last (it has the only elastic label), but placed before the optional badges.
-    let room = compact_room.map_or(max_width, |r| r.saturating_sub(row_width(&items) + 1));
-    if let Some(mut pill) = procs_pill_text(&state.subprocesses, room) {
-        if compact && pill.width() > room {
-            pill = format!(" ⚙ {} ", state.subprocesses.len());
-        }
-        let mut item = BarItem::new(vec![Span::styled(pill, badge.bg(Color::Cyan))], " ");
-        item.is_procs_pill = true;
-        items.insert(pill_idx, item);
-    }
-    items
-}
-
+/// Build the locked 1-row bottom footer using a fixed left/right anchor layout:
+/// - **Left (col 0, never shifts horizontally)**: mode / transient notice (`✓`/`✗`) / quiet hints.
+/// - **Right (flush-right, low-contrast text, no solid background flash)**: dynamic background
+///   state (`⎇ N ahead`, `↑ /reload`, clickable `⚙` subprocess indicator).
 pub(super) fn build_status_rows(
     state: &AppState,
     max_width: usize,
-    max_rows: usize,
+    _max_rows: usize,
 ) -> (Vec<Line<'static>>, Option<(usize, u16, u16)>) {
-    /// Columns a notice may claim from the badges before it is truncated instead.
-    const NOTICE_MIN: usize = 24;
-    const NOTICE_SEP: &str = "  ";
+    if max_width == 0 {
+        return (vec![Line::from("")], None);
+    }
 
+    let browse_badge = state.focus == FocusMode::Browse && !state.streaming;
     let notice = state.active_status_notice().map(|n| {
         let is_err = n.contains("failed") || n.contains("error");
         let (prefix, color) = if is_err { ("✗", Color::Red) } else { ("✓", Color::Green) };
         (format!("{prefix} {n}"), color)
     });
-    let sep_w = NOTICE_SEP.width();
-    let notice_w = notice.as_ref().map_or(0, |(n, _)| n.width() + sep_w);
-    let mut items = status_badges(state, max_width, None);
-    if row_width(&items) + notice_w > max_width {
-        let room = max_width.saturating_sub(notice_w.min(NOTICE_MIN + sep_w));
-        items = status_badges(state, max_width, Some(room));
-        while notice.is_some() && row_width(&items) > room && items.last().is_some_and(|i| i.optional) {
-            items.pop();
+
+    // Reserve minimum left space when a notice or BROWSE mode is active so dynamic right badges
+    // compact gracefully instead of crowding out feedback.
+    let min_left = if notice.is_some() {
+        24usize.min(max_width / 2)
+    } else if browse_badge {
+        "BROWSE".width()
+    } else {
+        0
+    };
+    let right_budget = max_width.saturating_sub(if min_left > 0 { min_left + 2 } else { 0 });
+
+    // --- 1. Build right-aligned dynamic status group (low-contrast text, no solid fill) ---
+    let mut right_items: Vec<(String, Style, bool)> = Vec::new();
+    let mut right_w = 0usize;
+    let push_right = |items: &mut Vec<(String, Style, bool)>,
+                      total_w: &mut usize,
+                      text: String,
+                      style: Style,
+                      is_procs: bool,
+                      budget: usize|
+     -> bool {
+        let sep = if items.is_empty() { 0 } else { 2 };
+        let w = text.width();
+        if *total_w + sep + w <= budget {
+            *total_w += sep + w;
+            items.push((text, style, is_procs));
+            true
+        } else {
+            false
+        }
+    };
+
+    // Procs indicator (highest priority on the right; always clickable when present).
+    if !state.subprocesses.is_empty() {
+        let procs_style = Style::default().fg(Color::Cyan);
+        let pill = procs_pill_text(&state.subprocesses, right_budget.min(44))
+            .filter(|p| p.width() <= right_budget)
+            .unwrap_or_else(|| format!("⚙ {}", state.subprocesses.len()));
+        if pill.width() <= max_width {
+            right_w = pill.width();
+            right_items.push((pill, procs_style, true));
         }
     }
 
-    // A notice temporarily replaces the hints in-place.
-    if let Some((notice, color)) = notice {
-        let used = row_width(&items);
-        let room = max_width.saturating_sub(if used > 0 { used + sep_w } else { 0 });
-        let text = if notice.width() > room { truncate_with_ellipsis(&notice, room) } else { notice };
-        let mut item =
-            BarItem::new(vec![Span::styled(text, Style::default().fg(color))], NOTICE_SEP);
-        item.optional = true;
-        items.push(item);
-        return pack_bar_rows(items, max_width, max_rows);
+    // New build indicator (secondary).
+    if state.new_build_available {
+        let style = Style::default().fg(Color::Magenta);
+        if !push_right(
+            &mut right_items,
+            &mut right_w,
+            "↑ /reload".into(),
+            style,
+            false,
+            right_budget,
+        ) {
+            let _ = push_right(&mut right_items, &mut right_w, "↑".into(), style, false, right_budget);
+        }
     }
 
-    let hint_style = Style::default().fg(Color::DarkGray);
-    let hints: &[&str] = match state.focus {
-        // The rewind bar carries its own hints.
-        _ if state.rewind.is_some() => &[],
-        FocusMode::Input => &[
-            "Esc:browse",
-            "Ctrl+R:rewind",
-            "Ctrl+O:toggle",
-            "/help",
-        ],
-        FocusMode::Browse => &[
-            "↑/↓:select",
-            "Enter:toggle",
-            "End:bottom",
-            "Esc:input",
-        ],
-    };
-    for &h in hints {
-        let mut item = BarItem::new(vec![Span::styled(h, hint_style)], "  ");
-        item.optional = true;
-        items.push(item);
+    // Turns-ahead indicator (tertiary).
+    if state.ahead_turns > 0 && state.rewind.is_none() {
+        let label = format!("⎇ {} ahead", state.ahead_turns);
+        let style = Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM);
+        let _ = push_right(&mut right_items, &mut right_w, label, style, false, right_budget);
     }
 
-    pack_bar_rows(items, max_width, max_rows)
+    // Display order on the right: [ahead]  [↑ /reload]  [⚙ procs] (procs anchored rightmost).
+    right_items.reverse();
+
+    // --- 2. Build left-anchored static/feedback group (always starts at col 0) ---
+    let left_budget = max_width.saturating_sub(if right_w > 0 { right_w + 2 } else { 0 });
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let mut left_w = 0usize;
+
+    if browse_badge && left_budget > 0 {
+        let label = if "BROWSE".width() <= left_budget {
+            "BROWSE".to_string()
+        } else {
+            truncate_with_ellipsis("BROWSE", left_budget)
+        };
+        left_w += label.width();
+        left_spans.push(Span::styled(
+            label,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some((msg, color)) = notice {
+        let sep = if left_w > 0 { 2 } else { 0 };
+        let room = left_budget.saturating_sub(left_w + sep);
+        if room > 0 {
+            if sep > 0 {
+                left_spans.push(Span::raw("  "));
+                left_w += sep;
+            }
+            let text = if msg.width() > room { truncate_with_ellipsis(&msg, room) } else { msg };
+            left_w += text.width();
+            left_spans.push(Span::styled(text, Style::default().fg(color)));
+        }
+    } else if state.rewind.is_none() {
+        let hint_style = Style::default().fg(Color::DarkGray);
+        let hints: &[&str] = match state.focus {
+            FocusMode::Input => &["Esc:browse", "Ctrl+R:rewind", "Ctrl+O:toggle", "/help"],
+            FocusMode::Browse => &["↑/↓:select", "Enter:toggle", "End:bottom", "Esc:input"],
+        };
+        for &h in hints {
+            let sep = if left_w > 0 { 2 } else { 0 };
+            let w = h.width();
+            if left_w + sep + w > left_budget {
+                break;
+            }
+            if sep > 0 {
+                left_spans.push(Span::raw("  "));
+                left_w += sep;
+            }
+            left_spans.push(Span::styled(h, hint_style));
+            left_w += w;
+        }
+    }
+
+    // --- 3. Combine left + padding + right and record exact clickable procs span ---
+    let mut spans = left_spans;
+    let mut col = left_w;
+    let mut procs_pill = None;
+    if !right_items.is_empty() {
+        let right_start = max_width.saturating_sub(right_w);
+        if right_start > col {
+            spans.push(Span::raw(" ".repeat(right_start - col)));
+            col = right_start;
+        }
+        for (i, (text, style, is_procs)) in right_items.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+                col += 2;
+            }
+            let w = text.width();
+            if is_procs && w > 0 {
+                let end = (col + w).min(max_width);
+                if col < end {
+                    procs_pill = Some((0, col as u16, (end - 1) as u16));
+                }
+            }
+            spans.push(Span::styled(text, style));
+            col += w;
+        }
+    }
+
+    (vec![Line::from(spans)], procs_pill)
 }
 
-/// Status-bar pill for running subprocesses (`None` when there are none).
+/// Compact low-contrast text for running subprocesses (`None` when there are none).
 fn procs_pill_text(procs: &[crate::procs::SubprocessInfo], max_width: usize) -> Option<String> {
-    const PILL_LABEL_CHARS: usize = 40;
+    const PILL_LABEL_CHARS: usize = 32;
     let first = procs.first()?;
     let overhead = if procs.len() == 1 {
-        " ⚙  ·  ".width() + first.elapsed.width()
+        "⚙  · ".width() + first.elapsed.width()
     } else {
-        format!(" ⚙ {} procs ( · {}) · /ps ", procs.len(), first.elapsed).width()
+        format!("⚙ {} procs ( · {}) · /ps", procs.len(), first.elapsed).width()
     };
-    let cap = max_width
-        .saturating_sub(overhead)
-        .clamp(8, PILL_LABEL_CHARS);
+    if max_width < overhead + 4 {
+        return Some(format!("⚙ {}", procs.len()));
+    }
+    let cap = max_width.saturating_sub(overhead).clamp(6, PILL_LABEL_CHARS);
     let label = if first.label.chars().count() > cap {
         let cut: String = first.label.chars().take(cap.saturating_sub(1)).collect();
         format!("{}…", cut.trim_end())
@@ -310,9 +352,9 @@ fn procs_pill_text(procs: &[crate::procs::SubprocessInfo], max_width: usize) -> 
         first.label.clone()
     };
     Some(if procs.len() == 1 {
-        format!(" ⚙ {label} · {} ", first.elapsed)
+        format!("⚙ {label} · {}", first.elapsed)
     } else {
-        format!(" ⚙ {} procs ({label} · {}) · /ps ", procs.len(), first.elapsed)
+        format!("⚙ {} procs ({label} · {}) · /ps", procs.len(), first.elapsed)
     })
 }
 
@@ -490,6 +532,12 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
             Span::styled(row.text.as_str(), Style::default()),
         ]));
     }
+    // Bottom rule closes the input box cleanly so the footer below never bleeds into the cursor.
+    let bottom_y = area.y as usize + 1 + n_vis;
+    if let Some(meta) = state.visible_row_meta.get_mut(bottom_y) {
+        meta.skip_copy = true;
+    }
+    lines.push(Line::from(Span::styled("─".repeat(full_w), rule_style)));
     frame.render_widget(Paragraph::new(lines), area);
 
     if focused && matches!(state.overlay, Overlay::None) {
