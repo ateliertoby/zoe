@@ -179,9 +179,9 @@ fn deco_line(line: Line<'static>) -> CachedLine {
     }
 }
 
-/// Move a row's `[run]` hit range right along with its text.
-fn shift_run_cols(meta: &mut RowCopyMeta, cols: u16) {
-    if let Some((c0, c1)) = &mut meta.run_col_range {
+/// Move a row's `[run]` / `[view]` hit ranges right along with its text.
+fn shift_col_ranges(meta: &mut RowCopyMeta, cols: u16) {
+    for (c0, c1) in [&mut meta.run_col_range, &mut meta.view_col_range].into_iter().flatten() {
         *c0 += cols;
         *c1 += cols;
     }
@@ -195,7 +195,7 @@ fn indent_lines(lines: &mut [CachedLine], cols: usize) {
     for cl in lines {
         cl.line.spans.insert(0, margin_span(cols));
         cl.meta.gutter_cols += cols;
-        shift_run_cols(&mut cl.meta, cols as u16);
+        shift_col_ranges(&mut cl.meta, cols as u16);
     }
 }
 
@@ -851,7 +851,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
             *slot = clickable_block;
         }
         if let Some(slot) = state.visible_row_meta.get_mut(screen_y) {
-            shift_run_cols(&mut meta, area.x);
+            shift_col_ranges(&mut meta, area.x);
             *slot = meta;
         }
         visible_lines.push(line);

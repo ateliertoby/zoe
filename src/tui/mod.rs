@@ -34,7 +34,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use rewind::{CheckedOut, CheckoutRequest, RewindAction, RewindView};
 use state::{
-    AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
+    AppState, CodeModal, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
     Overlay, ProcsModal, RewindModal, SlashModelOption,
 };
 use std::fs::File;
@@ -1395,6 +1395,55 @@ fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
+/// Keys of the unwrapped code view.
+fn handle_code_key(state: &mut AppState, key: KeyEvent) {
+    let Overlay::Code(modal) = &mut state.overlay else {
+        return;
+    };
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return;
+    }
+    let page = modal.page_y.saturating_sub(1).max(1) as isize;
+    let code = match key.code {
+        KeyCode::Char('G') => key.code,
+        other => fold_ascii_key(other),
+    };
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
+        KeyCode::Left | KeyCode::Char('h') => modal.scroll_x_by(-CODE_PAN_COLS),
+        KeyCode::Right | KeyCode::Char('l') => modal.scroll_x_by(CODE_PAN_COLS),
+        KeyCode::Home | KeyCode::Char('0') => modal.scroll_x_by(isize::MIN),
+        KeyCode::End | KeyCode::Char('$') => modal.scroll_x_by(isize::MAX),
+        KeyCode::Up | KeyCode::Char('k') => modal.scroll_y_by(-1),
+        KeyCode::Down | KeyCode::Char('j') => modal.scroll_y_by(1),
+        KeyCode::PageUp => modal.scroll_y_by(-page),
+        KeyCode::PageDown => modal.scroll_y_by(page),
+        KeyCode::Char('g') => modal.scroll_y_by(isize::MIN),
+        KeyCode::Char('G') => modal.scroll_y_by(isize::MAX),
+        KeyCode::Char('c') => {
+            let chars = modal.raw.chars().count();
+            let label = match clip::copy(&modal.raw, &mut io::stdout()) {
+                clip::Copied::Local => format!("copied code block ({chars} chars)"),
+                clip::Copied::Osc52 => format!("sent code block ({chars} chars) to clipboard"),
+            };
+            state.set_status_notice(label);
+        }
+        _ => {}
+    }
+}
+
+/// Columns panned per `←` / `→` in the code view.
+const CODE_PAN_COLS: isize = 4;
+
+/// Language of a rendered code block header (`"┌─ text  [copy]  [view]"` → `"text"`).
+fn code_header_title(header: &str) -> &str {
+    let rest = header.trim_start().trim_start_matches("┌─");
+    match rest.split("[copy]").next().unwrap_or("").trim() {
+        "" => "code",
+        lang => lang,
+    }
+}
+
 pub async fn run_tui(
     agent: Agent,
     profile: Option<String>,
@@ -2685,6 +2734,7 @@ fn handle_term_event(
                 match &mut state.overlay {
                     Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
                     Overlay::Shell(m) => m.scroll_by(-3),
+                    Overlay::Code(m) => m.scroll_y_by(-3),
                     Overlay::Procs(m) => {
                         m.move_by(&state.subprocesses, -1);
                         state.procs_rescan |= m.log_open;
@@ -2707,6 +2757,7 @@ fn handle_term_event(
                             (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
                     }
                     Overlay::Shell(m) => m.scroll_by(3),
+                    Overlay::Code(m) => m.scroll_y_by(3),
                     Overlay::Procs(m) => {
                         m.move_by(&state.subprocesses, 1);
                         state.procs_rescan |= m.log_open;
@@ -2721,8 +2772,18 @@ fn handle_term_event(
                     }
                 }
             }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                if let Overlay::Code(modal) = &mut state.overlay {
+                    let left = m.kind == MouseEventKind::ScrollLeft;
+                    modal.scroll_x_by(if left { -CODE_PAN_COLS } else { CODE_PAN_COLS });
+                    state.clear_selection();
+                }
+            }
             MouseEventKind::Down(MouseButton::Left)
-                if matches!(state.overlay, Overlay::None | Overlay::Procs(_) | Overlay::Shell(_)) =>
+                if matches!(
+                    state.overlay,
+                    Overlay::None | Overlay::Procs(_) | Overlay::Shell(_) | Overlay::Code(_)
+                ) =>
             {
                 let row = m.row as usize;
                 if row < state.visible_row_texts.len() {
@@ -2733,7 +2794,10 @@ fn handle_term_event(
                 }
             }
             MouseEventKind::Drag(MouseButton::Left)
-                if matches!(state.overlay, Overlay::None | Overlay::Procs(_) | Overlay::Shell(_)) =>
+                if matches!(
+                    state.overlay,
+                    Overlay::None | Overlay::Procs(_) | Overlay::Shell(_) | Overlay::Code(_)
+                ) =>
             {
                 if state.selection_anchor.is_some() && !state.visible_row_texts.is_empty() {
                     let row = (m.row as usize).min(state.visible_row_texts.len() - 1);
@@ -2741,7 +2805,7 @@ fn handle_term_event(
                 }
             }
             MouseEventKind::Up(MouseButton::Left)
-                if matches!(state.overlay, Overlay::Procs(_) | Overlay::Shell(_)) =>
+                if matches!(state.overlay, Overlay::Procs(_) | Overlay::Shell(_) | Overlay::Code(_)) =>
             {
                 if let Some((anchor_row, anchor_col)) = state.selection_anchor {
                     if state.selection_head != state.selection_anchor {
@@ -2755,6 +2819,8 @@ fn handle_term_event(
                         }
                     } else if matches!(state.overlay, Overlay::Shell(_)) {
                         state.shell_click(anchor_row, anchor_col);
+                    } else if matches!(state.overlay, Overlay::Code(_)) {
+                        state.code_click(anchor_row, anchor_col);
                     } else {
                         state.procs_click(anchor_row, anchor_col);
                     }
@@ -2803,6 +2869,18 @@ fn handle_term_event(
                         state.set_status_notice(
                             "prefilled ! command — review and press Enter to run",
                         );
+                    } else if let Some(payload) = state
+                        .visible_row_meta
+                        .get(anchor_row)
+                        .filter(|m| {
+                            m.view_col_range
+                                .is_some_and(|(c0, c1)| (c0..=c1).contains(&anchor_col))
+                        })
+                        .and_then(|m| m.copy_payload.clone())
+                    {
+                        let header = state.visible_row_texts.get(anchor_row);
+                        let title = code_header_title(header.map_or("", String::as_str));
+                        state.overlay = Overlay::Code(CodeModal::new(title, payload));
                     } else if let Some(payload) = state
                         .visible_row_meta
                         .get(anchor_row)
@@ -3044,7 +3122,13 @@ fn handle_key(
         return;
     }
 
-    // 1e. Inline rewind mode
+    // 1e. Active unwrapped code view
+    if matches!(state.overlay, Overlay::Code(_)) {
+        handle_code_key(state, key);
+        return;
+    }
+
+    // 1f. Inline rewind mode
     if state.rewind.is_some() {
         if let Some(action) = state.handle_rewind_key(key) {
             send_rewind_action(action, cmd_tx);
@@ -3597,6 +3681,125 @@ mod tests {
             assert_eq!((&st.pending_shell_cmd, &st.pending_bg_shell_cmd), (&None, &None));
         }
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clicking_view_opens_code_overlay_and_keys_drive_it() {
+        use super::{Overlay, state::CodeModal};
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let draw = |st: &mut super::AppState| {
+            let backend = ratatui::backend::TestBackend::new(60, 24);
+            let mut t = ratatui::Terminal::new(backend).unwrap();
+            t.draw(|f| super::render::draw(f, st)).unwrap();
+            t.backend().buffer().clone()
+        };
+        let mouse = |st: &mut super::AppState, kind, column, row| {
+            let ev = MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+            super::handle_term_event(st, Event::Mouse(ev), &cmd_tx, &cancel_tx, &mut false);
+        };
+        let click = |st: &mut super::AppState, column, row| {
+            mouse(st, MouseEventKind::Down(MouseButton::Left), column, row);
+            mouse(st, MouseEventKind::Up(MouseButton::Left), column, row);
+        };
+        let press = |st: &mut super::AppState, code| {
+            let ev = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            super::handle_term_event(st, ev, &cmd_tx, &cancel_tx, &mut false);
+        };
+        fn modal(st: &super::AppState) -> &CodeModal {
+            let Overlay::Code(m) = &st.overlay else { panic!("code overlay not open") };
+            m
+        }
+
+        let mut code = format!("├── work/               # {}\n\tx", "中文abc ".repeat(20));
+        for i in 0..40 {
+            code.push_str(&format!("\nline {i}"));
+        }
+        st.push_user_turn("q".into());
+        st.apply_agent_event(super::AgentEvent::TextDelta(format!("```text\n{code}\n```\n")));
+        st.apply_agent_event(super::AgentEvent::TurnFinished);
+        st.scroll_mode = super::state::ScrollMode::Bottom;
+        draw(&mut st);
+        st.scroll_to_block(0);
+
+        // Twice: hit columns must not drift when the frame comes from the render cache.
+        for _ in 0..2 {
+            let buf = draw(&mut st);
+            let (row, (c0, c1)) = st
+                .visible_row_meta
+                .iter()
+                .enumerate()
+                .find_map(|(i, m)| m.view_col_range.map(|r| (i as u16, r)))
+                .expect("[view] on screen");
+            let label: String = (c0..=c1).map(|x| buf[(x, row)].symbol()).collect();
+            assert_eq!(label, "[view]");
+            for close in ["esc", "q", "Q", "outside"] {
+                click(&mut st, if close == "q" { c1 } else { c0 }, row);
+                assert_eq!(modal(&st).title, "text");
+                assert_eq!(modal(&st).raw, code);
+                assert!(modal(&st).lines[0].starts_with("├── work/               # 中文"));
+                assert_eq!(modal(&st).lines[1], "        x");
+                draw(&mut st);
+                let popup = st.code_popup_rect.unwrap();
+                click(&mut st, popup.x + 3, popup.y + 1);
+                assert!(matches!(st.overlay, Overlay::Code(_)), "inside click keeps it open");
+                match close {
+                    "esc" => press(&mut st, KeyCode::Esc),
+                    "q" => press(&mut st, KeyCode::Char('q')),
+                    "Q" => press(&mut st, KeyCode::Char('Q')),
+                    _ => click(&mut st, 0, 0),
+                }
+                assert!(matches!(st.overlay, Overlay::None), "{close}");
+                draw(&mut st);
+                assert!(st.code_popup_rect.is_none());
+            }
+            click(&mut st, c0, row);
+            draw(&mut st);
+            let max_x = modal(&st).max_line_width() - modal(&st).page_x;
+            let max_y = modal(&st).lines.len() - modal(&st).page_y;
+            let page = modal(&st).page_y - 1;
+            for (key, want) in [
+                (KeyCode::Right, (4, 0)),
+                (KeyCode::Char('L'), (8, 0)),
+                (KeyCode::Left, (4, 0)),
+                (KeyCode::Char('h'), (0, 0)),
+                (KeyCode::Char('h'), (0, 0)),
+                (KeyCode::Char('$'), (max_x, 0)),
+                (KeyCode::Right, (max_x, 0)),
+                (KeyCode::Char('0'), (0, 0)),
+                (KeyCode::End, (max_x, 0)),
+                (KeyCode::Home, (0, 0)),
+                (KeyCode::Down, (0, 1)),
+                (KeyCode::Char('j'), (0, 2)),
+                (KeyCode::Char('K'), (0, 1)),
+                (KeyCode::Up, (0, 0)),
+                (KeyCode::PageDown, (0, page)),
+                (KeyCode::PageUp, (0, 0)),
+                (KeyCode::Char('G'), (0, max_y)),
+                (KeyCode::Char('g'), (0, 0)),
+            ] {
+                press(&mut st, key);
+                draw(&mut st);
+                assert_eq!((modal(&st).scroll_x, modal(&st).scroll_y), want, "{key:?}");
+            }
+            for (kind, want) in [
+                (MouseEventKind::ScrollDown, (0, 3)),
+                (MouseEventKind::ScrollRight, (4, 3)),
+                (MouseEventKind::ScrollUp, (4, 0)),
+                (MouseEventKind::ScrollLeft, (0, 0)),
+            ] {
+                mouse(&mut st, kind, 10, 10);
+                assert_eq!((modal(&st).scroll_x, modal(&st).scroll_y), want, "{kind:?}");
+            }
+            press(&mut st, KeyCode::Esc);
+        }
+
+        assert_eq!(super::code_header_title("  ┌─ bash  [copy]  [run]  [view]"), "bash");
+        assert_eq!(super::code_header_title("┌─ [copy]  [view]"), "code");
     }
 
     #[test]

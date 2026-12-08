@@ -629,6 +629,9 @@ pub struct RowCopyMeta {
     /// Inclusive display columns of a shell code block's `[run]` button, which prefills the
     /// input with `! <copy_payload>`.
     pub run_col_range: Option<(u16, u16)>,
+    /// Inclusive display columns of a wide code block's `[view]` button, which opens
+    /// `copy_payload` unwrapped in `Overlay::Code`.
+    pub view_col_range: Option<(u16, u16)>,
 }
 
 /// `/ps` overlay: running subprocesses, with an optional live log tail of the selection.
@@ -792,12 +795,96 @@ impl ShellModal {
     }
 }
 
+/// Unwrapped, pannable view of one code block (`[view]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeModal {
+    pub title: String,
+    /// Display lines: tabs expanded, control chars dropped.
+    pub lines: Vec<String>,
+    /// Verbatim code, as copied by `c`.
+    pub raw: String,
+    pub scroll_y: usize,
+    /// First visible display column.
+    pub scroll_x: usize,
+    /// Visible rows / columns as of the most recent draw.
+    pub page_y: usize,
+    pub page_x: usize,
+}
+
+impl CodeModal {
+    pub fn new(title: impl Into<String>, raw: String) -> Self {
+        let lines = raw
+            .split('\n')
+            .map(|l| super::render::expand_tabs(l).replace(char::is_control, ""))
+            .collect();
+        Self {
+            title: title.into(),
+            lines,
+            raw,
+            scroll_y: 0,
+            scroll_x: 0,
+            page_y: 0,
+            page_x: 0,
+        }
+    }
+
+    pub fn scroll_y_by(&mut self, delta: isize) {
+        let max = self.lines.len().saturating_sub(self.page_y.max(1));
+        self.scroll_y = self.scroll_y.saturating_add_signed(delta).min(max);
+    }
+
+    pub fn scroll_x_by(&mut self, delta: isize) {
+        let max = self.max_line_width().saturating_sub(self.page_x.max(1));
+        self.scroll_x = self.scroll_x.saturating_add_signed(delta).min(max);
+    }
+
+    /// Display width of the longest line.
+    pub fn max_line_width(&self) -> usize {
+        self.lines.iter().map(|l| display_cols(l)).max().unwrap_or(0)
+    }
+
+    /// Record the viewport size and re-clamp.
+    pub fn sync_layout(&mut self, page_y: usize, page_x: usize) {
+        self.page_y = page_y;
+        self.page_x = page_x;
+        self.scroll_y_by(0);
+        self.scroll_x_by(0);
+    }
+}
+
+/// Display width of `line`, summed per grapheme (as the cell buffer lays it out).
+pub fn display_cols(line: &str) -> usize {
+    line.graphemes(true).map(grapheme_display_width).sum()
+}
+
+/// Columns `start..start + width` of `line`. A wide grapheme straddling either edge becomes
+/// spaces, so the remaining text keeps its columns.
+pub fn viewport_cols(line: &str, start: usize, width: usize) -> String {
+    let end = start.saturating_add(width);
+    let mut out = String::new();
+    let mut col = 0usize;
+    for g in line.graphemes(true) {
+        if col >= end {
+            break;
+        }
+        let next = col + grapheme_display_width(g);
+        if col >= start && next <= end {
+            out.push_str(g);
+        } else if next > start {
+            out.extend(std::iter::repeat_n(' ', next.min(end) - col.max(start)));
+        }
+        col = next;
+    }
+    out
+}
+
 pub enum Overlay {
     None,
     Rewind(RewindModal),
     ModelPicker(ModelPickerModal),
     Procs(ProcsModal),
     Shell(ShellModal),
+    Code(CodeModal),
 }
 
 pub struct AppState {
@@ -894,6 +981,8 @@ pub struct AppState {
     next_shell_job_id: u64,
     /// `Overlay::Shell` popup outer area from the most recent draw.
     pub shell_popup_rect: Option<Rect>,
+    /// `Overlay::Code` popup outer area from the most recent draw.
+    pub code_popup_rect: Option<Rect>,
     /// Spinner frame index for the animated tab title while `streaming` (Braille, every tick)
     /// or while background subprocesses run (quarter circle, every second tick).
     pub title_spinner: usize,
@@ -1005,6 +1094,7 @@ impl AppState {
             shell_jobs: Vec::new(),
             next_shell_job_id: 0,
             shell_popup_rect: None,
+            code_popup_rect: None,
             title_spinner: 0,
             new_build_available: false,
             reload_exit: None,
@@ -1468,6 +1558,14 @@ impl AppState {
     pub fn shell_click(&mut self, row: usize, col: u16) {
         let pos = ratatui::layout::Position::new(col, row.min(u16::MAX as usize) as u16);
         if self.shell_popup_rect.is_some_and(|r| !r.contains(pos)) {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    /// Plain (non-drag) left click while `Overlay::Code` is open: outside the popup closes it.
+    pub fn code_click(&mut self, row: usize, col: u16) {
+        let pos = ratatui::layout::Position::new(col, row.min(u16::MAX as usize) as u16);
+        if self.code_popup_rect.is_some_and(|r| !r.contains(pos)) {
             self.overlay = Overlay::None;
         }
     }
@@ -3970,9 +4068,9 @@ mod tests {
             "│ echo done".into(),
         ];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false, run_col_range: None },
-            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Direct, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
+            RowCopyMeta { gutter_cols: 2, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
         ];
 
         // Full drag starting at col 0 across all 3 visual rows.
@@ -3997,8 +4095,8 @@ mod tests {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         st.visible_row_texts = vec!["hello".into(), "world".into()];
         st.visible_row_meta = vec![
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None },
-            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false, run_col_range: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Newline, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
+            RowCopyMeta { gutter_cols: 0, wrap_join: WrapJoin::Space, copy_payload: None, skip_copy: false, run_col_range: None, view_col_range: None },
         ];
         st.selection_anchor = Some((0, 0));
         st.selection_head = Some((1, 4));

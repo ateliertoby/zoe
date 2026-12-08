@@ -135,6 +135,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
+                        view_col_range: None,
                     },
                 });
             }
@@ -160,6 +161,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
+                        view_col_range: None,
                     },
                 });
             }
@@ -202,6 +204,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                         copy_payload: None,
                         skip_copy: false,
                         run_col_range: None,
+                        view_col_range: None,
                     },
                 });
             }
@@ -220,6 +223,7 @@ pub fn render_markdown_with_meta(text: &str, width: usize) -> Vec<MarkdownLine> 
                     copy_payload: None,
                     skip_copy: false,
                     run_col_range: None,
+                    view_col_range: None,
                 },
             });
         }
@@ -271,9 +275,13 @@ fn render_code_block(
         Some(code_lines.join("\n"))
     };
 
+    let inner_w = width.saturating_sub(2).max(1);
+    let any_overflow = code_lines.iter().any(|l| l.width() > inner_w);
+
     if !lang.is_empty() || raw_payload.is_some() {
         let mut hdr = vec![Span::styled("┌─ ", border)];
         let mut run_col_range = None;
+        let mut view_col_range = None;
         if !lang.is_empty() {
             hdr.push(Span::styled(lang.to_string(), Style::default().fg(Color::Cyan)));
             if raw_payload.is_some() {
@@ -287,17 +295,20 @@ fn render_code_block(
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::DIM),
             ));
-            if is_shell_lang(lang) {
-                const RUN: &str = "[run]";
+            let mut push_button = |label: &'static str, color: Color| {
                 hdr.push(Span::raw("  "));
                 let start: usize = hdr.iter().map(|s| s.content.width()).sum();
-                run_col_range = Some((start as u16, (start + RUN.width() - 1) as u16));
                 hdr.push(Span::styled(
-                    RUN,
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::DIM),
+                    label,
+                    Style::default().fg(color).add_modifier(Modifier::DIM),
                 ));
+                Some((start as u16, (start + label.width() - 1) as u16))
+            };
+            if is_shell_lang(lang) {
+                run_col_range = push_button("[run]", Color::Green);
+            }
+            if any_overflow {
+                view_col_range = push_button("[view]", Color::Cyan);
             }
         }
         out.push(MarkdownLine {
@@ -308,45 +319,160 @@ fn render_code_block(
                 copy_payload: raw_payload,
                 skip_copy: false,
                 run_col_range,
+                view_col_range,
             },
         });
     }
 
-    let inner_w = width.saturating_sub(2).max(1);
     let code_style = Style::default().fg(Color::Gray);
+    let is_text = lang.is_empty()
+        || lang.eq_ignore_ascii_case("text")
+        || lang.eq_ignore_ascii_case("txt");
     for raw in code_lines {
-        if raw.is_empty() {
+        let compacted = (is_text && raw.width() > inner_w)
+            .then(|| compact_comment_gap(raw))
+            .flatten();
+        let text = compacted.as_deref().unwrap_or(raw);
+        let cont_prefix = code_cont_prefix(text, inner_w);
+        let cont_w = inner_w.saturating_sub(cont_prefix.width());
+        for (idx, (chunk, wrap_join)) in
+            wrap_code_line(text, inner_w, cont_w).into_iter().enumerate()
+        {
+            let mut spans = vec![Span::styled("│ ", border)];
+            let mut gutter_cols = 2;
+            if idx > 0 {
+                gutter_cols += cont_prefix.width();
+                spans.push(Span::styled(
+                    cont_prefix.clone(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            spans.push(Span::styled(chunk, code_style));
             out.push(MarkdownLine {
-                line: Line::from(Span::styled("│ ", border)),
+                line: Line::from(spans),
                 meta: RowCopyMeta {
-                    gutter_cols: 2,
-                    wrap_join: WrapJoin::Newline,
-                    copy_payload: None,
-                    skip_copy: false,
-                    run_col_range: None,
-                },
-            });
-            continue;
-        }
-        for (chunk_idx, chunk) in wrap_plain(raw, inner_w).into_iter().enumerate() {
-            out.push(MarkdownLine {
-                line: Line::from(vec![
-                    Span::styled("│ ", border),
-                    Span::styled(chunk, code_style),
-                ]),
-                meta: RowCopyMeta {
-                    gutter_cols: 2,
-                    wrap_join: if chunk_idx == 0 {
-                        WrapJoin::Newline
-                    } else {
-                        WrapJoin::Direct
-                    },
-                    copy_payload: None,
-                    skip_copy: false,
-                    run_col_range: None,
+                    gutter_cols,
+                    wrap_join,
+                    ..RowCopyMeta::default()
                 },
             });
         }
+    }
+}
+
+/// Length in chars of a code line's leading indentation and tree guides (`│   ├── `).
+fn code_prefix_len(line: &str) -> usize {
+    let is_prefix = |c: char| matches!(c, ' ' | '\t' | '│' | '|' | '├' | '└' | '╰' | '─');
+    line.chars().take_while(|&c| is_prefix(c)).count()
+}
+
+/// Collapse the first run of 3+ alignment spaces before a trailing `#` comment to two spaces.
+/// Display only. Indentation before a line that is itself a comment is kept.
+fn compact_comment_gap(line: &str) -> Option<String> {
+    let prefix: usize = line.chars().take(code_prefix_len(line)).map(char::len_utf8).sum();
+    line.match_indices("   #").find_map(|(at, _)| {
+        let head = line[..at].trim_end_matches(' ');
+        (head.len() > prefix).then(|| format!("{head}  {}", &line[at + 3..]))
+    })
+}
+
+/// Decorative lead-in of a code line's continuation rows: its indentation and tree guides
+/// (capped so narrow windows keep room for text), then `↳ `.
+fn code_cont_prefix(line: &str, inner_w: usize) -> String {
+    // The marker plus one wide char must fit.
+    if inner_w < 4 {
+        return String::new();
+    }
+    let cap = (inner_w / 3).min(12).min(inner_w - 4);
+    let mut out: String = line
+        .chars()
+        .take(code_prefix_len(line))
+        .filter(|&c| c != '\t')
+        .take(cap)
+        .map(|c| match c {
+            '│' | '├' => '│',
+            '|' => '|',
+            _ => ' ',
+        })
+        .collect();
+    out.push_str("↳ ");
+    out
+}
+
+/// Whether a code line may break between `a` and `b` (`prev` is the char before `a`).
+fn is_code_break(prev: Option<char>, a: char, b: char) -> bool {
+    let is_space = |c: char| matches!(c, ' ' | '\t');
+    if is_space(b) {
+        return false;
+    }
+    if is_space(a) {
+        return true;
+    }
+    if is_no_line_start(b) || is_no_line_end(a) {
+        return false;
+    }
+    if is_cjk_breakable(a) || is_cjk_breakable(b) {
+        return true;
+    }
+    match a {
+        ',' | ';' => true,
+        // Inside a path (`src/|tui`), but not `//`, `://`, `</` or a leading `/`.
+        '/' => b != '/' && prev.is_some_and(|p| !is_space(p) && !matches!(p, '/' | '<')),
+        _ => false,
+    }
+}
+
+/// Word-aware wrap of one code line. Never breaks inside the leading indentation, and only
+/// splits a token that is itself wider than `cont_w`.
+///
+/// A single space at a break is elided (`WrapJoin::Space`). A longer run stays at the end of
+/// its row, where it may hang (clipped) past the width, so drag-copy stays lossless.
+fn wrap_code_line(line: &str, first_w: usize, cont_w: usize) -> Vec<(String, WrapJoin)> {
+    let chars: Vec<char> = line.chars().collect();
+    let width_of = |cs: &[char]| cs.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    let prefix_len = code_prefix_len(line);
+    let mut rows: Vec<(String, WrapJoin)> = Vec::new();
+    let mut start = 0usize;
+    let mut join = WrapJoin::Newline;
+    loop {
+        let limit = if rows.is_empty() { first_w } else { cont_w };
+        // First char that overflows this row.
+        let mut i = start;
+        let mut w = 0usize;
+        while let Some(c) = chars.get(i) {
+            w += c.width().unwrap_or(0);
+            if w > limit && i > start {
+                break;
+            }
+            i += 1;
+        }
+        if chars[i..].iter().all(|&c| c == ' ') {
+            rows.push((chars[start..].iter().collect(), join));
+            return rows;
+        }
+
+        let floor = start.max(prefix_len);
+        let k = if chars[i] == ' ' && i > floor {
+            i + chars[i..].iter().take_while(|&&c| c == ' ').count()
+        } else {
+            (floor + 1..=i)
+                .rev()
+                .find(|&k| {
+                    let prev = (k >= start + 2).then(|| chars[k - 2]);
+                    is_code_break(prev, chars[k - 1], chars[k])
+                })
+                .filter(|&k| width_of(&chars[k..=i]) <= cont_w)
+                .unwrap_or(i)
+        };
+        let spaces = chars[start..k].iter().rev().take_while(|&&c| c == ' ').count();
+        let (end, next_join) = if spaces == 1 && k > start + 1 {
+            (k - 1, WrapJoin::Space)
+        } else {
+            (k, WrapJoin::Direct)
+        };
+        rows.push((chars[start..end].iter().collect(), join));
+        start = k;
+        join = next_join;
     }
 }
 
@@ -1530,9 +1656,9 @@ let x = 1;
     fn code_block_emits_copy_payload_gutter_and_soft_wrap_meta() {
         let md = "```\nxxxxxxxxxxx.json\necho ok\n```";
         let lines = render_markdown_with_meta(md, 15);
-        // Header row has `[copy]` and exact raw payload without borders or wrap breaks.
+        // Header row has `[copy]`, `[view]` (the first line overflows) and the exact raw payload without borders or wrap breaks.
         let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(hdr, "┌─ [copy]");
+        assert_eq!(hdr, "┌─ [copy]  [view]");
         assert_eq!(
             lines[0].meta.copy_payload.as_deref(),
             Some("xxxxxxxxxxx.json\necho ok")
@@ -1541,7 +1667,8 @@ let x = 1;
         // First logical code line wraps at width 15 - 2 = 13: "xxxxxxxxxxx.j" + "son".
         assert_eq!(lines[1].meta.gutter_cols, 2);
         assert_eq!(lines[1].meta.wrap_join, WrapJoin::Newline);
-        assert_eq!(lines[2].meta.gutter_cols, 2);
+        // The continuation's `↳ ` is part of the stripped gutter.
+        assert_eq!(lines[2].meta.gutter_cols, 4);
         assert_eq!(lines[2].meta.wrap_join, WrapJoin::Direct);
         // Second logical code line starts a new line.
         assert_eq!(lines[3].meta.gutter_cols, 2);
@@ -1785,12 +1912,110 @@ let x = 1;
     }
 
     #[test]
-    fn fenced_code_blocks_still_character_wrap() {
+    fn fenced_code_blocks_word_wrap_and_split_only_overlong_tokens() {
         let lines = render_markdown_with_meta("```\nabc defghij\n```", 7);
         let rendered = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
-        assert_eq!(rendered[1..], ["│ abc d", "│ efghi", "│ j"]);
-        assert_eq!(lines[2].meta.wrap_join, WrapJoin::Direct);
+        assert_eq!(rendered[1..], ["│ abc", "│ ↳ def", "│ ↳ ghi", "│ ↳ j"]);
+        assert_eq!(lines[2].meta.wrap_join, WrapJoin::Space);
+        assert_eq!(lines[3].meta.wrap_join, WrapJoin::Direct);
         assert_eq!(wrap_plain("abc defghij", 5), vec!["abc d", "efghi", "j"]);
+    }
+
+    const TREE: &str = "example.com/\n\
+├── content/\n\
+│   ├── work/               # alpha.md, projects.md, zoe.md\n\
+│   └── about.md            # frontmatter 與 中文說明，很長\n\
+└── layouts/                # masthead, footer, frontmatter";
+
+    /// Code text of every logical line as drag-copy would rebuild it.
+    fn rejoin_code(lines: &[MarkdownLine]) -> String {
+        let rows: Vec<(String, WrapJoin)> = lines
+            .iter()
+            .map(|l| {
+                let text: String = l.line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let body = crate::tui::state::slice_by_display_cols(&text, l.meta.gutter_cols, usize::MAX);
+                (body, l.meta.wrap_join)
+            })
+            .collect();
+        rejoin(&rows).trim_start_matches('\n').to_string()
+    }
+
+    #[test]
+    fn narrow_ascii_tree_wraps_readably() {
+        let src = format!("```text\n{TREE}\n```");
+        let lines = render_markdown_with_meta(&src, 36);
+        let rendered = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
+        let trimmed: Vec<&str> = rendered.iter().map(|r| r.trim_end()).collect();
+        assert_eq!(
+            trimmed[..6],
+            [
+                "┌─ text  [copy]  [view]",
+                "│ example.com/",
+                "│ ├── content/",
+                "│ │   ├── work/  # alpha.md,",
+                "│ │   │   ↳ projects.md, zoe.md",
+                "│ │   └── about.md  # frontmatter 與",
+            ]
+        );
+        assert_eq!(lines[4].meta.gutter_cols, 2 + 8 + 2);
+        assert_eq!(lines[4].meta.wrap_join, WrapJoin::Space);
+        let marker = &lines[4].line.spans[1];
+        assert_eq!((marker.content.as_ref(), marker.style.fg), ("│   │   ↳ ", Some(Color::DarkGray)));
+
+        for width in 1..90 {
+            let lines = render_markdown_with_meta(&src, width);
+            let rendered = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
+            assert_eq!(lines[0].meta.copy_payload.as_deref(), Some(TREE));
+            let inner = width.saturating_sub(2).max(1);
+            let overflow = TREE.lines().any(|l| l.width() > inner);
+            assert_eq!(lines[0].meta.view_col_range.is_some(), overflow, "@{width}");
+            assert_eq!(rendered[0].contains("[view]"), overflow, "@{width}");
+            assert!(lines[1..].iter().all(|l| l.meta.view_col_range.is_none()));
+            if width >= 4 {
+                assert!(rendered[1..].iter().all(|r| r.trim_end().width() <= width), "@{width} {rendered:#?}");
+            }
+            if width >= 26 {
+                for word in ["alpha.md", "projects.md", "zoe.md", "frontmatter", "masthead"] {
+                    assert!(rendered.iter().any(|r| r.contains(word)), "{word} @{width} {rendered:#?}");
+                }
+            }
+            // Drag-copy rebuilds each line, modulo the compacted comment gap.
+            let squeeze = |s: &str| s.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+            assert_eq!(squeeze(&rejoin_code(&lines[1..])), squeeze(TREE), "@{width}");
+        }
+    }
+
+    #[test]
+    fn view_button_follows_run_and_only_text_blocks_compact_gaps() {
+        let long = "cargo run      # comment padded out";
+        let lines = render_markdown_with_meta(&format!("```bash\n{long}\n```"), 24);
+        let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(hdr, "┌─ bash  [copy]  [run]  [view]");
+        assert_eq!(lines[0].meta.run_col_range, Some((17, 21)));
+        assert_eq!(lines[0].meta.view_col_range, Some((24, 29)));
+        assert_eq!(rejoin_code(&lines[1..]), long);
+
+        assert_eq!(compact_comment_gap("a/     # x   # y").as_deref(), Some("a/  # x   # y"));
+        assert_eq!(compact_comment_gap("a/  # x"), None);
+        assert_eq!(compact_comment_gap("│       # whole-line comment"), None);
+    }
+
+    #[test]
+    fn code_wrap_is_lossless_and_never_panics() {
+        for s in [
+            "",
+            "          ",
+            "    let x = foo(a,b,c);  // trailing   run   of   spaces   ",
+            "\t\tif err != nil { return fmt.Errorf(\"x: %w\", err) }",
+            "curl https://example.com/aaaaaaaaaaaaaaaaaaaa/bbbb | sh",
+            "│   │   │   ├── 中文檔名.md    # 說明，測試。e\u{301}👨‍👩‍👧",
+            "────────────────────────",
+        ] {
+            for w in 1..40 {
+                assert_eq!(rejoin(&wrap_code_line(s, w, w.saturating_sub(2))), s, "{s:?} @{w}");
+                render_markdown_with_meta(&format!("```\n{s}\n```"), w);
+            }
+        }
     }
 
     const SCREENSHOT: &str = r"I_{\text{jpeg}} = \text{JPEG}_{4:2:0}\Big(\text{sRGB}\big(\text{Clip}\big(\mathbf{M}_{\text{CCM}}[\mathbf{A} + \mathbf{D}(y) \odot S(x,y)]\big)\big)\Big)";
