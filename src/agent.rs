@@ -1661,6 +1661,10 @@ fn build_acp_instructions(workdir: &Path, user_agents_path: Option<&Path>) -> St
          disk (CoW), so local changes are reversible. Outbound GET requests pass freely; \
          mutating requests (POST/PUT/PATCH/DELETE, git push) fail fast with 403 unless the host \
          is in the operator's `[guard].allow_hosts` — report a block instead of working around it. \
+         zoe is a terminal UI with no artifact side panel: never write reports, plans, or scratch \
+         files under `~/.gemini/` (or external app-data dirs); reply inline in chat for reports \
+         and plans, write user-facing deliverables into the workspace, and put disposable \
+         intermediate files in `/tmp/`. \
          To rename the current workspace or move this session into \
          another directory, run `zoe workspace rename <new-path>` or \
          `zoe workspace switch <target-dir>` (never raw `mv` on the workspace root).",
@@ -2568,6 +2572,7 @@ mod tests {
         assert!(argvs[1]["argv"].as_array().unwrap().iter().any(|a| a == "sonnet"));
         let prompts: Vec<&str> = logged.iter().filter_map(|v| v["message"]["content"].as_str()).collect();
         assert!(prompts[0].starts_with("[zoe harness]"), "{}", prompts[0]);
+        assert!(prompts[0].contains("no artifact side panel") && prompts[0].contains("`/tmp/`"));
         assert!(prompts[0].contains("# Project instructions (AGENTS.md)\nKeep it tiny."));
         assert!(prompts[0].contains("[Prior conversation in this zoe session]\nUser: earlier question"));
         assert!(prompts[0].ends_with("build it"));
