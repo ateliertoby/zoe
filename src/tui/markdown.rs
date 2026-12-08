@@ -326,34 +326,42 @@ fn render_code_block(
             }
         }
         if raw_payload.is_some() {
-            hdr.push(Span::styled(
-                "[copy]",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::DIM),
-            ));
-            let mut push_button = |label: &'static str, color: Color| {
-                hdr.push(Span::raw("  "));
+            let mut has_btn = false;
+            let mut push_button = |label: &'static str, style: Style| {
+                if has_btn {
+                    hdr.push(Span::raw("  "));
+                }
+                has_btn = true;
                 let start: usize = hdr.iter().map(|s| s.content.width()).sum();
-                hdr.push(Span::styled(
-                    label,
-                    Style::default().fg(color).add_modifier(Modifier::DIM),
-                ));
+                hdr.push(Span::styled(label, style));
                 Some((start as u16, (start + label.width() - 1) as u16))
             };
-            if is_shell_lang(lang) {
-                run_col_range = push_button("[run]", Color::Green);
-            }
-            if let Some((_, x)) = &panned {
-                view_col_range = push_button("[wrap]", Color::Cyan);
-                if any_overflow || *x > 0 {
-                    hdr.push(Span::styled(
-                        format!("  col {}", x + 1),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
+            // Inside-to-outside order: in-block view (`[wide]`/`[wrap]`) -> `[copy]` -> `[run]`.
+            if panned.is_some() {
+                view_col_range = push_button(
+                    "[wrap]",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+                );
             } else if any_overflow {
-                view_col_range = push_button("[wide]", Color::Cyan);
+                view_col_range = push_button("[wide]", Style::default().fg(Color::DarkGray));
+            }
+            push_button(
+                "[copy]",
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::DIM),
+            );
+            if is_shell_lang(lang) {
+                run_col_range = push_button(
+                    "[run]",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::DIM),
+                );
+            }
+            if let Some((_, x)) = &panned
+                && (any_overflow || *x > 0)
+            {
+                hdr.push(Span::styled(
+                    format!("  col {}", x + 1),
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
         }
         if selected {
@@ -1755,9 +1763,9 @@ let x = 1;
     fn code_block_emits_copy_payload_gutter_and_soft_wrap_meta() {
         let md = "```\nxxxxxxxxxxx.json\necho ok\n```";
         let lines = render_markdown_with_meta(md, 15);
-        // Header row has `[copy]`, `[wide]` (the first line overflows) and the exact raw payload without borders or wrap breaks.
+        // Header row has `[wide]`, `[copy]` (the first line overflows) and the exact raw payload without borders or wrap breaks.
         let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(hdr, "┌─ [copy]  [wide]");
+        assert_eq!(hdr, "┌─ [wide]  [copy]");
         assert_eq!(
             lines[0].meta.copy_payload.as_deref(),
             Some("xxxxxxxxxxx.json\necho ok")
@@ -2048,7 +2056,7 @@ let x = 1;
         assert_eq!(
             trimmed[..6],
             [
-                "┌─ text  [copy]  [wide]",
+                "┌─ text  [wide]  [copy]",
                 "│ example.com/",
                 "│ ├── content/",
                 "│ │   ├── work/  # alpha.md,",
@@ -2089,9 +2097,9 @@ let x = 1;
         let long = "cargo run      # comment padded out";
         let lines = render_markdown_with_meta(&format!("```bash\n{long}\n```"), 24);
         let hdr: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(hdr, "┌─ bash  [copy]  [run]  [wide]");
-        assert_eq!(lines[0].meta.run_col_range, Some((17, 21)));
-        assert_eq!(lines[0].meta.view_col_range, Some((24, 29)));
+        assert_eq!(hdr, "┌─ bash  [wide]  [copy]  [run]");
+        assert_eq!(lines[0].meta.view_col_range, Some((9, 14)));
+        assert_eq!(lines[0].meta.run_col_range, Some((25, 29)));
         assert_eq!(rejoin_code(&lines[1..]), long);
 
         assert_eq!(compact_comment_gap("a/     # x   # y").as_deref(), Some("a/  # x   # y"));
@@ -2114,7 +2122,7 @@ let x = 1;
             let x = x.min(max);
             let rows = plain_lines(&lines.iter().map(|m| m.line.clone()).collect::<Vec<_>>());
             assert_eq!(rows.len(), 4);
-            assert!(rows[0].ends_with(&format!("[wrap]  col {}", x + 1)), "{}", rows[0]);
+            assert!(rows[0].ends_with(&format!("[wrap]  [copy]  col {}", x + 1)), "{}", rows[0]);
             assert!(rows[1..].iter().all(|r| r.width() <= 20), "{rows:#?}");
             let arrow = |on: bool, s| if on { s } else { "" };
             assert_eq!(rows[1].starts_with("│◀"), x > 0);

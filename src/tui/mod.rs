@@ -3802,7 +3802,7 @@ mod tests {
 
             let hdr = d.row("[wrap]");
             let rows = &d.st.visible_row_texts;
-            assert_eq!(rows[hdr], "  ┌─ text  [copy]  [wrap]  col 1");
+            assert_eq!(rows[hdr], "  ┌─ text  [wrap]  [copy]  col 1");
             // 56 output columns - 3 for the gutter and indicator.
             assert_eq!(rows[hdr + 1], format!("  │ {}▶", &code[..53]));
             assert_eq!(rows[hdr + 2], "  │         short      # gap");
