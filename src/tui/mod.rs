@@ -1357,14 +1357,14 @@ fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
     }
     let page = modal.page.saturating_sub(1).max(1) as isize;
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => state.overlay = Overlay::None,
         KeyCode::Up => modal.scroll_by(-1),
         KeyCode::Down => modal.scroll_by(1),
         KeyCode::PageUp => modal.scroll_by(-page),
         KeyCode::PageDown => modal.scroll_by(page),
         KeyCode::Home | KeyCode::Char('g') => modal.scroll_by(isize::MIN),
         KeyCode::End | KeyCode::Char('G') => modal.scroll_by(isize::MAX),
-        KeyCode::Char('c') if !ctrl_c => {
+        KeyCode::Char('c' | 'C') if !ctrl_c => {
             let Some(job) = state.visible_shell_job() else {
                 return;
             };
@@ -1380,7 +1380,7 @@ fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
             };
             state.set_status_notice(label);
         }
-        KeyCode::Char('k') | KeyCode::Char('c') => {
+        KeyCode::Char('k' | 'K') | KeyCode::Char('c' | 'C') => {
             let running = state.visible_shell_job().filter(|j| j.is_running());
             if let Some(pid) = running.and_then(|j| j.pid) {
                 let msg = match terminate_group(pid) {
@@ -2855,6 +2855,28 @@ fn handle_term_event(
     true
 }
 
+/// Normalize Ctrl/Alt ASCII letter shortcuts to lowercase so CapsLock or
+/// Shift+Ctrl (e.g. `Ctrl+Shift+R` under Kitty keyboard protocol) triggers the
+/// same binding as `Ctrl+r`, without affecting normal uppercase text entry.
+fn normalize_shortcut_key(mut key: KeyEvent) -> KeyEvent {
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && let KeyCode::Char(c) = key.code
+        && c.is_ascii_uppercase()
+    {
+        key.code = KeyCode::Char(c.to_ascii_lowercase());
+    }
+    key
+}
+
+/// Fold uppercase ASCII letters to lowercase for non-typing command overlays
+/// where uppercase has no distinct binding (keeps CapsLock from breaking nav).
+fn fold_ascii_key(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) if c.is_ascii_uppercase() => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    }
+}
+
 fn handle_key(
     state: &mut AppState,
     key: KeyEvent,
@@ -2865,6 +2887,7 @@ fn handle_key(
     if key.kind == KeyEventKind::Release {
         return;
     }
+    let key = normalize_shortcut_key(key);
 
     // In a shell panel Ctrl+C stops that job (and never quits zoe, even if it just exited).
     if matches!(state.overlay, Overlay::Shell(_))
@@ -2897,7 +2920,7 @@ fn handle_key(
 
     // 1. Active Rewind Modal
     if let Overlay::Rewind(ref mut modal) = state.overlay {
-        match key.code {
+        match fold_ascii_key(key.code) {
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.overlay = Overlay::None;
             }
@@ -2936,7 +2959,7 @@ fn handle_key(
 
     // 1b. Active Model Picker Modal
     if let Overlay::ModelPicker(ref mut modal) = state.overlay {
-        match key.code {
+        match fold_ascii_key(key.code) {
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.overlay = Overlay::None;
             }
@@ -2961,7 +2984,7 @@ fn handle_key(
 
     // 1c. Active `/ps` Subprocess Modal (`k` is kill, so navigation is arrows only)
     if let Overlay::Procs(ref mut modal) = state.overlay {
-        match key.code {
+        match fold_ascii_key(key.code) {
             KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
             KeyCode::Up => {
                 modal.move_by(&state.subprocesses, -1);
@@ -3771,5 +3794,67 @@ mod tests {
             &mut all_expanded,
         );
         assert_eq!(st.input, "hello world ");
+    }
+
+    #[test]
+    fn ctrl_and_alt_shortcuts_ignore_capslock_and_shift() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let mut all_expanded = false;
+
+        // Normal uppercase letter (CapsLock / Shift without Ctrl/Alt) still types uppercase.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "R");
+
+        // Ctrl+Shift+R and Ctrl+R (CapsLock) both trigger inline rewind.
+        for mods in [
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+        ] {
+            super::handle_key(
+                &mut st,
+                KeyEvent::new(KeyCode::Char('R'), mods),
+                &cmd_tx,
+                &cancel_tx,
+                &mut all_expanded,
+            );
+            assert!(
+                matches!(cmd_rx.try_recv(), Ok(super::WorkerCmd::LoadRewindView { branch: None })),
+                "expected LoadRewindView for Ctrl+'R' with mods {mods:?}"
+            );
+        }
+
+        // Alt+B with uppercase 'B' (CapsLock) still jumps word left without inserting 'B'.
+        st.input.clear();
+        st.cursor_byte = 0;
+        st.paste_text("alpha beta");
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert_eq!(st.input, "alpha beta");
+        assert_eq!(&st.input[st.cursor_byte..], "beta");
+
+        // Ctrl+C with uppercase 'C' (CapsLock) still quits when idle.
+        super::handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            &cmd_tx,
+            &cancel_tx,
+            &mut all_expanded,
+        );
+        assert!(st.should_quit);
     }
 }

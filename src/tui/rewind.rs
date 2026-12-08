@@ -404,12 +404,16 @@ impl AppState {
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return None;
         }
+        let code = match key.code {
+            KeyCode::Char(c) if c.is_ascii_uppercase() => KeyCode::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
         let number = self.rewind_turn_number();
         let r = self.rewind.as_mut()?;
         let current_step = r.view.current_step;
         match &mut r.pane {
             RewindPane::Diff(d) => {
-                match key.code {
+                match code {
                     KeyCode::Esc | KeyCode::Char('d' | 'q') => r.pane = RewindPane::None,
                     KeyCode::Up | KeyCode::Char('k') => d.scroll_by(-1),
                     KeyCode::Down | KeyCode::Char('j') => d.scroll_by(1),
@@ -428,7 +432,7 @@ impl AppState {
                 return None;
             }
             RewindPane::Tree(row) => {
-                match key.code {
+                match code {
                     KeyCode::Esc | KeyCode::Char('t' | 'q') => r.pane = RewindPane::None,
                     KeyCode::Up | KeyCode::Char('k') => self.move_tree_row(-1),
                     KeyCode::Down | KeyCode::Char('j') => self.move_tree_row(1),
@@ -450,14 +454,14 @@ impl AppState {
             }
             RewindPane::None => {}
         }
-        match key.code {
+        match code {
             KeyCode::Esc | KeyCode::Char('q') => self.exit_rewind(),
             KeyCode::Up | KeyCode::Char('k') => self.move_rewind_turn(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_rewind_turn(1),
             KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::PageDown => self.scroll_by(10),
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
-                let back = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+                let back = matches!(code, KeyCode::Left | KeyCode::Char('h'));
                 let t = r.turn();
                 let edge = if back { 1 } else { t.branch_count };
                 if t.branch_index != edge {
@@ -813,5 +817,24 @@ mod tests {
         st.session_rolled_over("child".into());
         draw(&mut st, 60, 20);
         assert!(st.visible_badges.is_empty());
+    }
+
+    #[test]
+    fn inline_rewind_keys_ignore_capslock_case() {
+        let s = forked();
+        let mut st = app(&s);
+        st.enter_rewind(view(&s, s.head_id()));
+
+        press(&mut st, KeyCode::Char('M'));
+        assert_eq!(st.rewind.as_ref().unwrap().scope, RewindScope::ConversationOnly);
+
+        press(&mut st, KeyCode::Char('T'));
+        assert!(matches!(st.rewind.as_ref().unwrap().pane, RewindPane::Tree(_)));
+
+        press(&mut st, KeyCode::Char('T'));
+        assert!(matches!(st.rewind.as_ref().unwrap().pane, RewindPane::None));
+
+        press(&mut st, KeyCode::Char('Q'));
+        assert!(st.rewind.is_none());
     }
 }
