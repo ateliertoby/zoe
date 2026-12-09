@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -100,7 +101,25 @@ pub struct Timeline {
     pub workdir: PathBuf,
     pub ignore_dirs: Vec<String>,
     pub current_step: usize,
+    /// Stable store identity (the original baseline time), preserved across compaction.
+    #[serde(default)]
+    pub store_id: u64,
+    /// Sorted by `step`; after compaction step numbers are no longer dense from 0.
     pub snapshots: Vec<Snapshot>,
+}
+
+impl Timeline {
+    /// Look up a snapshot by its `step` number (steps are sorted but may be sparse).
+    pub fn get(&self, step: usize) -> Option<&Snapshot> {
+        find_step(&self.snapshots, step)
+    }
+}
+
+fn find_step(snapshots: &[Snapshot], step: usize) -> Option<&Snapshot> {
+    snapshots
+        .binary_search_by_key(&step, |s| s.step)
+        .ok()
+        .map(|i| &snapshots[i])
 }
 
 /// Legacy single-file `timeline.json` format kept only for one-time migration.
@@ -130,6 +149,8 @@ enum TimelineRecord {
     Header {
         workdir: PathBuf,
         ignore_dirs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store_id: Option<u64>,
     },
     Snapshot {
         step: usize,
@@ -182,12 +203,66 @@ pub struct FileDiff {
     pub content: DiffContent,
 }
 
+/// Outcome of [`SnapshotEngine::compact`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionReport {
+    pub pruned_steps: usize,
+    pub removed_blobs: usize,
+    pub kept_steps: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RewindReport {
     pub target_step: usize,
     pub restored: usize,
     pub removed: usize,
     pub duration_ms: u128,
+}
+
+/// Shared/exclusive advisory lock on `store_dir/.timeline.lock`.
+///
+/// Every live [`SnapshotEngine`] holds `LOCK_SH`; [`SnapshotEngine::compact`] upgrades
+/// non-blockingly to `LOCK_EX` so compaction is skipped whenever another process shares
+/// the store (preventing one instance from dropping records or sweeping blobs of another).
+struct StoreLock(File);
+
+struct ExclusiveStoreGuard<'a>(&'a StoreLock);
+
+impl Drop for ExclusiveStoreGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0 .0.as_raw_fd(), libc::LOCK_SH);
+        }
+    }
+}
+
+impl StoreLock {
+    fn open_shared(store_dir: &Path) -> Result<Self> {
+        let path = store_dir.join(".timeline.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
+            bail!(
+                "lock {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self(file))
+    }
+
+    fn try_exclusive(&self) -> Option<ExclusiveStoreGuard<'_>> {
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Some(ExclusiveStoreGuard(self))
+        } else {
+            None
+        }
+    }
 }
 
 /// Per-command snapshot engine backed by APFS `clonefile(2)` CoW clones.
@@ -200,6 +275,10 @@ pub struct SnapshotEngine {
     store_dir: PathBuf,
     timeline: Timeline,
     current_entries: BTreeMap<String, EntryKind>,
+    /// Retention cap for `compact_if_needed` (0 = keep every step).
+    max_steps: usize,
+    /// Shared `flock` held for the lifetime of this engine; upgraded to exclusive in `compact`.
+    store_lock: StoreLock,
 }
 
 impl SnapshotEngine {
@@ -252,6 +331,7 @@ impl SnapshotEngine {
         fs::create_dir_all(&store_dir)
             .with_context(|| format!("create snapshot store {}", store_dir.display()))?;
         let store_dir = fs::canonicalize(&store_dir)?;
+        let store_lock = StoreLock::open_shared(&store_dir)?;
 
         merge_ignore_rules(&mut ignore_dirs, load_zoeignore(&workdir));
 
@@ -267,6 +347,8 @@ impl SnapshotEngine {
                 store_dir,
                 timeline,
                 current_entries,
+                max_steps: 0,
+                store_lock,
             });
         }
         if legacy_path.exists() {
@@ -281,6 +363,8 @@ impl SnapshotEngine {
                 store_dir,
                 timeline,
                 current_entries,
+                max_steps: 0,
+                store_lock,
             });
         }
 
@@ -291,9 +375,12 @@ impl SnapshotEngine {
                 workdir,
                 ignore_dirs,
                 current_step: 0,
+                store_id: 0,
                 snapshots: Vec::new(),
             },
             current_entries: BTreeMap::new(),
+            max_steps: 0,
+            store_lock,
         };
         let show_progress = std::io::stderr().is_terminal();
         engine.capture_internal("baseline", None, show_progress)?;
@@ -316,7 +403,7 @@ impl SnapshotEngine {
     /// Return the file map for `step`, borrowing `current_entries` if `step` is
     /// the active head or streaming `timeline.jsonl` on demand for historical steps.
     pub fn entries_at(&self, step: usize) -> Result<Cow<'_, BTreeMap<String, EntryKind>>> {
-        if step >= self.timeline.snapshots.len() {
+        if self.timeline.get(step).is_none() {
             bail!("unknown snapshot step {step}");
         }
         if step == self.timeline.current_step {
@@ -334,6 +421,10 @@ impl SnapshotEngine {
     pub fn capture(&mut self, label: impl Into<String>) -> Result<&Snapshot> {
         let parent = Some(self.timeline.current_step);
         self.capture_internal(&label.into(), parent, false)?;
+        if self.max_steps > 0 {
+            // Retention is best-effort: a failed cleanup must never fail a captured step.
+            let _ = self.compact_if_needed();
+        }
         Ok(self.timeline.snapshots.last().unwrap())
     }
 
@@ -345,7 +436,8 @@ impl SnapshotEngine {
     ) -> Result<()> {
         let started = SystemTime::now();
         let started_inst = Instant::now();
-        let step = self.timeline.snapshots.len();
+        // Steps are monotonic and never reused, even after older ones are compacted away.
+        let step = self.timeline.snapshots.last().map_or(0, |s| s.step + 1);
         let prev_entries = parent_idx.map(|_| &self.current_entries);
 
         // If a previous run was interrupted (e.g. Ctrl+C) while capturing this
@@ -563,6 +655,9 @@ impl SnapshotEngine {
         progress.finish();
         persist_res?;
 
+        if self.timeline.snapshots.is_empty() {
+            self.timeline.store_id = snapshot.ts_unix_ms as u64;
+        }
         self.current_entries = entries;
         self.timeline.snapshots.push(snapshot);
         self.timeline.current_step = step;
@@ -623,17 +718,17 @@ impl SnapshotEngine {
 
     /// Stable identity of this store (its baseline time), surviving workspace renames.
     pub fn store_id(&self) -> u64 {
-        self.timeline.snapshots.first().map_or(0, |s| s.ts_unix_ms as u64)
+        self.timeline.store_id
     }
 
     /// Paths that moving the workspace from step `from` to step `to` adds, modifies, and
     /// deletes, folded from the recorded step diffs without touching the disk.
     pub fn change_summary(&self, from: usize, to: usize) -> Option<StepDiff> {
-        let snaps = &self.timeline.snapshots;
+        let tl = &self.timeline;
         let ancestry = |step: usize| {
-            std::iter::successors(snaps.get(step), |s| {
+            std::iter::successors(tl.get(step), |s| {
                 // Parents always precede children; anything else is a corrupt store.
-                s.parent.filter(|&p| p < s.step).and_then(|p| snaps.get(p))
+                s.parent.filter(|&p| p < s.step).and_then(|p| tl.get(p))
             })
         };
         let from_steps: BTreeSet<usize> = ancestry(from).map(|s| s.step).collect();
@@ -939,6 +1034,7 @@ impl SnapshotEngine {
                 Header {
                     workdir: &'a Path,
                     ignore_dirs: &'a [String],
+                    store_id: u64,
                 },
                 Snapshot {
                     step: usize,
@@ -958,6 +1054,7 @@ impl SnapshotEngine {
                 &InitialRecord::Header {
                     workdir: &self.timeline.workdir,
                     ignore_dirs: &self.timeline.ignore_dirs,
+                    store_id: snap.ts_unix_ms as u64,
                 },
             )?;
             f.write_all(b"\n")?;
@@ -1024,6 +1121,295 @@ impl SnapshotEngine {
             &TimelineRecord::Head { current_step },
         )
     }
+
+    /// Set the retention cap used by [`Self::compact_if_needed`] (0 = keep every step).
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = max_steps;
+    }
+
+    /// Compact down to `max_steps` once the timeline overshoots it by 25% (at least one
+    /// step), so a long-lived workspace pays for a rewrite only every `max_steps / 4` captures.
+    pub fn compact_if_needed(&mut self) -> Result<Option<CompactionReport>> {
+        if self.max_steps == 0 {
+            return Ok(None);
+        }
+        let trigger = self.max_steps + (self.max_steps / 4).max(1);
+        if self.timeline.snapshots.len() < trigger {
+            return Ok(None);
+        }
+        self.compact(self.max_steps).map(Some)
+    }
+
+    /// Drop every step older than the newest `keep_steps` (never `current_step`), rewrite
+    /// `timeline.jsonl` atomically, then delete blobs no retained step references.
+    ///
+    /// Retained steps keep their numbers; a retained step whose parent was pruned becomes a
+    /// self-contained root. Unchanged files share the CoW blob of the step that first
+    /// captured them, so blobs are collected by reference, never by step directory.
+    pub fn compact(&mut self, keep_steps: usize) -> Result<CompactionReport> {
+        let keep_steps = keep_steps.max(1);
+        let total = self.timeline.snapshots.len();
+        let noop = CompactionReport {
+            kept_steps: total,
+            ..Default::default()
+        };
+        if total <= keep_steps {
+            return Ok(noop);
+        }
+        let cutoff = self.timeline.snapshots[total - keep_steps]
+            .step
+            .min(self.timeline.current_step);
+        let pruned_steps = self.timeline.snapshots.partition_point(|s| s.step < cutoff);
+        if pruned_steps == 0 {
+            return Ok(noop);
+        }
+        let kept_steps = total - pruned_steps;
+
+        let Some(_exclusive) = self.store_lock.try_exclusive() else {
+            // Another zoe instance holds a shared lock on this store; skip compaction rather
+            // than risking overwriting its records or sweeping its blobs.
+            return Ok(noop);
+        };
+
+        let jsonl_path = self.timeline_jsonl_path();
+        static COMPACT_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .store_dir
+            .join(format!("timeline.jsonl.compact.{}.{seq}.tmp", std::process::id()));
+        let written = self.write_compacted_timeline(&jsonl_path, &tmp, cutoff, kept_steps);
+        let mut referenced = match written {
+            Ok(referenced) => referenced,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // Atomic cutover: until this rename the old timeline and every blob are untouched.
+        fs::rename(&tmp, &jsonl_path)
+            .with_context(|| format!("replace {}", jsonl_path.display()))?;
+
+        // Update in-memory state immediately so it matches the now-visible renamed timeline.
+        self.timeline.snapshots.drain(..pruned_steps);
+        for snap in &mut self.timeline.snapshots {
+            if snap.parent.is_some_and(|p| p < cutoff) {
+                snap.parent = None;
+            }
+        }
+
+        // Require the directory entry sync to succeed before sweeping any blobs so a crash
+        // cannot roll back the rename after blobs have already been deleted.
+        let dir_synced = File::open(&self.store_dir)
+            .and_then(|dir| dir.sync_all())
+            .is_ok();
+
+        // `current_step` is always retained, so this only guards against drift between
+        // the in-memory head and the file.
+        for kind in self.current_entries.values() {
+            if let EntryKind::File { blob, .. } = kind {
+                referenced.insert(blob.clone());
+            }
+        }
+        let removed_blobs = if dir_synced {
+            self.remove_unreferenced_blobs(&referenced)
+        } else {
+            0
+        };
+
+        Ok(CompactionReport {
+            pruned_steps,
+            removed_blobs,
+            kept_steps,
+        })
+    }
+
+    /// Stream the live timeline into `tmp`, keeping steps `>= cutoff`, and fsync it.
+    /// Returns every blob path the retained steps reference.
+    fn write_compacted_timeline(
+        &self,
+        jsonl_path: &Path,
+        tmp: &Path,
+        cutoff: usize,
+        kept_steps: usize,
+    ) -> Result<HashSet<String>> {
+        fn note_blobs<'a>(
+            referenced: &mut HashSet<String>,
+            entries: impl IntoIterator<Item = &'a EntryKind>,
+        ) {
+            for kind in entries {
+                if let EntryKind::File { blob, .. } = kind {
+                    referenced.insert(blob.clone());
+                }
+            }
+        }
+        fn write_line(out: &mut impl Write, record: &TimelineRecord) -> Result<()> {
+            serde_json::to_writer(&mut *out, record)?;
+            out.write_all(b"\n")?;
+            Ok(())
+        }
+
+        let mut referenced = HashSet::new();
+        let mut written: BTreeSet<usize> = BTreeSet::new();
+        let mut last_written = None;
+        let mut out = std::io::BufWriter::new(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)
+                .with_context(|| format!("create {}", tmp.display()))?,
+        );
+        let mut reader = BufReader::new(
+            File::open(jsonl_path).with_context(|| format!("open {}", jsonl_path.display()))?,
+        );
+        let mut line = String::new();
+        let mut wrote_header = false;
+
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: TimelineRecord = serde_json::from_str(trimmed)
+                .with_context(|| format!("parse timeline record in {}", jsonl_path.display()))?;
+            let record = match rec {
+                TimelineRecord::Header {
+                    workdir,
+                    ignore_dirs,
+                    ..
+                } if !wrote_header => {
+                    wrote_header = true;
+                    TimelineRecord::Header {
+                        workdir,
+                        ignore_dirs,
+                        store_id: Some(self.store_id()),
+                    }
+                }
+                TimelineRecord::Snapshot {
+                    step,
+                    parent,
+                    label,
+                    ts_unix_ms,
+                    duration_ms,
+                    entries,
+                    diff,
+                } if step >= cutoff && self.timeline.get(step).is_some() => {
+                    note_blobs(&mut referenced, entries.values());
+                    TimelineRecord::Snapshot {
+                        step,
+                        parent: parent.filter(|&p| p >= cutoff),
+                        label,
+                        ts_unix_ms,
+                        duration_ms,
+                        entries,
+                        diff,
+                    }
+                }
+                TimelineRecord::Delta {
+                    step,
+                    parent,
+                    label,
+                    ts_unix_ms,
+                    duration_ms,
+                    upsert,
+                    remove,
+                    diff,
+                } if step >= cutoff && self.timeline.get(step).is_some() => {
+                    if parent >= cutoff {
+                        note_blobs(&mut referenced, upsert.values());
+                        TimelineRecord::Delta {
+                            step,
+                            parent,
+                            label,
+                            ts_unix_ms,
+                            duration_ms,
+                            upsert,
+                            remove,
+                            diff,
+                        }
+                    } else {
+                        // Its parent is pruned: fold the full ancestor chain into a root.
+                        let entries = materialize_step_from_jsonl(
+                            jsonl_path,
+                            &self.timeline.snapshots,
+                            step,
+                        )?;
+                        note_blobs(&mut referenced, entries.values());
+                        TimelineRecord::Snapshot {
+                            step,
+                            parent: None,
+                            label,
+                            ts_unix_ms,
+                            duration_ms,
+                            entries,
+                            diff,
+                        }
+                    }
+                }
+                _ => continue,
+            };
+            if let TimelineRecord::Snapshot { step, .. } | TimelineRecord::Delta { step, .. } =
+                &record
+            {
+                if !written.insert(*step) {
+                    bail!("duplicate record for snapshot step {step} in timeline");
+                }
+                last_written = Some(*step);
+            }
+            write_line(&mut out, &record)?;
+        }
+
+        if written.len() != kept_steps {
+            bail!(
+                "timeline on disk holds {} of {kept_steps} retained steps; refusing to compact",
+                written.len()
+            );
+        }
+        let current_step = self.timeline.current_step;
+        if last_written != Some(current_step) {
+            write_line(&mut out, &TimelineRecord::Head { current_step })?;
+        }
+        out.flush()?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(referenced)
+    }
+
+    /// Delete files under `blobs/` that no retained step references, then prune empty
+    /// directories bottom-up. Symlinks are never followed; failures are left for the next run.
+    fn remove_unreferenced_blobs(&self, referenced: &HashSet<String>) -> usize {
+        let root = self.store_dir.join("blobs");
+        if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+            return 0;
+        }
+        let mut removed = 0;
+        let walk = WalkDir::new(&root).follow_links(false).contents_first(true);
+        for entry in walk.into_iter().filter_map(|e| e.ok()) {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().is_dir() {
+                // Fails harmlessly while the directory still holds referenced blobs.
+                let _ = fs::remove_dir(path);
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&self.store_dir) else {
+                continue;
+            };
+            if referenced.contains(rel.to_string_lossy().as_ref()) {
+                continue;
+            }
+            // `remove_file` unlinks a symlink itself, never its target.
+            if fs::remove_file(path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 fn append_timeline_record(path: &Path, record: &TimelineRecord) -> Result<()> {
@@ -1045,6 +1431,7 @@ fn write_legacy_timeline_jsonl(
     let header = TimelineRecord::Header {
         workdir: legacy.workdir.clone(),
         ignore_dirs: legacy.ignore_dirs.clone(),
+        store_id: legacy.snapshots.first().map(|s| s.ts_unix_ms as u64),
     };
     serde_json::to_writer(&mut f, &header)?;
     f.write_all(b"\n")?;
@@ -1052,7 +1439,13 @@ fn write_legacy_timeline_jsonl(
     for snap in &legacy.snapshots {
         let record = match snap
             .parent
-            .and_then(|p| legacy.snapshots.get(p).map(|ps| (p, ps)))
+            .and_then(|p| {
+                legacy
+                    .snapshots
+                    .binary_search_by_key(&p, |s| s.step)
+                    .ok()
+                    .map(|i| (p, &legacy.snapshots[i]))
+            })
         {
             Some((parent, parent_snap)) => {
                 let mut upsert = BTreeMap::new();
@@ -1112,6 +1505,7 @@ fn write_legacy_timeline_jsonl(
 
 fn legacy_to_runtime(legacy: LegacyTimeline) -> (Timeline, BTreeMap<String, EntryKind>) {
     let mut current_entries = BTreeMap::new();
+    let store_id = legacy.snapshots.first().map_or(0, |s| s.ts_unix_ms as u64);
     let mut snapshots = Vec::with_capacity(legacy.snapshots.len());
     for snap in legacy.snapshots {
         if snap.step == legacy.current_step {
@@ -1131,6 +1525,7 @@ fn legacy_to_runtime(legacy: LegacyTimeline) -> (Timeline, BTreeMap<String, Entr
             workdir: legacy.workdir,
             ignore_dirs: legacy.ignore_dirs,
             current_step: legacy.current_step,
+            store_id,
             snapshots,
         },
         current_entries,
@@ -1147,6 +1542,7 @@ fn load_timeline_jsonl(path: &Path) -> Result<(Timeline, BTreeMap<String, EntryK
     let mut workdir = PathBuf::new();
     let mut ignore_dirs = Vec::new();
     let mut current_step = 0usize;
+    let mut header_store_id: Option<u64> = None;
     let mut snapshots: Vec<Snapshot> = Vec::new();
 
     // Fast path for linear timelines: apply deltas in-place without ever cloning the map.
@@ -1169,9 +1565,11 @@ fn load_timeline_jsonl(path: &Path) -> Result<(Timeline, BTreeMap<String, EntryK
             TimelineRecord::Header {
                 workdir: wd,
                 ignore_dirs: ig,
+                store_id,
             } => {
                 workdir = wd;
                 ignore_dirs = ig;
+                header_store_id = store_id;
             }
             TimelineRecord::Snapshot {
                 step,
@@ -1241,12 +1639,17 @@ fn load_timeline_jsonl(path: &Path) -> Result<(Timeline, BTreeMap<String, EntryK
         drop(active_entries);
         materialize_step_from_jsonl(path, &snapshots, current_step)?
     };
+    // Stores written before compaction existed carry no `store_id`; their first step is
+    // still the original baseline.
+    let store_id =
+        header_store_id.unwrap_or_else(|| snapshots.first().map_or(0, |s| s.ts_unix_ms as u64));
 
     Ok((
         Timeline {
             workdir,
             ignore_dirs,
             current_step,
+            store_id,
             snapshots,
         },
         current_entries,
@@ -1266,9 +1669,8 @@ fn materialize_step_from_jsonl(
         if !needed.insert(step) {
             bail!("cycle detected in snapshot timeline at step {step}");
         }
-        let snap = snapshots
-            .get(step)
-            .with_context(|| format!("unknown snapshot step {step}"))?;
+        let snap =
+            find_step(snapshots, step).with_context(|| format!("unknown snapshot step {step}"))?;
         cur = snap.parent;
     }
 
@@ -1775,5 +2177,205 @@ mod tests {
         assert_eq!(diffs.len(), 2);
         assert!(diffs.iter().any(|d| d.path == "b.txt" && d.status == "deleted"));
         assert!(diffs.iter().any(|d| d.path == "c.txt" && d.status == "added"));
+    }
+
+    /// Distinct lengths per version so change detection never depends on mtime granularity.
+    fn churn(i: usize) -> String {
+        format!("{}\n", "c".repeat(i + 1))
+    }
+
+    #[test]
+    fn compact_prunes_old_steps_and_unreferenced_blobs_while_keeping_shared_cow_blobs() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("keep.txt"), "never changes\n").unwrap();
+        fs::write(work.join("churn.txt"), churn(0)).unwrap();
+
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        for i in 1..=10 {
+            fs::write(work.join("churn.txt"), churn(i)).unwrap();
+            assert_eq!(eng.capture(format!("step {i}")).unwrap().step, i);
+        }
+        let store_id = eng.store_id();
+        assert_ne!(store_id, 0);
+
+        let report = eng.compact(3).unwrap();
+        assert_eq!(report.pruned_steps, 8);
+        assert_eq!(report.kept_steps, 3);
+        assert!(report.removed_blobs > 0);
+        assert_eq!(eng.store_id(), store_id);
+        let steps: Vec<usize> = eng.timeline().snapshots.iter().map(|s| s.step).collect();
+        assert_eq!(steps, [8, 9, 10]);
+        assert_eq!(eng.timeline().get(8).unwrap().parent, None);
+        assert_eq!(eng.timeline().get(9).unwrap().parent, Some(8));
+
+        // The shared baseline blob survives; blobs only pruned steps used are gone.
+        assert!(store.join("blobs/0/keep.txt").exists());
+        assert!(!store.join("blobs/0/churn.txt").exists());
+        assert!(!store.join("blobs/1").exists());
+        assert!(store.join("blobs/8/churn.txt").exists());
+        assert!(!store.join("timeline.jsonl.compact.tmp").exists());
+
+        // Compacting again within the window is a no-op.
+        assert_eq!(eng.compact(3).unwrap().pruned_steps, 0);
+
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(eng.timeline().snapshots.len(), 3);
+        assert_eq!(eng.timeline().current_step, 10);
+        assert_eq!(eng.store_id(), store_id);
+        fs::write(work.join("churn.txt"), churn(11)).unwrap();
+        assert_eq!(eng.capture("after compaction").unwrap().step, 11);
+
+        eng.rewind(8).unwrap();
+        assert_eq!(fs::read_to_string(work.join("keep.txt")).unwrap(), "never changes\n");
+        assert_eq!(fs::read_to_string(work.join("churn.txt")).unwrap(), churn(8));
+        eng.rewind(11).unwrap();
+        assert_eq!(fs::read_to_string(work.join("keep.txt")).unwrap(), "never changes\n");
+        assert_eq!(fs::read_to_string(work.join("churn.txt")).unwrap(), churn(11));
+
+        let summary = eng.change_summary(8, 10).unwrap();
+        assert_eq!(summary.modified, ["churn.txt"]);
+        assert!(summary.added.is_empty() && summary.deleted.is_empty());
+        let diffs = eng.diff(8, 11, false).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "churn.txt");
+
+        assert!(eng.entries_at(3).is_err());
+        assert!(eng.rewind(3).is_err());
+        assert!(eng.change_summary(3, 10).is_none());
+        assert_eq!(eng.timeline().current_step, 11);
+    }
+
+    #[test]
+    fn compact_preserves_current_step_and_branches_whose_fork_was_pruned() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), churn(0)).unwrap();
+
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        for i in 1..=5 {
+            fs::write(work.join("a.txt"), churn(i)).unwrap();
+            eng.capture(format!("main {i}")).unwrap();
+        }
+        // Fork at step 1: steps 6..=8 branch off it and keep sharing a.txt's step-1 blob.
+        eng.rewind(1).unwrap();
+        for i in 6..=8 {
+            fs::write(work.join("b.txt"), churn(i)).unwrap();
+            assert_eq!(eng.capture(format!("branch {i}")).unwrap().step, i);
+        }
+        assert_eq!(eng.timeline().get(6).unwrap().parent, Some(1));
+        // Park the head on step 3, older than the newest four steps.
+        eng.rewind(3).unwrap();
+
+        let report = eng.compact(4).unwrap();
+        assert_eq!(report.pruned_steps, 3, "cutoff is clamped to current_step 3");
+        assert_eq!(report.kept_steps, 6);
+        assert_eq!(eng.timeline().current_step, 3);
+        assert_eq!(eng.timeline().get(3).unwrap().parent, None);
+        assert_eq!(eng.timeline().get(6).unwrap().parent, None, "fork point was pruned");
+        assert_eq!(eng.timeline().get(7).unwrap().parent, Some(6));
+        assert!(store.join("blobs/1/a.txt").exists(), "branch still shares it");
+        assert!(!store.join("blobs/2/a.txt").exists());
+
+        drop(eng);
+        let mut eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(eng.timeline().current_step, 3);
+        let tip = eng.entries_at(8).unwrap().into_owned();
+        assert!(tip.contains_key("b.txt"));
+        assert!(eng.change_summary(3, 8).is_none(), "disjoint roots share no ancestor");
+        assert_eq!(eng.change_summary(6, 8).unwrap().modified, ["b.txt"]);
+
+        eng.rewind(8).unwrap();
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), churn(1));
+        assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), churn(8));
+        eng.rewind(5).unwrap();
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), churn(5));
+        assert!(!work.join("b.txt").exists());
+        eng.rewind(3).unwrap();
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), churn(3));
+
+        // Head-only compaction: keeping one step still keeps the (older) current step.
+        let report = eng.compact(1).unwrap();
+        assert_eq!(report.kept_steps, 6);
+        assert_eq!(report.pruned_steps, 0);
+        eng.rewind(8).unwrap();
+        let report = eng.compact(1).unwrap();
+        assert_eq!((report.pruned_steps, report.kept_steps), (5, 1));
+        let eng = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        assert_eq!(eng.timeline().current_step, 8);
+        assert_eq!(eng.current_entries().len(), 2);
+        assert!(store.join("blobs/1/a.txt").exists());
+        assert!(!store.join("blobs/3").exists());
+    }
+
+    #[test]
+    fn compact_if_needed_applies_hysteresis_and_respects_zero() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), churn(0)).unwrap();
+
+        let mut eng = SnapshotEngine::open_or_init(&work, tmp.path().join("off")).unwrap();
+        eng.set_max_steps(0);
+        for i in 1..=10 {
+            fs::write(work.join("f.txt"), churn(i)).unwrap();
+            eng.capture(format!("{i}")).unwrap();
+        }
+        assert!(eng.compact_if_needed().unwrap().is_none());
+        assert_eq!(eng.timeline().snapshots.len(), 11);
+
+        let mut eng = SnapshotEngine::open_or_init(&work, tmp.path().join("on")).unwrap();
+        eng.set_max_steps(4);
+        for i in 1..=3 {
+            fs::write(work.join("f.txt"), churn(i)).unwrap();
+            eng.capture(format!("{i}")).unwrap();
+        }
+        assert_eq!(eng.timeline().snapshots.len(), 4);
+        assert!(eng.compact_if_needed().unwrap().is_none(), "4 < 4 + 1");
+
+        // The fifth step crosses the threshold and capture compacts back to four.
+        fs::write(work.join("f.txt"), churn(4)).unwrap();
+        assert_eq!(eng.capture("4").unwrap().step, 4);
+        let steps: Vec<usize> = eng.timeline().snapshots.iter().map(|s| s.step).collect();
+        assert_eq!(steps, [1, 2, 3, 4]);
+        assert!(eng.compact_if_needed().unwrap().is_none());
+        fs::write(work.join("f.txt"), churn(5)).unwrap();
+        assert_eq!(eng.capture("5").unwrap().step, 5);
+        assert_eq!(eng.timeline().snapshots.len(), 4);
+    }
+
+    #[test]
+    fn compact_skips_while_another_engine_holds_shared_store_lock() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let mut eng1 = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        for i in 1..=6 {
+            fs::write(work.join("f.txt"), format!("v{i}\n")).unwrap();
+            eng1.capture(format!("{i}")).unwrap();
+        }
+        assert_eq!(eng1.timeline().snapshots.len(), 7);
+
+        // A second engine holding LOCK_SH blocks compaction without failing.
+        let eng2 = SnapshotEngine::open_or_init(&work, &store).unwrap();
+        let rep = eng1.compact(3).unwrap();
+        assert_eq!(rep.pruned_steps, 0);
+        assert_eq!(rep.removed_blobs, 0);
+        assert_eq!(eng1.timeline().snapshots.len(), 7);
+
+        // Once the other reader/writer drops, exclusive upgrade succeeds.
+        drop(eng2);
+        let rep = eng1.compact(3).unwrap();
+        assert_eq!(rep.pruned_steps, 4);
+        assert_eq!(rep.kept_steps, 3);
+        assert!(rep.removed_blobs >= 4);
+        assert_eq!(eng1.timeline().snapshots.len(), 3);
     }
 }

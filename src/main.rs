@@ -245,6 +245,16 @@ enum Commands {
     Verify,
 }
 
+/// Apply `[snapshots].max_steps` and trim a store that outgrew it while zoe was not running.
+/// Compaction is best-effort: a failure leaves the timeline intact and is retried later.
+fn apply_snapshot_retention(physics: &mut PhysicsRuntime, max_steps: usize) {
+    let snapshots = physics.snapshots_mut();
+    snapshots.set_max_steps(max_steps);
+    if max_steps > 0 {
+        let _ = snapshots.compact_if_needed();
+    }
+}
+
 fn resolve_paths(workdir: Option<PathBuf>, store: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
     let wd = match workdir {
         Some(p) => p,
@@ -434,7 +444,7 @@ async fn init_agent(
         )?,
     };
 
-    let physics = PhysicsRuntime::start_with_guard(
+    let mut physics = PhysicsRuntime::start_with_guard(
         workdir,
         store,
         !flags.no_sandbox,
@@ -443,6 +453,7 @@ async fn init_agent(
         default_config_path(),
     )
     .await?;
+    apply_snapshot_retention(&mut physics, file_cfg.snapshots.max_steps);
 
     let mut agent = Agent::new_from_resolved(workdir.to_path_buf(), &resolved, session, physics)?;
     agent.set_context_limits(
@@ -1079,9 +1090,8 @@ async fn main() -> Result<()> {
         }
         Commands::Run { no_sandbox, cmd } => {
             let (wd, st) = resolve_paths(cli.workdir, cli.store)?;
-            let guard_cfg = load_file_config(None)
-                .map(|c| c.guard)
-                .unwrap_or_default();
+            let file_cfg = load_file_config(None).unwrap_or_default();
+            let guard_cfg = &file_cfg.guard;
             let mut rt = PhysicsRuntime::start_with_guard(
                 &wd,
                 &st,
@@ -1091,6 +1101,7 @@ async fn main() -> Result<()> {
                 default_config_path(),
             )
             .await?;
+            apply_snapshot_retention(&mut rt, file_cfg.snapshots.max_steps);
             clean_up_on_fatal_signals();
             let out = rt.run_command(&cmd).await?;
             if !out.stdout.is_empty() {

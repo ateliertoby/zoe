@@ -210,6 +210,22 @@ impl Default for ProcsConfig {
     }
 }
 
+/// CoW snapshot retention (`[snapshots]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotsConfig {
+    /// Soft target number of timeline steps to retain (default 200, 0 = disabled / keep all
+    /// steps). Compaction triggers once the timeline exceeds `max_steps` by 25% (hysteresis)
+    /// and always keeps `current_step` and every step newer than it.
+    pub max_steps: usize,
+}
+
+impl Default for SnapshotsConfig {
+    fn default() -> Self {
+        Self { max_steps: 200 }
+    }
+}
+
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +240,7 @@ pub struct FileConfig {
     pub brief: BriefConfig,
     pub web: WebConfig,
     pub procs: ProcsConfig,
+    pub snapshots: SnapshotsConfig,
     pub models: BTreeMap<String, ModelProfile>,
 }
 
@@ -238,6 +255,7 @@ impl Default for FileConfig {
             brief: BriefConfig::default(),
             web: WebConfig::default(),
             procs: ProcsConfig::default(),
+            snapshots: SnapshotsConfig::default(),
             models: BTreeMap::new(),
         }
     }
@@ -1079,6 +1097,18 @@ mod tests {
         assert!(!cfg.procs.reap_orphans_on_start);
         assert_eq!(cfg.procs.idle_reap_mins, 5);
         assert_eq!(cfg.procs.keep_patterns, ["vite", "postgres"]);
+    }
+
+    #[test]
+    fn snapshots_config_defaults_and_parses() {
+        for toml_str in ["", "[snapshots]\n"] {
+            let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+            assert_eq!(cfg.snapshots.max_steps, 200);
+        }
+        let cfg: FileConfig = toml::from_str("[snapshots]\nmax_steps = 0\n").unwrap();
+        assert_eq!(cfg.snapshots.max_steps, 0, "0 disables compaction");
+        let cfg: FileConfig = toml::from_str("[snapshots]\nmax_steps = 1000\n").unwrap();
+        assert_eq!(cfg.snapshots.max_steps, 1000);
     }
 
     #[test]
