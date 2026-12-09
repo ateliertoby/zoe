@@ -558,24 +558,48 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
 /// Inline rewind bar shown in place of the prompt box (`None` outside the rewind mode).
 pub(super) fn build_rewind_bar(state: &AppState, width: usize) -> Option<Vec<Line<'static>>> {
     let r = state.rewind.as_ref()?;
-    let turn = r.turn();
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("─ rewind {}", "─".repeat(width.saturating_sub(9))),
+        Style::default().fg(Color::Yellow),
+    ))];
+    let mode = format!("[{}]", r.scope.label());
+
+    let Some(turn) = r.turn() else {
+        let active = r.active_count();
+        let ahead = r.view.chain.turns.len().saturating_sub(active);
+        let action = match (active > 0, ahead > 0) {
+            (true, true) => "current — ↑ to undo, ↓ to redo",
+            (true, false) => "current — press ↑ to pick a turn",
+            (false, true) => "current — press ↓ to step forward",
+            (false, false) => "current",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                mode,
+                Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(action, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        ]));
+        let hints = ["↑/↓:turn", "t:tree", "m:mode", "Esc:cancel"]
+            .map(|h| BarItem::new(vec![Span::styled(h, dim)], "  "));
+        lines.extend(pack_bar_rows(hints.into(), width, 2).0);
+        return Some(lines);
+    };
+
     let n = state.rewind_turn_number();
-    let action = match r.intent() {
+    let intent = r.intent()?;
+    let action = match intent {
         RewindIntent::Undo => format!("undo turn #{n}"),
         RewindIntent::StepForward => format!("step forward to #{n}"),
         RewindIntent::SwitchBranch => {
             format!("switch to branch {}/{}", turn.branch_index, turn.branch_count)
         }
     };
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut lines = vec![Line::from(Span::styled(
-        format!("─ rewind {}", "─".repeat(width.saturating_sub(9))),
-        Style::default().fg(Color::Yellow),
-    ))];
 
-    let mode = format!("[{}]", r.scope.label());
-    let mut detail = format!("  {}", r.files_label(r.target().1));
-    if turn.branch_count > 1 && r.intent() != RewindIntent::SwitchBranch {
+    let mut detail = format!("  {}", r.files_label(r.target().and_then(|(_, s)| s)));
+    if turn.branch_count > 1 && intent != RewindIntent::SwitchBranch {
         detail.push_str(&format!("  branch {}/{}", turn.branch_index, turn.branch_count));
     }
     let used = mode.width() + 1 + action.width() + detail.width();

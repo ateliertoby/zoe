@@ -134,8 +134,8 @@ struct SavedView {
 
 pub struct InlineRewind {
     pub view: RewindView,
-    /// Index into `view.chain.turns` (never empty).
-    pub selected: usize,
+    /// Index into `view.chain.turns`, or `None` when parked at the live prompt bar (current HEAD).
+    pub selected: Option<usize>,
     pub scope: RewindScope,
     pub pane: RewindPane,
     /// Prompt of the inactive sibling branch being previewed.
@@ -160,30 +160,35 @@ pub enum RewindAction {
 }
 
 impl InlineRewind {
-    pub fn turn(&self) -> &RewindTurn {
-        &self.view.chain.turns[self.selected]
+    /// Number of active (non-ahead) turns before the current HEAD boundary.
+    pub fn active_count(&self) -> usize {
+        self.view.chain.turns.iter().take_while(|t| !t.is_ahead).count()
     }
 
-    pub fn intent(&self) -> RewindIntent {
-        let turn = self.turn();
-        if !turn.is_ahead {
+    pub fn turn(&self) -> Option<&RewindTurn> {
+        self.selected.and_then(|i| self.view.chain.turns.get(i))
+    }
+
+    pub fn intent(&self) -> Option<RewindIntent> {
+        let turn = self.turn()?;
+        Some(if !turn.is_ahead {
             RewindIntent::Undo
         } else if self.previewed_fork == Some(turn.user_node_id) {
             RewindIntent::SwitchBranch
         } else {
             RewindIntent::StepForward
-        }
+        })
     }
 
-    /// `(head, disk step)` Enter would check out.
-    pub fn target(&self) -> (u64, Option<usize>) {
-        let turn = self.turn();
-        let landing = match self.intent() {
-            RewindIntent::Undo => return (turn.parent_node_id, turn.pre_snapshot_step),
+    /// `(head, disk step)` Enter would check out, or `None` when parked at current HEAD.
+    pub fn target(&self) -> Option<(u64, Option<usize>)> {
+        let turn = self.turn()?;
+        let landing = match self.intent()? {
+            RewindIntent::Undo => return Some((turn.parent_node_id, turn.pre_snapshot_step)),
             RewindIntent::StepForward => turn,
             RewindIntent::SwitchBranch => self.view.chain.turns.last().unwrap_or(turn),
         };
-        (landing.turn_end_node_id, landing.post_snapshot_step)
+        Some((landing.turn_end_node_id, landing.post_snapshot_step))
     }
 
     /// Effect on the disk of restoring `step`, e.g. `files: +0 ~2 -0`.
@@ -225,8 +230,6 @@ impl AppState {
             self.set_status_notice("nothing to rewind yet");
             return;
         }
-        // The latest active turn, or the first undone one when everything was undone.
-        let selected = turns.iter().rposition(|t| !t.is_ahead).unwrap_or(0);
         // The live view lacks turns ahead of the head (and prompts it never displayed).
         let needs_preview = turns.iter().any(|t| t.is_ahead || !self.knows_node(t.user_node_id));
         let saved = SavedView {
@@ -244,15 +247,15 @@ impl AppState {
         if needs_preview {
             self.replace_timeline(&view.preview);
         }
+        // Start parked at the live prompt bar (current HEAD); the first ↑ selects the latest turn.
         self.rewind = Some(InlineRewind {
             view,
-            selected,
+            selected: None,
             scope: RewindScope::Both,
             pane: RewindPane::None,
             previewed_fork: None,
             saved,
         });
-        self.focus_rewind_turn();
     }
 
     /// Show a sibling branch, selecting its prompt `select`.
@@ -266,7 +269,7 @@ impl AppState {
         self.replace_timeline(&view.preview);
         if let Some(r) = &mut self.rewind {
             r.previewed_fork = view.chain.turns[selected].is_ahead.then_some(select);
-            r.selected = selected;
+            r.selected = Some(selected);
             r.view = view;
         }
         self.focus_rewind_turn();
@@ -340,12 +343,12 @@ impl AppState {
 
     /// Block highlighted by the rewind mode.
     pub fn rewind_block(&self) -> Option<usize> {
-        self.block_of_node(self.rewind.as_ref()?.turn().user_node_id)
+        self.block_of_node(self.rewind.as_ref()?.turn()?.user_node_id)
     }
 
     /// Scroll the selected turn to the top of the viewport, loading older history as needed.
     fn focus_rewind_turn(&mut self) {
-        let Some(id) = self.rewind.as_ref().map(|r| r.turn().user_node_id) else {
+        let Some(id) = self.rewind.as_ref().and_then(|r| r.turn()).map(|t| t.user_node_id) else {
             return;
         };
         while self.block_of_node(id).is_none() && !self.deferred_timeline.is_empty() {
@@ -365,7 +368,7 @@ impl AppState {
                 let users = shown.iter().filter(|b| matches!(b, Block::User { .. })).count();
                 self.turn_offset() + users
             }
-            None => self.rewind.as_ref().map_or(0, |r| r.selected + 1),
+            None => self.rewind.as_ref().and_then(|r| r.selected).map_or(0, |s| s + 1),
         }
     }
 
@@ -387,11 +390,34 @@ impl AppState {
     }
 
     fn move_rewind_turn(&mut self, delta: isize) {
-        if let Some(r) = &mut self.rewind {
-            r.selected =
-                r.selected.saturating_add_signed(delta).min(r.view.chain.turns.len() - 1);
+        let Some(r) = &mut self.rewind else { return };
+        let len = r.view.chain.turns.len();
+        let active = r.active_count();
+        let on_live_chain = r.previewed_fork.is_none();
+        let next = match (r.selected, delta.signum()) {
+            (None, -1) => active.checked_sub(1),
+            (None, 1) => (active < len).then_some(active),
+            (Some(i), -1) if on_live_chain && i == active => None,
+            (Some(i), -1) => Some(i.saturating_sub(1)),
+            (Some(i), 1) if on_live_chain && i + 1 == active => None,
+            (Some(i), 1) => Some((i + 1).min(len - 1)),
+            (cur, _) => cur,
+        };
+        if next == r.selected {
+            return;
         }
-        self.focus_rewind_turn();
+        r.selected = next;
+        if next.is_some() {
+            self.focus_rewind_turn();
+        } else {
+            let (mode, top) = {
+                let r = self.rewind.as_ref().unwrap();
+                (r.saved.scroll_mode, r.saved.scroll_top)
+            };
+            self.scroll_mode = mode;
+            self.scroll_top = top;
+            self.scroll_pin = None;
+        }
     }
 
     /// Leave the rewind mode and hand `req` to the worker, unless it would do nothing.
@@ -468,8 +494,8 @@ impl AppState {
             KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::PageDown => self.scroll_by(10),
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
+                let Some(t) = r.turn() else { return None };
                 let back = matches!(code, KeyCode::Left | KeyCode::Char('h'));
-                let t = r.turn();
                 let edge = if back { 1 } else { t.branch_count };
                 if t.branch_index != edge {
                     return Some(RewindAction::PreviewBranch {
@@ -480,12 +506,21 @@ impl AppState {
             }
             KeyCode::Char('m') => r.scope = r.scope.next(),
             KeyCode::Char('t') => {
-                let at = r.turn().user_node_id;
-                let row = r.view.tree.iter().position(|t| t.user_node_id == at).unwrap_or(0);
+                let at = r
+                    .turn()
+                    .or_else(|| r.active_count().checked_sub(1).and_then(|i| r.view.chain.turns.get(i)))
+                    .map(|t| t.user_node_id);
+                let row = at
+                    .and_then(|id| r.view.tree.iter().position(|t| t.user_node_id == id))
+                    .unwrap_or(0);
                 r.pane = RewindPane::Tree(row);
             }
             KeyCode::Char('d') => {
-                let Some(step) = r.target().1 else {
+                let Some((_, step)) = r.target() else {
+                    self.set_status_notice("press ↑/↓ to pick a turn first");
+                    return None;
+                };
+                let Some(step) = step else {
                     self.set_status_notice("no disk snapshot recorded for this turn");
                     return None;
                 };
@@ -498,16 +533,20 @@ impl AppState {
                 return Some(RewindAction::LoadDiff { from: current_step, to: step, bytes: false });
             }
             KeyCode::Enter => {
-                let (head_id, step) = r.target();
-                let t = r.turn();
-                let label = match r.intent() {
+                let Some((head_id, step)) = r.target() else {
+                    self.exit_rewind();
+                    return None;
+                };
+                let Some(t) = r.turn() else { return None };
+                let Some(intent) = r.intent() else { return None };
+                let label = match intent {
                     RewindIntent::Undo => format!("restored to before turn #{number}"),
                     RewindIntent::StepForward => format!("stepped forward to turn #{number}"),
                     RewindIntent::SwitchBranch => {
                         format!("switched to branch {}/{}", t.branch_index, t.branch_count)
                     }
                 };
-                let prefill = r.intent() == RewindIntent::Undo && r.scope != RewindScope::DiskOnly;
+                let prefill = intent == RewindIntent::Undo && r.scope != RewindScope::DiskOnly;
                 let restored_prompt = prefill.then(|| t.prompt_text.clone());
                 let req = CheckoutRequest { restored_prompt, ..r.request(head_id, step, label) };
                 return self.confirm_rewind(req);
@@ -592,11 +631,21 @@ mod tests {
         let mut s = forked();
         let mut st = app(&s);
         st.enter_rewind(view(&s, s.head_id()));
-        assert_eq!(st.rewind.as_ref().unwrap().selected, 1, "latest active turn");
+        assert_eq!(st.rewind.as_ref().unwrap().selected, None, "starts parked at current prompt bar");
+        let rows = draw(&mut st, 100, 24);
+        assert!(rows.iter().any(|r| r.contains("[both] current — press ↑ to pick a turn")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.starts_with("▶ ─")), "no turn highlighted yet: {rows:#?}");
+
+        // First Up selects the latest active turn; Down returns to current.
+        press(&mut st, KeyCode::Up);
+        assert_eq!(st.rewind.as_ref().unwrap().selected, Some(1), "latest active turn");
         let rows = draw(&mut st, 100, 24);
         assert!(rows.iter().any(|r| r.contains("[both] undo turn #2  files: +1 ~0 -0")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.starts_with("▶ ─") && r.contains("turn 2")), "{rows:#?}");
 
+        press(&mut st, KeyCode::Down);
+        assert_eq!(st.rewind.as_ref().unwrap().selected, None, "back to current");
+        press(&mut st, KeyCode::Up);
         press(&mut st, KeyCode::Up);
         press(&mut st, KeyCode::Up);
         let req = checkout(&mut st);
@@ -656,19 +705,24 @@ mod tests {
         let mut st = app(&s);
         st.enter_rewind(view(&s, 2));
         assert_eq!(prompts(&st), ["q1", "q2", "q3"], "ahead turns are shown");
+        assert_eq!(st.rewind.as_ref().unwrap().selected, None);
         press(&mut st, KeyCode::Down);
-        assert_eq!(st.rewind.as_ref().unwrap().intent(), RewindIntent::StepForward);
+        assert_eq!(st.rewind.as_ref().unwrap().intent(), Some(RewindIntent::StepForward));
         let req = checkout(&mut st);
         assert_eq!((req.head_id, req.step), (4, Some(2)));
         assert_eq!(req.restored_prompt, None);
         assert_eq!(prompts(&st), ["q1"], "live view until the worker confirms");
 
-        // Everything undone: the only way is forward.
+        // Everything undone: starts at current; Up is a no-op, Down steps forward.
         s.checkout(0, None).unwrap();
         let mut st = app(&s);
         st.enter_rewind(view(&s, 0));
+        assert_eq!(st.rewind.as_ref().unwrap().selected, None);
+        press(&mut st, KeyCode::Up);
+        assert_eq!(st.rewind.as_ref().unwrap().selected, None);
+        press(&mut st, KeyCode::Down);
         let r = st.rewind.as_ref().unwrap();
-        assert_eq!((r.selected, r.target()), (0, (2, Some(1))));
+        assert_eq!((r.selected, r.target()), (Some(0), Some((2, Some(1)))));
     }
 
     #[test]
@@ -679,6 +733,9 @@ mod tests {
         st.scroll_top = 3;
         st.push_notice("ui only", false);
         st.enter_rewind(view(&s, s.head_id()));
+        // Still parked at current: scroll is preserved until the user moves up.
+        assert_eq!((st.scroll_mode, st.scroll_top), (ScrollMode::Manual, 3));
+        press(&mut st, KeyCode::Up);
         assert!(press(&mut st, KeyCode::Right).is_none(), "already the last branch");
         let Some(RewindAction::PreviewBranch { user_node_id: 7, delta: -1 }) =
             press(&mut st, KeyCode::Left)
@@ -688,13 +745,13 @@ mod tests {
         st.preview_branch(view(&s, 3), 3);
         assert_eq!(prompts(&st), ["q1", "q2", "q3"]);
         let r = st.rewind.as_ref().unwrap();
-        assert_eq!((r.intent(), r.target()), (RewindIntent::SwitchBranch, (6, Some(3))));
+        assert_eq!((r.intent(), r.target()), (Some(RewindIntent::SwitchBranch), Some((6, Some(3)))));
         // A specific later turn of that branch, or undoing a shared one.
         press(&mut st, KeyCode::Down);
-        assert_eq!(st.rewind.as_ref().unwrap().intent(), RewindIntent::StepForward);
+        assert_eq!(st.rewind.as_ref().unwrap().intent(), Some(RewindIntent::StepForward));
         press(&mut st, KeyCode::Up);
         press(&mut st, KeyCode::Up);
-        assert_eq!(st.rewind.as_ref().unwrap().target(), (0, Some(0)));
+        assert_eq!(st.rewind.as_ref().unwrap().target(), Some((0, Some(0))));
 
         // Notices that arrive meanwhile belong to the live conversation.
         st.push_notice("late", false);
@@ -715,6 +772,12 @@ mod tests {
         let s = forked();
         let mut st = app(&s);
         st.enter_rewind(view(&s, s.head_id()));
+        // Enter while parked at current exits cleanly with no checkout.
+        assert!(press(&mut st, KeyCode::Enter).is_none());
+        assert!(st.rewind.is_none() && !st.streaming);
+
+        st.enter_rewind(view(&s, s.head_id()));
+        press(&mut st, KeyCode::Up);
         press(&mut st, KeyCode::Char('m'));
         let req = checkout(&mut st);
         assert_eq!(req.scope, RewindScope::ConversationOnly);
@@ -722,6 +785,7 @@ mod tests {
 
         st.streaming = false;
         st.enter_rewind(view(&s, s.head_id()));
+        press(&mut st, KeyCode::Up);
         press(&mut st, KeyCode::Char('m'));
         press(&mut st, KeyCode::Char('m'));
         let req = checkout(&mut st);
@@ -729,6 +793,7 @@ mod tests {
 
         st.streaming = false;
         st.enter_rewind(view(&s, s.head_id()));
+        press(&mut st, KeyCode::Up);
         assert!(matches!(
             press(&mut st, KeyCode::Char('d')),
             Some(RewindAction::LoadDiff { from: 2, to: 1, bytes: false })
@@ -769,6 +834,7 @@ mod tests {
         legacy.push(Message::user_text("q")).unwrap();
         let mut st = app(&legacy);
         st.enter_rewind(view(&legacy, 1));
+        press(&mut st, KeyCode::Up);
         assert!(press(&mut st, KeyCode::Char('d')).is_none());
         press(&mut st, KeyCode::Char('m'));
         press(&mut st, KeyCode::Char('m'));
@@ -785,7 +851,7 @@ mod tests {
         let mut st = app(&s);
         let before = st.blocks.len();
         st.enter_rewind(view(&s, s.head_id()));
-        for _ in 0..99 {
+        for _ in 0..100 {
             press(&mut st, KeyCode::Up);
         }
         assert_eq!(st.rewind_turn_number(), 1);
