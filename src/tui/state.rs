@@ -324,6 +324,13 @@ where
 pub const INITIAL_HYDRATE_ENTRIES: usize = 120;
 /// Number of timeline entries hydrated per `Load earlier history` click.
 pub const LOAD_EARLIER_BATCH: usize = 120;
+/// Minimum subprocess age before it counts as background work for the tab title, `OSC 9;4`
+/// progress and completion dot, so brief probes never flicker an idle tab.
+pub const TAB_BG_MIN_SECS: u64 = 3;
+
+fn is_tab_background_work(procs: &[SubprocessInfo]) -> bool {
+    procs.iter().any(|p| p.etime_secs >= TAB_BG_MIN_SECS)
+}
 
 /// Move a timeline split point back so a tool-result message is never separated from the
 /// assistant message whose tool call it answers.
@@ -1431,16 +1438,24 @@ impl AppState {
         self.unseen_error = false;
     }
 
+    /// Whether any subprocess has run long enough ([`TAB_BG_MIN_SECS`]) to show in the tab.
+    pub fn has_tab_background_work(&self) -> bool {
+        is_tab_background_work(&self.subprocesses)
+    }
+
     /// Replace the polled subprocess list; returns whether anything visible changed. The last
-    /// background process exiting while idle and unfocused lights the `● ` completion dot.
+    /// background process older than [`TAB_BG_MIN_SECS`] exiting while idle and unfocused lights
+    /// the `● ` completion dot.
     pub fn set_subprocesses(&mut self, procs: Vec<SubprocessInfo>) -> bool {
         if procs == self.subprocesses {
             return false;
         }
-        if !self.subprocesses.is_empty() && procs.is_empty() && !self.streaming && !self.tab_focused {
+        let was_bg = self.has_tab_background_work();
+        let now_bg = is_tab_background_work(&procs);
+        if was_bg && !now_bg && !self.streaming && !self.tab_focused {
             self.unseen_completion = true;
         }
-        if procs.is_empty() && !self.streaming {
+        if !now_bg && !self.streaming {
             self.title_spinner = 0;
         }
         self.subprocesses = procs;
@@ -1600,7 +1615,7 @@ impl AppState {
     pub fn osc_progress(&self) -> OscProgressState {
         if self.streaming {
             OscProgressState::Busy
-        } else if !self.subprocesses.is_empty() {
+        } else if self.has_tab_background_work() {
             OscProgressState::Background
         } else if self.unseen_error {
             OscProgressState::Error
@@ -1648,7 +1663,7 @@ impl AppState {
 
     /// Advance the tab-title spinner by one frame while streaming or background-busy.
     pub fn tick_title_spinner(&mut self) {
-        if self.streaming || !self.subprocesses.is_empty() {
+        if self.streaming || self.has_tab_background_work() {
             self.title_spinner = self.title_spinner.wrapping_add(1);
         }
     }
@@ -1679,7 +1694,7 @@ impl AppState {
         if self.streaming {
             let frame = SPINNER[self.title_spinner % SPINNER.len()];
             format!("{frame} {base}")
-        } else if !self.subprocesses.is_empty() {
+        } else if self.has_tab_background_work() {
             let frame = BACKGROUND[(self.title_spinner / 2) % BACKGROUND.len()];
             format!("{frame} {base}")
         } else if self.unseen_error {
@@ -3982,9 +3997,32 @@ mod tests {
             pid,
             ppid: 1,
             elapsed: "5s".into(),
+            etime_secs: 5,
             label: label.into(),
             command: label.into(),
             log_path: None,
+        }
+    }
+
+    #[test]
+    fn tab_background_indicators_ignore_brief_subprocesses() {
+        for (etime_secs, shown) in [(0, false), (TAB_BG_MIN_SECS - 1, false), (TAB_BG_MIN_SECS, true)] {
+            let mut s = AppState::new("m".into(), "s".into(), "/tmp/demo".into(), 0, true, &[]);
+            s.tab_focused = false;
+            assert!(s.set_subprocesses(vec![SubprocessInfo { etime_secs, ..proc(7, "probe") }]));
+            assert_eq!(s.subprocesses.len(), 1, "/ps and the footer pill see every process");
+            assert_eq!(s.has_tab_background_work(), shown, "{etime_secs}s");
+
+            let title = if shown { "◐ demo · zoe" } else { "demo · zoe" };
+            assert_eq!(s.terminal_title(), title, "{etime_secs}s");
+            let progress = if shown { OscProgressState::Background } else { OscProgressState::Clear };
+            assert_eq!(s.osc_progress(), progress, "{etime_secs}s");
+            s.tick_title_spinner();
+            assert_eq!(s.title_spinner, usize::from(shown), "{etime_secs}s");
+
+            assert!(s.set_subprocesses(Vec::new()));
+            assert_eq!(s.unseen_completion, shown, "{etime_secs}s");
+            assert_eq!(s.title_spinner, 0, "{etime_secs}s");
         }
     }
 

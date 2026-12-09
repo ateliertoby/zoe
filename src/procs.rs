@@ -28,6 +28,8 @@ pub struct SubprocessInfo {
     pub ppid: u32,
     /// Compact elapsed time (`18s`, `1m12s`, `1h05m`, `1d02h`).
     pub elapsed: String,
+    /// Elapsed wall-clock seconds behind [`Self::elapsed`].
+    pub etime_secs: u64,
     /// Concise human-readable summary (`zoe delegate (opus) → claude`, `cargo build --release`).
     pub label: String,
     /// Full command line as reported by `ps`.
@@ -306,6 +308,7 @@ fn fold_rows(
                 pid: row.pid,
                 ppid: row.ppid,
                 elapsed: format_elapsed(row.etime_secs),
+                etime_secs: row.etime_secs,
                 label: truncate_chars(&label, LABEL_MAX_CHARS),
                 command: row.command.clone(),
                 log_path: None,

@@ -2236,7 +2236,7 @@ pub async fn run_tui(
                     dirty |= apply_proc_scan(&mut state, scan);
                 }
             }
-            _ = title_spinner.tick(), if state.streaming || !state.subprocesses.is_empty() => {
+            _ = title_spinner.tick(), if state.streaming || state.has_tab_background_work() => {
                 // Background procs only animate the OSC tab title; streaming also animates the
                 // inline spinner on the input top rule, which needs a redraw.
                 state.tick_title_spinner();
