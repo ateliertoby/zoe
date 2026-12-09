@@ -1040,6 +1040,8 @@ pub struct AppState {
     pub subprocesses: Vec<SubprocessInfo>,
     /// Status-bar subprocess pill from the most recent draw: `(screen_row, col_start, col_end)`.
     pub procs_pill_span: Option<(usize, u16, u16)>,
+    /// Input-rule `↓ N more lines` badge from the most recent draw: `(screen_row, col_start, col_end)`.
+    pub jump_bottom_span: Option<(usize, u16, u16)>,
     /// Ask the event loop to re-scan subprocesses now (e.g. `/ps` opened, kill requested).
     pub procs_rescan: bool,
     /// `/ps` tab pills from the most recent draw: `(x, y, width, height, pid)`.
@@ -1163,6 +1165,7 @@ impl AppState {
             unseen_error: false,
             subprocesses: Vec::new(),
             procs_pill_span: None,
+            jump_bottom_span: None,
             procs_rescan: false,
             procs_tab_rects: Vec::new(),
             procs_popup_rect: None,
@@ -2481,7 +2484,8 @@ impl AppState {
         for row in start_row..=end_row {
             let line = self.visible_row_texts.get(row).map(String::as_str).unwrap_or("");
             let meta = self.visible_row_meta.get(row);
-            if meta.is_some_and(|m| m.skip_copy) {
+            // Multi-row drags skip decorative rules; a single-row drag along one is deliberate.
+            if start_row != end_row && meta.is_some_and(|m| m.skip_copy) {
                 continue;
             }
             let gutter = meta.map_or(0, |m| m.gutter_cols);

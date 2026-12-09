@@ -2960,8 +2960,14 @@ fn handle_term_event(
                         .map(|&(_, b)| b)
                         .filter(|_| state.selection_head == state.selection_anchor)
                         .and_then(|b| b.hit(anchor_col).map(|delta| (b, delta)));
+                    let clicked_jump_bottom = state.selection_head == state.selection_anchor
+                        && state.jump_bottom_span.is_some_and(|(r, c0, c1)| {
+                            r == anchor_row && (c0..=c1).contains(&anchor_col)
+                        });
                     if clicked_pill {
                         open_procs_modal(state);
+                    } else if clicked_jump_bottom {
+                        state.jump_bottom();
                     } else if let Some((badge, delta)) = clicked_branch {
                         click_branch(state, badge, delta, cmd_tx);
                     } else if let Some(selected) = state.extract_selected_text() {

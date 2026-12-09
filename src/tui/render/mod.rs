@@ -87,6 +87,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.visible_row_blocks.resize(screen_h, None);
     state.visible_seam = None;
     state.visible_badges.clear();
+    state.procs_pill_span = None;
+    state.jump_bottom_span = None;
     state.last_input_top_row = chunks[2].y as usize;
 
     draw_bar(frame, chunks[0], state, header_rows);
@@ -1096,8 +1098,13 @@ mod tests {
         let row = rule(&mut st, 60);
         let below = st.lines_below_viewport();
         assert!(below > 1);
-        assert!(row.ends_with(&format!("─ ↓ {below} more lines · PgDn ──")), "{row:?}");
+        assert!(row.ends_with(&format!("─ ↓ {below} more lines · click ──")), "{row:?}");
         assert!(!st.visible_row_texts[23].contains('↓'), "{:?}", st.visible_row_texts[23]);
+        // Browse mode advertises the `G` key instead.
+        st.focus = FocusMode::Browse;
+        let row = rule(&mut st, 60);
+        assert!(row.ends_with(&format!("─ ↓ {below} more lines · G ──")), "{row:?}");
+        st.focus = FocusMode::Input;
         // Narrow: degrades to the bare count.
         let row = rule(&mut st, 16);
         let below = st.lines_below_viewport();
@@ -1117,6 +1124,58 @@ mod tests {
         st.streaming = false;
         st.scroll_mode = crate::tui::state::ScrollMode::Bottom;
         assert_eq!(rule(&mut st, 60), "─".repeat(60));
+    }
+
+    #[test]
+    fn input_rule_badge_copies_on_single_row_drag_only() {
+        let mut st = scrolled_up_state();
+        draw_once(&mut st, 60, 24);
+        let rule = st.last_input_top_row;
+        let below = st.lines_below_viewport();
+        let badge = format!("↓ {below} more lines · click");
+        assert!(st.visible_row_meta[rule].skip_copy);
+        let text = &st.visible_row_texts[rule];
+        let c0 = text[..text.find('↓').unwrap()].width() as u16;
+        let c1 = c0 + badge.width() as u16 - 1;
+
+        // Single-row drag along the rule copies the selected badge text.
+        st.selection_anchor = Some((rule, c0));
+        st.selection_head = Some((rule, c1));
+        assert_eq!(st.extract_selected_text().as_deref(), Some(badge.as_str()));
+
+        // A multi-row drag crossing the rule still skips it.
+        st.selection_anchor = Some((rule - 1, 0));
+        st.selection_head = Some((rule + 1, 59));
+        let got = st.extract_selected_text().unwrap_or_default();
+        assert!(!got.contains('↓') && !got.contains('─'), "{got:?}");
+    }
+
+    #[test]
+    fn clicking_input_rule_badge_jumps_to_bottom() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut st = scrolled_up_state();
+        draw_once(&mut st, 60, 24);
+        assert!(st.lines_below_viewport() > 0);
+        let (row, c0, c1) = st.jump_bottom_span.expect("jump span");
+        assert_eq!(row, st.last_input_top_row);
+        let text = &st.visible_row_texts[row];
+        assert_eq!(c0 as usize, text[..text.find('↓').unwrap()].width() - 1);
+        let below = st.lines_below_viewport();
+        assert_eq!(c1 - c0 + 1, format!(" ↓ {below} more lines · click ").width() as u16);
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let col = (c0 + c1) / 2;
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            let ev = MouseEvent { kind, column: col, row: row as u16, modifiers: KeyModifiers::NONE };
+            crate::tui::handle_term_event(&mut st, Event::Mouse(ev), &cmd_tx, &cancel_tx, &mut false);
+        }
+        assert_eq!(st.scroll_mode, crate::tui::state::ScrollMode::Bottom);
+
+        // At the bottom the badge (and its click target) disappears.
+        draw_once(&mut st, 60, 24);
+        assert_eq!(st.lines_below_viewport(), 0);
+        assert!(st.jump_bottom_span.is_none());
     }
 
     #[test]

@@ -451,14 +451,24 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
     } else if below > 0 {
         let yellow = Style::default().fg(Color::Yellow);
         let s = if below == 1 { "" } else { "s" };
-        let full = format!(" ↓ {below} more line{s} · PgDn ");
+        // Clickable jump-to-bottom badge; Browse mode also advertises the `G` key.
+        let hint = if focused { "click" } else { "G" };
+        let full = format!(" ↓ {below} more line{s} · {hint} ");
         let short = format!(" ↓ {below} ");
+        let mut badge_w = 0usize;
         if full_w >= full.width() + 4 {
             right_w = full.width() + 2;
+            badge_w = full.width();
             right_spans = vec![Span::styled(full, yellow), Span::styled("──", rule_style)];
         } else if full_w >= short.width() + 2 {
             right_w = short.width();
+            badge_w = short.width();
             right_spans = vec![Span::styled(short, yellow)];
+        }
+        if badge_w > 0 {
+            let c0 = area.x as usize + full_w - right_w;
+            state.jump_bottom_span =
+                Some((area.y as usize, c0 as u16, (c0 + badge_w.saturating_sub(1)) as u16));
         }
     }
 
@@ -489,6 +499,10 @@ pub(super) fn draw_input(frame: &mut Frame, area: Rect, state: &mut AppState, la
         rule_style,
     ));
     rule_spans.extend(right_spans);
+    // Plain rule text lets a single-row drag copy badge text (multi-row drags still skip it).
+    if let Some(slot) = state.visible_row_texts.get_mut(area.y as usize) {
+        *slot = rule_spans.iter().map(|s| s.content.as_ref()).collect();
+    }
     if let Some(meta) = state.visible_row_meta.get_mut(area.y as usize) {
         meta.skip_copy = true;
         if !state.input.is_empty() {
