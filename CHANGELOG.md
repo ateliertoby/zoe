@@ -2,6 +2,34 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.7.0] - 2026-12-09
+
+### Added
+- **Inline conversation tree `/rewind` & branch switching**:
+  - `Ctrl+R` or `/rewind` enters inline prompt selection directly in the conversation (no full-screen modal): `↑`/`↓` step across prompts, `←`/`→` (or clicking `◀ i/n ▶` on a turn rule) switch sibling branches live, `d` previews the file diff, `t` opens the branch tree, `m` cycles scope (`both`/`chat`/`disk`), and `Enter` rewinds while prefilling the original prompt into the input box.
+- **Operator shell escape (`! <cmd>`) & `[run]` code-block prefill**:
+  - Run host shell commands directly from the prompt box via `! <cmd>` without interrupting or polluting the model's turn: jobs appear as clickable inline rows with a non-blocking overlay panel, live log tailing in `/ps`, and persistent operator shell notices across `/reload` and `--resume`.
+  - Fenced shell code blocks render a one-click `[run]` button that prefills `! <cmd>` into the input box for review before pressing `Enter`.
+- **In-place wide code-block panning & `Shift+Tab` Browse mode**:
+  - Wide code blocks smart-wrap by default and expose inside-out header buttons (`[wide]` / `[wrap]`, `[copy]`, `[run]`). Clicking `[wide]` unwraps the block in place and focuses it so `←`/`→` (`h`/`l`/`0`/`$`) pan immediately alongside two-finger horizontal trackpad swipes.
+  - Dedicated `Shift+Tab` toggles Browse mode cleanly (even while streaming); `Esc` is now strictly single-purpose (cancel turn while streaming, or exit Browse / menus / overlays).
+- **3-layer OS process hygiene & opt-in 24/7 idle reaper (`[procs]`)**:
+  - Isolates `Bash`, `ACP`, and `Claude` subprocesses in their own process groups (`process_group(0)`), escalates `/ps` `k` and normal/signal exits across the full descendant subtree (`SIGTERM` → grace → `SIGKILL`), and wraps exit cleanup in an RAII guard.
+  - Tracks leased process groups in `flock`-locked files under sandbox-protected `~/.config/zoe/leases` (pinned with leader `lstart`, OS `boot_time`, and trusted absolute `/bin/ps`) so orphans from crashed or `SIGKILL`ed sessions are reaped on the next launch without violating Red Line 1.
+  - Adds `[procs]` configuration (`reap_orphans_on_start = true`, `idle_reap_mins = 0`, `keep_patterns = []`) and a reusable `IdleReaper` in `src/procs.rs` that terminates long-idle subtrees only after continuous zero subtree CPU activity and no `ESTABLISHED` TCP connections (via trusted absolute `lsof`), surfacing every reap as an explicit TUI notice.
+- **LaTeX math rendering in Markdown**: Zero-dependency styled Unicode rendering for inline and display LaTeX math with one-click `[copy]` of the raw LaTeX source.
+- **Persistent remote ACP session resume across `/reload`**: Preserves and resumes remote ACP sessions seamlessly across in-place reloads.
+- **Scratch workspace on bare launch & `/cd` session migration**: Launching `zoe` outside a project automatically creates an isolated scratch workspace; `/cd` moves the active session cleanly.
+- **CJK & English word-aware wrapping**: Greedy word-aware wrapping across mixed CJK and English text.
+
+### Changed
+- **Bottom-anchored TUI chrome**: Enclosed input box directly beneath the conversation, embedded the animated streaming spinner in the input top rule, locked the footer to a single row below the input box (left-static, right-dynamic), and wrapped the header up to two rows on narrow terminals.
+
+### Fixed
+- **Case-tolerant shortcuts**: `Ctrl`/`Alt` chords and modal keys ignore CapsLock and accidental Shift case.
+- **3-second tab background debounce**: Brief (`< 3s`) background probes no longer flicker the tab-title `◐` spinner, `OSC 9;4` background progress, or unfocused `●` completion dot, while `/ps` and the footer pill remain immediate.
+- **ACP harness guidance**: Instructs ACP agents not to write artifacts under `~/.gemini/` and reminds all models to fence operator-runnable commands in ```` ```bash ```` blocks for `[copy]`/`[run]`.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added

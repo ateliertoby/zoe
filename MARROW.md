@@ -30,7 +30,7 @@ This file is not a roadmap and is never injected into the model's system prompt.
 
 **Why we reject it:** A subagent is an unnecessary abstraction over something UNIX solved fifty years ago. Running another model to implement a spec or audit a diff is just spawning a long-running child process in the same workspace.
 
-**What `zoe` does instead:** Treat delegation as plain CLI subprocesses (`zoe delegate`, `zoe review`) with a per-workspace `flock`, and expose all live descendant processes directly from the OS process tree via the status bar and `/ps` (`src/procs.rs`). Any long-running command — a delegated model, `cargo build`, or a test suite — appears in one unified view with live log tailing and `SIGTERM`.
+**What `zoe` does instead:** Treat delegation as plain CLI subprocesses (`zoe delegate`, `zoe review`) with a per-workspace `flock`, and expose all live descendant processes directly from the OS process tree via the footer pill and `/ps` (`src/procs.rs`). Any long-running command — a delegated model, `cargo build`, or a dev server — appears in one unified view with live log tailing, process-group isolation, and orphan lease cleanup.
 
 **Trade-off accepted:** No built-in multi-agent DAG choreography or shared in-memory agent bus. When coordination is needed, files on disk, git diffs, and exit codes are already the most inspectable protocol.
 
