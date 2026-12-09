@@ -495,6 +495,27 @@ impl Agent {
         }
     }
 
+    /// Kill an idle external agent subprocess (ACP / Claude Code) to free RAM and flush cached
+    /// in-memory credentials. The conversation survives: ACP queues `session/resume` with the
+    /// zoe context as fallback; Claude Code reseeds its fresh process from the zoe context.
+    /// Returns the backend kind that was hibernated, or `None` if nothing was running.
+    pub fn hibernate_idle_subprocess(&mut self) -> Option<&'static str> {
+        let live = match &mut self.backend {
+            Backend::Llm(_) => return None,
+            Backend::Acp(a) => a.has_live_subprocess(),
+            Backend::Claude(c) => c.is_session_live(),
+        };
+        if !live {
+            return None;
+        }
+        let handoff = render_context(&self.session.context_messages());
+        match &mut self.backend {
+            Backend::Acp(a) => a.hibernate(handoff).then_some("acp"),
+            Backend::Claude(c) => c.hibernate(handoff).then_some("claude"),
+            Backend::Llm(_) => None,
+        }
+    }
+
     pub fn resolved_model(&self) -> Option<&ResolvedModel> {
         self.resolved.as_ref()
     }
@@ -2588,6 +2609,57 @@ mod tests {
             args,
             efforts: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn hibernate_idle_subprocess_resumes_acp_and_reseeds_claude() {
+        // ACP: the next turn respawns and reattaches the same remote session.
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = Agent::new_from_resolved(workdir, &resolved, session, physics).unwrap();
+        assert_eq!(agent.hibernate_idle_subprocess(), None, "nothing spawned yet");
+        run_turn(&mut agent, "hello").await;
+        assert_eq!(agent.hibernate_idle_subprocess(), Some("acp"));
+        assert!(!acp_session_live(&mut agent));
+        assert_eq!(agent.hibernate_idle_subprocess(), None, "already hibernated");
+        let events = run_turn(&mut agent, "after nap").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)), "{events:?}");
+        assert_eq!(acp_method_count(&log, "initialize"), 2, "respawned");
+        assert_eq!(acp_method_count(&log, "session/new"), 1);
+        let msgs = crate::acp::tests::logged(&log);
+        let resume = msgs.iter().find(|m| m["method"] == "session/resume").unwrap();
+        assert_eq!(resume["params"]["sessionId"], "s1");
+        let last = msgs.iter().rev().find(|m| m["method"] == "session/prompt").unwrap();
+        assert_eq!(last["params"]["sessionId"], "s1");
+        assert_eq!(last["params"]["prompt"][0]["text"], "after nap", "bare prompt on resume");
+
+        // Claude Code: the fresh process is seeded with the zoe conversation so far.
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        let (wrapper, log) = crate::claude::tests::mock_claude(dir.path());
+        let mut resolved = acp_resolved(wrapper.to_string_lossy().into_owned(), vec![], "opus");
+        resolved.provider = ProviderKind::ClaudeCode;
+        let mut agent = Agent::new_from_resolved(workdir, &resolved, session, physics).unwrap();
+        run_turn(&mut agent, "build it").await;
+        assert_eq!(agent.hibernate_idle_subprocess(), Some("claude"));
+        assert_eq!(agent.hibernate_idle_subprocess(), None);
+        let events = run_turn(&mut agent, "after nap").await;
+        assert!(matches!(events.last(), Some(AgentEvent::TurnFinished)), "{events:?}");
+        let lines = std::fs::read_to_string(&log).unwrap();
+        let logged: Vec<Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(logged.iter().filter(|v| v.get("argv").is_some()).count(), 2, "respawned");
+        let prompts: Vec<&str> = logged.iter().filter_map(|v| v["message"]["content"].as_str()).collect();
+        let reseeded = prompts.last().unwrap();
+        assert!(reseeded.contains("User: build it"), "{reseeded}");
+        assert!(reseeded.ends_with("after nap"), "{reseeded}");
     }
 
     #[tokio::test]

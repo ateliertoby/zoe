@@ -653,6 +653,37 @@ impl AcpClient {
         self.session_id.is_some()
     }
 
+    /// `true` while the subprocess is running (session open or not); reaps a dead child.
+    pub fn has_live_subprocess(&mut self) -> bool {
+        if let Some(c) = self.conn.as_mut() {
+            if !matches!(c.child.try_wait(), Ok(None)) {
+                self.conn = None;
+            }
+        }
+        if self.conn.is_none() {
+            self.session_id = None;
+        }
+        self.conn.is_some()
+    }
+
+    /// Kill an idle subprocess group to free its RAM and in-memory credentials while keeping
+    /// the conversation: the open session is queued for `session/resume` on a freshly spawned
+    /// process, with `fallback_handoff` seeding a `session/new` if the resume fails. Returns
+    /// `false` (no-op) when no subprocess is running. The account fingerprint is untouched.
+    pub fn hibernate(&mut self, fallback_handoff: Option<String>) -> bool {
+        if !self.has_live_subprocess() {
+            return false;
+        }
+        if let Some(sid) = self.session_id.take() {
+            self.resume_session_id = Some(sid);
+        }
+        self.set_fallback_handoff(fallback_handoff);
+        if let Some(mut c) = self.conn.take() {
+            let _ = c.child.start_kill();
+        }
+        true
+    }
+
     /// Drop the current session; the next prompt opens a fresh `session/new` that starts
     /// from `handoff` (if any). The subprocess is kept for reuse.
     pub fn reset_session(&mut self, handoff: Option<String>) {
@@ -1679,6 +1710,48 @@ pub(crate) mod tests {
         let (_acp, log, prompt) = prompt_with_resume(dir.path(), None, "gemini-4-carbon").await;
         assert_eq!(prompt["prompt"][0]["text"], "RULES\n\n---\n\nHANDOFF\n\n---\n\ngo");
         assert_eq!(methods(&log), ["initialize", "session/new", "session/prompt"]);
+    }
+
+    #[tokio::test]
+    async fn hibernate_kills_the_subprocess_and_queues_resume_with_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.path().join("store"), false).await.unwrap();
+        let (cmd, args, log) = mock_resumable_agent(dir.path(), "ok");
+        let mut acp = AcpClient::new(&cmd, args, "gemini-4-carbon", None);
+        assert!(!acp.has_live_subprocess());
+        assert!(!acp.hibernate(Some("ctx".into())), "nothing to hibernate before spawn");
+        assert!(!acp.has_pending_handoff());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        acp.prompt(&physics, "go", &tx).await.unwrap();
+        assert_eq!(acp.session_id(), Some("s1"));
+        assert!(acp.has_live_subprocess());
+        acp.account_fingerprint = Some("fp".into());
+
+        assert!(acp.hibernate(Some("HISTORY".into())));
+        assert!(acp.conn.is_none(), "subprocess group dropped");
+        assert!(!acp.has_live_subprocess());
+        assert_eq!(acp.session_id(), None);
+        assert_eq!(acp.resume_session_id.as_deref(), Some("s1"));
+        assert_eq!(acp.pending_handoff.as_deref(), Some("HISTORY"));
+        assert_eq!(acp.account_fingerprint(), Some("fp"), "fingerprint untouched");
+        assert!(!acp.hibernate(Some("other".into())), "already hibernated");
+        assert_eq!(acp.pending_handoff.as_deref(), Some("HISTORY"));
+
+        // The next prompt respawns and reattaches the same remote session with the bare text.
+        acp.prompt(&physics, "again", &tx).await.unwrap();
+        assert_eq!(acp.session_id(), Some("s1"));
+        assert!(!acp.has_pending_handoff());
+        let msgs = logged(&log);
+        let last = msgs.iter().rev().find(|m| m["method"] == "session/prompt").unwrap();
+        assert_eq!(last["params"]["prompt"][0]["text"], "again");
+        assert_eq!(
+            methods(&log),
+            ["initialize", "session/new", "session/prompt", "initialize", "session/resume",
+             "session/prompt"]
+        );
     }
 
     #[test]

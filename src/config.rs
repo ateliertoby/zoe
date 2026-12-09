@@ -193,6 +193,10 @@ pub struct ProcsConfig {
     pub idle_reap_mins: u64,
     /// Case-insensitive command substrings that are never auto-reaped by the idle reaper.
     pub keep_patterns: Vec<String>,
+    /// Hibernate (kill) an idle persistent agent subprocess (`agy acp`, `claude`) after this
+    /// many minutes without user activity; the next prompt respawns and resumes it
+    /// (default 10, 0 = disabled).
+    pub agent_idle_mins: u64,
 }
 
 impl Default for ProcsConfig {
@@ -201,6 +205,7 @@ impl Default for ProcsConfig {
             reap_orphans_on_start: true,
             idle_reap_mins: 0,
             keep_patterns: Vec::new(),
+            agent_idle_mins: 10,
         }
     }
 }
@@ -1052,12 +1057,20 @@ mod tests {
             assert!(procs.reap_orphans_on_start);
             assert_eq!(procs.idle_reap_mins, 0);
             assert!(procs.keep_patterns.is_empty());
+            assert_eq!(procs.agent_idle_mins, 10);
         }
+        assert_eq!(ProcsConfig::default().agent_idle_mins, 10);
 
         // Unset keys keep their defaults.
         let cfg: FileConfig = toml::from_str("[procs]\nidle_reap_mins = 30\n").unwrap();
         assert!(cfg.procs.reap_orphans_on_start);
         assert_eq!(cfg.procs.idle_reap_mins, 30);
+        assert_eq!(cfg.procs.agent_idle_mins, 10);
+
+        let cfg: FileConfig = toml::from_str("[procs]\nagent_idle_mins = 0\n").unwrap();
+        assert_eq!(cfg.procs.agent_idle_mins, 0, "0 disables hibernation");
+        let cfg: FileConfig = toml::from_str("[procs]\nagent_idle_mins = 45\n").unwrap();
+        assert_eq!(cfg.procs.agent_idle_mins, 45);
 
         let cfg: FileConfig = toml::from_str(
             "[procs]\nreap_orphans_on_start = false\nidle_reap_mins = 5\nkeep_patterns = [\"vite\", \"postgres\"]\n",

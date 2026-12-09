@@ -287,6 +287,22 @@ const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const TITLE_SPINNER_INTERVAL: Duration = Duration::from_millis(250);
 /// Subprocess observer poll cadence (`/ps`, status-bar pill, background tab spinner).
 const PROC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Poll cadence when nothing is running or watched: cuts idle `/bin/ps` fork+exec 15x.
+const PROC_POLL_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Next subprocess scan delay: fast while a turn streams, subprocesses or running shell jobs
+/// exist, or `/ps` is open; slow when completely idle.
+fn proc_poll_interval(state: &AppState) -> Duration {
+    if state.streaming
+        || !state.subprocesses.is_empty()
+        || state.shell_jobs.iter().any(|j| j.is_running())
+        || matches!(state.overlay, Overlay::Procs(_))
+    {
+        PROC_POLL_INTERVAL
+    } else {
+        PROC_POLL_IDLE_INTERVAL
+    }
+}
 /// Live log tail shown in the `/ps` modal.
 const PROC_LOG_TAIL_LINES: usize = 400;
 const PROC_LOG_TAIL_BYTES: usize = 64 * 1024;
@@ -1599,14 +1615,41 @@ pub async fn run_tui(
         let mut account_poll = tokio::time::interval(Duration::from_secs(2));
         account_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         account_poll.tick().await;
+        // Idle hibernation of persistent agent subprocesses (`[procs].agent_idle_mins`).
+        let mut agent_idle_mins = reload_config().map(|c| c.procs.agent_idle_mins).unwrap_or(10);
+        let mut last_activity = Instant::now();
+        let mut hibernated = false;
+        // Set once a command is received; the idle clock restarts when it has been handled
+        // (including early `continue`s), so a long turn never counts as idle time.
+        let mut restart_idle_clock = false;
         loop {
-            // The worker runs one command at a time, so a keepwarm or account tick can only
-            // fire while idle (no turn, compaction, or review in flight).
+            if std::mem::take(&mut restart_idle_clock) {
+                last_activity = Instant::now();
+                hibernated = false;
+            }
+            let hibernate_deadline = (agent_idle_mins > 0 && !hibernated)
+                .then(|| last_activity.checked_add(Duration::from_secs(agent_idle_mins.saturating_mul(60))))
+                .flatten();
+            // The worker runs one command at a time, so a keepwarm, account, or hibernation
+            // tick can only fire while idle (no turn, compaction, or review in flight).
             let cmd = tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
                     Some(cmd) => cmd,
                     None => break,
                 },
+                _ = tokio::time::sleep_until(hibernate_deadline.unwrap_or(last_activity)),
+                    if hibernate_deadline.is_some() => {
+                    hibernated = true;
+                    if let Some(kind) = agent.hibernate_idle_subprocess() {
+                        let _ = ev_tx.send(WorkerEvent::Notice {
+                            text: format!(
+                                "hibernated idle {kind} subprocess after {agent_idle_mins}m (will resume on next prompt)"
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    continue;
+                }
                 _ = account_poll.tick() => {
                     if let Some(note) = agent.reconcile_acp_account() {
                         let _ = ev_tx.send(WorkerEvent::Notice { text: note.text, is_error: note.is_error });
@@ -1650,6 +1693,7 @@ pub async fn run_tui(
                     continue;
                 }
             };
+            restart_idle_clock = true;
             let mut keepwarm_change: Option<KeepwarmState> = None;
             match cmd {
                 WorkerCmd::SendTurn(prompt) => {
@@ -1796,6 +1840,9 @@ pub async fn run_tui(
                     let _ = ev_tx.send(ev);
                 }
                 WorkerCmd::SwitchModel { target, effort } => {
+                    if let Ok(cfg) = reload_config() {
+                        agent_idle_mins = cfg.procs.agent_idle_mins;
+                    }
                     let prev_provider = agent.resolved_model().map(|r| r.provider);
                     let has_history = !agent.session().messages().is_empty();
                     let res = async {
@@ -2181,8 +2228,10 @@ pub async fn run_tui(
     build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut title_spinner = tokio::time::interval(TITLE_SPINNER_INTERVAL);
     title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut proc_poll = tokio::time::interval(PROC_POLL_INTERVAL);
-    proc_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Adaptive subprocess scan schedule (see `proc_poll_interval`); the first scan runs at once.
+    let mut next_proc_poll = Instant::now();
+    let mut last_proc_scan = Instant::now();
+    let mut was_streaming = state.streaming;
     let procs_cfg = reload_config().map(|c| c.procs).unwrap_or_default();
     let idle_reaper = Arc::new(Mutex::new(crate::procs::IdleReaper::new(&procs_cfg)));
     let mut proc_scan: Option<tokio::task::JoinHandle<ProcScan>> = None;
@@ -2220,6 +2269,12 @@ pub async fn run_tui(
         if state.should_quit || (!ev_open && !term_open) {
             break;
         }
+        // Becoming active (turn start, `/ps` opened, ...) pulls an idle-spaced scan forward.
+        if state.streaming && !was_streaming {
+            next_proc_poll = Instant::now();
+        }
+        was_streaming = state.streaming;
+        next_proc_poll = next_proc_poll.min(last_proc_scan + proc_poll_interval(&state));
         let notice_expiry = state
             .status_notice
             .as_ref()
@@ -2262,7 +2317,7 @@ pub async fn run_tui(
                     next = if budget > 0 { shell_ev_rx.try_recv().ok() } else { None };
                 }
                 if exited {
-                    proc_poll.reset_immediately();
+                    next_proc_poll = Instant::now();
                 }
                 if exited || (visible && last_draw.elapsed() >= STREAM_FRAME_INTERVAL) {
                     dirty = true;
@@ -2291,11 +2346,11 @@ pub async fn run_tui(
                     Some(Ok(ev)) => {
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                         if std::mem::take(&mut state.procs_rescan) {
-                            proc_poll.reset_immediately();
+                            next_proc_poll = Instant::now();
                         }
                         if let Some(shell_cmd) = state.pending_bg_shell_cmd.take() {
                             spawn_shell_job(&mut state, shell_cmd, &live_workdir, &shell_ev_tx, &mut shell_tasks);
-                            proc_poll.reset_immediately();
+                            next_proc_poll = Instant::now();
                             dirty = true;
                         }
                         if let Some(shell_cmd) = state.pending_shell_cmd.take() {
@@ -2319,7 +2374,7 @@ pub async fn run_tui(
                     dirty = true;
                 }
             }
-            _ = proc_poll.tick(), if proc_scan.is_none() => {
+            _ = tokio::time::sleep_until(next_proc_poll), if proc_scan.is_none() => {
                 proc_scan = Some(spawn_proc_scan(&mut state, &idle_reaper));
                 // Tick the elapsed time in the shell panel.
                 dirty |= state.visible_shell_job().is_some_and(|j| j.is_running());
@@ -2329,6 +2384,8 @@ pub async fn run_tui(
                 if let Ok(scan) = res {
                     dirty |= apply_proc_scan(&mut state, scan);
                 }
+                last_proc_scan = Instant::now();
+                next_proc_poll = last_proc_scan + proc_poll_interval(&state);
             }
             _ = title_spinner.tick(), if state.streaming || state.has_tab_background_work() => {
                 // Background procs only animate the OSC tab title; streaming also animates the
@@ -3838,6 +3895,41 @@ mod tests {
             let rows = &self.st.visible_row_texts;
             rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {rows:#?}"))
         }
+    }
+
+    #[test]
+    fn proc_poll_interval_is_fast_when_active_and_slow_when_idle() {
+        use super::{PROC_POLL_IDLE_INTERVAL, PROC_POLL_INTERVAL, proc_poll_interval};
+        let idle = || super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let st = idle();
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_IDLE_INTERVAL);
+        assert_eq!(PROC_POLL_IDLE_INTERVAL, PROC_POLL_INTERVAL * 15);
+
+        let mut st = idle();
+        st.streaming = true;
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "turn streaming");
+
+        let mut st = idle();
+        st.subprocesses.push(crate::procs::SubprocessInfo {
+            pid: 42,
+            ppid: 1,
+            elapsed: "5s".into(),
+            etime_secs: 5,
+            label: "cargo build".into(),
+            command: "cargo build".into(),
+            log_path: None,
+        });
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "subprocesses present");
+
+        let mut st = idle();
+        st.start_shell_job("sleep 5".into(), Some(4242));
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "running shell job");
+        st.shell_jobs[0].finished_at = Some(std::time::Instant::now());
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_IDLE_INTERVAL, "finished jobs are idle");
+
+        let mut st = idle();
+        st.overlay = super::Overlay::Procs(super::state::ProcsModal::new(&[]));
+        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "/ps overlay open");
     }
 
     #[test]

@@ -593,6 +593,16 @@ impl ClaudeClient {
         self.set_pending_context(context);
     }
 
+    /// Kill an idle subprocess group to free its RAM and in-memory credentials; the next
+    /// prompt spawns a fresh process seeded with `context`. `false` (no-op) when not running.
+    pub fn hibernate(&mut self, context: Option<String>) -> bool {
+        if !self.is_session_live() {
+            return false;
+        }
+        self.reset_session(context);
+        true
+    }
+
     /// Change model / effort. Both are process flags, so a change ends the live conversation;
     /// the caller reseeds the fresh one from zoe's context.
     pub fn reconfigure(&mut self, model: &str, effort: Option<String>) {
@@ -1041,6 +1051,40 @@ for line in sys.stdin:
         c.reconfigure("sonnet", None);
         assert!(!c.is_session_live());
         assert!(c.same_agent(&oneshot));
+        c.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hibernate_kills_a_live_process_and_reseeds_the_next_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wrapper, log) = mock_claude(dir.path());
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, dir.path().join("store"), false).await.unwrap();
+        let mut c = ClaudeClient::new(&wrapper.to_string_lossy(), vec![], "opus", None);
+        assert!(!c.hibernate(Some("CTX".into())), "nothing running yet");
+        assert!(!c.has_pending_context());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        c.prompt(&physics, "first", &tx).await.unwrap();
+        assert!(c.is_session_live());
+        assert!(c.hibernate(Some("HISTORY".into())));
+        assert!(!c.is_session_live());
+        assert!(c.has_pending_context());
+        assert!(!c.hibernate(Some("other".into())), "already hibernated");
+        assert_eq!(c.pending_context.as_deref(), Some("HISTORY"));
+
+        c.prompt(&physics, "second", &tx).await.unwrap();
+        assert!(!c.has_pending_context());
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let spawns = logged.lines().filter(|l| l.contains("\"argv\"")).count();
+        assert_eq!(spawns, 2, "a fresh process served the next prompt");
+        let contents: Vec<String> = logged
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["message"]["content"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(contents, ["first", "HISTORY\n\n---\n\nsecond"]);
         c.shutdown();
     }
 }

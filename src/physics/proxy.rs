@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -202,6 +203,10 @@ pub fn is_safe_readonly(method: &Method, path: &str) -> bool {
     false
 }
 
+/// Upper bound on cached per-host leaf TLS configs; least-recently-used hosts are evicted so a
+/// long-lived proxy touching many hosts cannot grow without bound.
+const MAX_CERT_CACHE_ENTRIES: usize = 256;
+
 /// Ephemeral in-memory Certificate Authority.
 /// Private key NEVER touches disk; only the public cert PEM is written for child env vars.
 pub struct CertAuthority {
@@ -209,7 +214,10 @@ pub struct CertAuthority {
     ca_key: KeyPair,
     ca_der: CertificateDer<'static>,
     ca_pem: String,
-    cache: RwLock<HashMap<String, Arc<ServerConfig>>>,
+    /// Per-host leaf config plus its last-use tick on `clock` (LRU, capped at
+    /// [`MAX_CERT_CACHE_ENTRIES`]). Hits only take the read lock and bump the tick.
+    cache: RwLock<HashMap<String, (Arc<ServerConfig>, AtomicU64)>>,
+    clock: AtomicU64,
 }
 
 impl CertAuthority {
@@ -241,6 +249,7 @@ impl CertAuthority {
             ca_der,
             ca_pem,
             cache: RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(0),
         })
     }
 
@@ -276,7 +285,8 @@ impl CertAuthority {
 
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let key = host.to_ascii_lowercase();
-        if let Some(existing) = self.cache.read().unwrap().get(&key) {
+        if let Some((existing, used)) = self.cache.read().unwrap().get(&key) {
+            used.store(self.tick(), Ordering::Relaxed);
             return Ok(Arc::clone(existing));
         }
 
@@ -291,8 +301,27 @@ impl CertAuthority {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let arc = Arc::new(cfg);
 
-        self.cache.write().unwrap().insert(key, Arc::clone(&arc));
+        self.cache_insert(key, Arc::clone(&arc));
         Ok(arc)
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Insert under the write lock, evicting the least-recently-used host when full.
+    fn cache_insert(&self, key: String, cfg: Arc<ServerConfig>) {
+        let mut map = self.cache.write().unwrap();
+        if !map.contains_key(&key) && map.len() >= MAX_CERT_CACHE_ENTRIES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, (_, used))| used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (cfg, AtomicU64::new(self.tick())));
     }
 }
 
@@ -955,6 +984,25 @@ mod tests {
         let c1 = ca.server_config_for_host("example.com").unwrap();
         let c2 = ca.server_config_for_host("EXAMPLE.COM").unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
+    }
+
+    #[test]
+    fn cert_cache_is_bounded_and_evicts_least_recently_used() {
+        let ca = CertAuthority::generate().unwrap();
+        let keep = ca.server_config_for_host("keep.example").unwrap();
+        for i in 0..MAX_CERT_CACHE_ENTRIES + 4 {
+            ca.server_config_for_host(&format!("h{i}.example")).unwrap();
+            // Touching `keep` makes it the most recently used host every round.
+            assert!(Arc::ptr_eq(&keep, &ca.server_config_for_host("KEEP.example").unwrap()));
+            assert!(ca.cache.read().unwrap().len() <= MAX_CERT_CACHE_ENTRIES);
+        }
+        let map = ca.cache.read().unwrap();
+        assert_eq!(map.len(), MAX_CERT_CACHE_ENTRIES);
+        assert!(map.contains_key("keep.example"), "recently touched host survives");
+        for i in 0..5 {
+            assert!(!map.contains_key(&format!("h{i}.example")), "oldest untouched h{i} evicted");
+        }
+        assert!(map.contains_key(&format!("h{}.example", MAX_CERT_CACHE_ENTRIES + 3)));
     }
 
     #[test]
