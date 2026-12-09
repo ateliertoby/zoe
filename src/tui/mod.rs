@@ -288,7 +288,7 @@ const TITLE_SPINNER_INTERVAL: Duration = Duration::from_millis(250);
 /// Subprocess observer poll cadence (`/ps`, status-bar pill, background tab spinner).
 const PROC_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Live log tail shown in the `/ps` modal.
-const PROC_LOG_TAIL_LINES: usize = 16;
+const PROC_LOG_TAIL_LINES: usize = 400;
 const PROC_LOG_TAIL_BYTES: usize = 64 * 1024;
 /// Lifetime of a transient status-bar notice (mirrors `AppState::active_status_notice`).
 const STATUS_NOTICE_TTL: Duration = Duration::from_secs(3);
@@ -1347,24 +1347,46 @@ async fn stop_shell_jobs(
 }
 
 /// Keys of the shell output panel.
+/// Scroll step of a terminal-style panel key (`/ps`, `! <cmd>`), given the visible `page`
+/// rows. `g` / `G` stay case-sensitive (top / bottom).
+fn terminal_scroll_delta(key: KeyEvent, page: usize) -> Option<isize> {
+    let page = page.saturating_sub(1).max(1) as isize;
+    let half = (page / 2).max(1);
+    Some(match key.code {
+        KeyCode::Up => -1,
+        KeyCode::Down => 1,
+        KeyCode::PageDown | KeyCode::Char(' ') => page,
+        KeyCode::PageUp | KeyCode::Char('b' | 'B') => -page,
+        KeyCode::Char('d' | 'D') => half,
+        KeyCode::Char('u' | 'U') => -half,
+        KeyCode::Home | KeyCode::Char('g') => isize::MIN,
+        KeyCode::End | KeyCode::Char('G') => isize::MAX,
+        _ => return None,
+    })
+}
+
+/// Whether `key` carries Ctrl/Alt other than the Ctrl+D / Ctrl+U scroll chords.
+fn has_foreign_modifier(key: KeyEvent) -> bool {
+    let scroll_chord =
+        key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('d' | 'u'));
+    !scroll_chord && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
     let Overlay::Shell(modal) = &mut state.overlay else {
         return;
     };
     let ctrl_c =
         key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-    if !ctrl_c && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+    if !ctrl_c && has_foreign_modifier(key) {
         return;
     }
-    let page = modal.page.saturating_sub(1).max(1) as isize;
+    if let Some(delta) = terminal_scroll_delta(key, modal.page) {
+        modal.scroll_by(delta);
+        return;
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q' | 'Q') => state.overlay = Overlay::None,
-        KeyCode::Up => modal.scroll_by(-1),
-        KeyCode::Down => modal.scroll_by(1),
-        KeyCode::PageUp => modal.scroll_by(-page),
-        KeyCode::PageDown => modal.scroll_by(page),
-        KeyCode::Home | KeyCode::Char('g') => modal.scroll_by(isize::MIN),
-        KeyCode::End | KeyCode::Char('G') => modal.scroll_by(isize::MAX),
         KeyCode::Char('c' | 'C') if !ctrl_c => {
             let Some(job) = state.visible_shell_job() else {
                 return;
@@ -1393,6 +1415,59 @@ fn handle_shell_key(state: &mut AppState, key: KeyEvent) {
         }
         _ => {}
     }
+}
+
+/// Keys of the `/ps` mini-terminal: tab switching, scrolling, copy, and kill.
+fn handle_procs_key(state: &mut AppState, key: KeyEvent) {
+    let Overlay::Procs(modal) = &mut state.overlay else {
+        return;
+    };
+    if has_foreign_modifier(key) {
+        return;
+    }
+    if let Some(delta) = terminal_scroll_delta(key, modal.page) {
+        modal.scroll_by(delta);
+        return;
+    }
+    let procs = &state.subprocesses;
+    let switched = match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
+            state.overlay = Overlay::None;
+            return;
+        }
+        KeyCode::Left | KeyCode::Char('h' | 'H') => modal.step_tab(procs, -1, false),
+        KeyCode::Right | KeyCode::Char('l' | 'L') => modal.step_tab(procs, 1, false),
+        KeyCode::Tab => modal.step_tab(procs, 1, true),
+        KeyCode::BackTab => modal.step_tab(procs, -1, true),
+        KeyCode::Char('c' | 'C') => {
+            let (text, what) = if !modal.log_lines.is_empty() {
+                (modal.log_lines.join("\n"), "log output".to_string())
+            } else if let Some(p) = &modal.viewed {
+                (p.command.clone(), format!("command for PID {}", p.pid))
+            } else {
+                return;
+            };
+            let chars = text.chars().count();
+            let label = match clip::copy(&text, &mut io::stdout()) {
+                clip::Copied::Local => format!("copied {what} ({chars} chars)"),
+                clip::Copied::Osc52 => format!("sent {what} ({chars} chars) to clipboard"),
+            };
+            state.set_status_notice(label);
+            return;
+        }
+        KeyCode::Char('k' | 'K') => {
+            if !modal.exited
+                && let Some(pid) = modal.selected_pid
+            {
+                state.pending_kill = Some(pid);
+                state.procs_rescan = true;
+                state.set_status_notice(format!("sending SIGTERM to PID {pid}..."));
+            }
+            return;
+        }
+        _ => false,
+    };
+    state.procs_rescan |= switched;
 }
 
 /// Columns panned per `←` / `→` or swipe step over a code block.
@@ -2292,7 +2367,7 @@ pub async fn run_tui(
 /// Result of one off-thread subprocess poll (plus an optional queued `/ps` kill).
 struct ProcScan {
     procs: Vec<crate::procs::SubprocessInfo>,
-    /// Live log tail for `(pid, lines)` when the `/ps` log pane is open.
+    /// Live log tail for `(pid, lines)` of the process viewed in `/ps`.
     tail: Option<(u32, Vec<String>)>,
     killed: Option<(u32, Result<(), String>)>,
     reaped_idle: Vec<crate::procs::ReapedIdle>,
@@ -2361,7 +2436,7 @@ fn apply_proc_scan(state: &mut AppState, scan: ProcScan) -> bool {
     }
     dirty |= state.set_subprocesses(scan.procs);
     if let (Some((pid, lines)), Overlay::Procs(m)) = (scan.tail, &mut state.overlay)
-        && m.log_open
+        && !m.exited
         && m.selected_pid == Some(pid)
         && m.log_lines != lines
     {
@@ -2781,10 +2856,7 @@ fn handle_term_event(
                 match &mut state.overlay {
                     Overlay::Rewind(r) => r.diff_scroll = r.diff_scroll.saturating_sub(3),
                     Overlay::Shell(m) => m.scroll_by(-3),
-                    Overlay::Procs(m) => {
-                        m.move_by(&state.subprocesses, -1);
-                        state.procs_rescan |= m.log_open;
-                    }
+                    Overlay::Procs(m) => m.scroll_by(-3),
                     _ => {
                         let over_input = matches!(state.overlay, Overlay::None)
                             && state.last_input_top_row > 0
@@ -2803,10 +2875,7 @@ fn handle_term_event(
                             (r.diff_scroll + 3).min(r.diff_lines.len().saturating_sub(1))
                     }
                     Overlay::Shell(m) => m.scroll_by(3),
-                    Overlay::Procs(m) => {
-                        m.move_by(&state.subprocesses, 1);
-                        state.procs_rescan |= m.log_open;
-                    }
+                    Overlay::Procs(m) => m.scroll_by(3),
                     _ => {
                         let over_input = matches!(state.overlay, Overlay::None)
                             && state.last_input_top_row > 0
@@ -3035,13 +3104,22 @@ fn handle_key(
     }
     let key = normalize_shortcut_key(key);
 
-    // In a shell panel Ctrl+C stops that job (and never quits zoe, even if it just exited).
-    if matches!(state.overlay, Overlay::Shell(_))
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && key.code == KeyCode::Char('c')
-    {
-        handle_shell_key(state, key);
-        return;
+    // In a shell panel Ctrl+C stops that job (and never quits zoe, even if it just exited);
+    // in both terminal-style panels Ctrl+D / Ctrl+U scroll half a page instead of quitting.
+    let ctrl_char = match key.code {
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => Some(c),
+        _ => None,
+    };
+    match (&state.overlay, ctrl_char) {
+        (Overlay::Shell(_), Some('c' | 'd' | 'u')) => {
+            handle_shell_key(state, key);
+            return;
+        }
+        (Overlay::Procs(_), Some('d' | 'u')) => {
+            handle_procs_key(state, key);
+            return;
+        }
+        _ => {}
     }
 
     // Ctrl+C: first press interrupts an in-flight turn, otherwise (or again) quits.
@@ -3128,48 +3206,9 @@ fn handle_key(
         return;
     }
 
-    // 1c. Active `/ps` Subprocess Modal (`k` is kill, so navigation is arrows only)
-    if let Overlay::Procs(ref mut modal) = state.overlay {
-        match fold_ascii_key(key.code) {
-            KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
-            KeyCode::Up => {
-                modal.move_by(&state.subprocesses, -1);
-                if modal.log_open {
-                    state.procs_rescan = true;
-                }
-            }
-            KeyCode::Down => {
-                modal.move_by(&state.subprocesses, 1);
-                if modal.log_open {
-                    state.procs_rescan = true;
-                }
-            }
-            KeyCode::Enter => {
-                modal.log_open = !modal.log_open;
-                modal.log_lines.clear();
-                state.procs_rescan = true;
-            }
-            KeyCode::Char('c') => {
-                if let Some(p) = state.subprocesses.get(modal.selected) {
-                    let (pid, chars) = (p.pid, p.command.chars().count());
-                    let label = match clip::copy(&p.command, &mut io::stdout()) {
-                        clip::Copied::Local => format!("copied command for PID {pid} ({chars} chars)"),
-                        clip::Copied::Osc52 => {
-                            format!("sent command for PID {pid} ({chars} chars) to clipboard")
-                        }
-                    };
-                    state.set_status_notice(label);
-                }
-            }
-            KeyCode::Char('k') => {
-                if let Some(pid) = modal.selected_pid {
-                    state.pending_kill = Some(pid);
-                    state.procs_rescan = true;
-                    state.set_status_notice(format!("sending SIGTERM to PID {pid}..."));
-                }
-            }
-            _ => {}
-        }
+    // 1c. Active `/ps` mini-terminal (`k` is kill)
+    if matches!(state.overlay, Overlay::Procs(_)) {
+        handle_procs_key(state, key);
         return;
     }
 
@@ -3793,6 +3832,93 @@ mod tests {
             let rows = &self.st.visible_row_texts;
             rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {rows:#?}"))
         }
+    }
+
+    #[test]
+    fn terminal_panels_share_mac_friendly_scroll_keys() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let proc = |pid: u32| crate::procs::SubprocessInfo {
+            pid,
+            ppid: 1,
+            elapsed: "5s".into(),
+            etime_secs: 5,
+            label: format!("p{pid}"),
+            command: format!("p{pid}"),
+            log_path: Some(format!("/nonexistent/{pid}.log").into()),
+        };
+        let mut d = Driver::new("hi");
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let shift_g = Event::Key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+
+        // `(scroll, max_scroll, page, follow)` of the open panel.
+        fn pos(st: &super::AppState) -> (usize, usize, usize, bool) {
+            match &st.overlay {
+                super::Overlay::Procs(m) => (m.scroll, m.max_scroll, m.page, m.follow),
+                super::Overlay::Shell(m) => (m.scroll, m.max_scroll, m.page, m.follow),
+                _ => panic!("panel closed"),
+            }
+        }
+        let check = |d: &mut Driver| {
+            let (bottom, max, page, follow) = pos(&d.st);
+            assert!(follow && bottom == max && max > 2 * page, "{:?}", pos(&d.st));
+            let step = (page - 1) as isize;
+            let half = (step / 2) as usize;
+            let expect = |d: &mut Driver, ev: Option<Event>, code, want: usize, follow: bool| {
+                match ev {
+                    Some(ev) => d.event(ev),
+                    None => d.press(code),
+                }
+                assert_eq!((pos(&d.st).0, pos(&d.st).3), (want, follow), "{code:?}");
+            };
+            let s = step as usize;
+            expect(d, None, KeyCode::Up, max - 1, false);
+            expect(d, None, KeyCode::Char('b'), max - 1 - s, false);
+            expect(d, None, KeyCode::Char(' '), max - 1, false);
+            expect(d, None, KeyCode::Char('u'), max - 1 - half, false);
+            expect(d, None, KeyCode::Char('d'), max - 1, false);
+            expect(d, Some(ctrl('u')), KeyCode::Null, max - 1 - half, false);
+            expect(d, Some(ctrl('d')), KeyCode::Null, max - 1, false);
+            expect(d, None, KeyCode::Char('g'), 0, false);
+            expect(d, None, KeyCode::Down, 1, false);
+            expect(d, Some(shift_g.clone()), KeyCode::Null, max, true);
+            assert!(!d.st.should_quit, "Ctrl+D scrolls instead of quitting");
+        };
+
+        // `/ps`: opens on the newest process, live-tailed.
+        d.st.set_subprocesses(vec![proc(1), proc(2)]);
+        super::open_procs_modal(&mut d.st);
+        let super::Overlay::Procs(m) = &mut d.st.overlay else { panic!() };
+        assert_eq!((m.selected_pid, m.follow), (Some(2), true));
+        assert_eq!(m.tail_path(&d.st.subprocesses), Some("/nonexistent/2.log".into()));
+        m.log_lines = (0..200).map(|i| format!("l{i}")).collect();
+        d.draw();
+        check(&mut d);
+        // Wheel scrolls the output, not the selection.
+        d.mouse(crossterm::event::MouseEventKind::ScrollUp, 30, 10);
+        let super::Overlay::Procs(m) = &d.st.overlay else { panic!() };
+        assert_eq!((m.selected_pid, m.scroll + 3), (Some(2), m.max_scroll));
+        d.st.procs_rescan = false;
+        d.press(KeyCode::Right);
+        let super::Overlay::Procs(m) = &d.st.overlay else { panic!() };
+        assert_eq!((m.selected_pid, m.log_lines.len()), (Some(1), 0));
+        assert!(d.st.procs_rescan);
+        d.press(KeyCode::Right);
+        let super::Overlay::Procs(m) = &d.st.overlay else { panic!() };
+        assert_eq!(m.selected_pid, Some(1), "arrows clamp");
+        d.press(KeyCode::Tab);
+        let super::Overlay::Procs(m) = &d.st.overlay else { panic!() };
+        assert_eq!(m.selected_pid, Some(2), "Tab wraps");
+        d.press(KeyCode::Char('k'));
+        assert_eq!(d.st.pending_kill, Some(2));
+        d.press(KeyCode::Esc);
+        assert!(matches!(d.st.overlay, super::Overlay::None));
+
+        // `! <cmd>` shell panel.
+        let id = d.st.start_shell_job("make".into(), Some(4242));
+        d.st.push_shell_output(id, (0..200).map(|i| format!("l{i}")).collect());
+        d.st.overlay = super::Overlay::Shell(crate::tui::state::ShellModal::new(id));
+        d.draw();
+        check(&mut d);
     }
 
     const WIDE_ID: (usize, usize) = (1, 1);

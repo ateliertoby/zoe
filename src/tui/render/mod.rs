@@ -106,16 +106,17 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         draw_slash_menu(frame, chunks[0], chunks[2], state, &menu);
     }
 
-    state.procs_list_rect = None;
+    state.procs_tab_rects.clear();
     state.procs_popup_rect = None;
     state.shell_popup_rect = None;
-    match &state.overlay {
+    match &mut state.overlay {
         Overlay::None => {}
         Overlay::Rewind(r) => draw_rewind_overlay(frame, area, r),
         Overlay::ModelPicker(m) => draw_model_picker_overlay(frame, area, m),
         Overlay::Procs(m) => {
-            let m = m.clone();
-            draw_procs_overlay(frame, area, state, &m);
+            let mut m = std::mem::take(m);
+            draw_procs_overlay(frame, area, state, &mut m);
+            state.overlay = Overlay::Procs(m);
         }
         Overlay::Shell(m) => {
             let mut m = *m;
@@ -325,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn procs_overlay_shows_full_command_and_is_drag_copyable() {
+    fn procs_overlay_is_a_tabbed_mini_terminal_and_drag_copyable() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
@@ -348,61 +349,87 @@ mod tests {
                 etime_secs: 5,
                 label: "sleep 30".into(),
                 command: "sleep 30".into(),
-                log_path: None,
+                log_path: Some("/nonexistent/4343.log".into()),
             },
         ];
-        let mut modal = ProcsModal::new(&st.subprocesses);
-        modal.log_open = true;
-        st.overlay = Overlay::Procs(modal);
+        st.overlay = Overlay::Procs(ProcsModal::new(&st.subprocesses));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
         terminal.draw(|f| draw(f, &mut st)).unwrap();
-
-        let rows = &st.visible_row_texts;
-        let find = |needle: &str| {
-            rows.iter()
+        let find = |st: &AppState, needle: &str| {
+            st.visible_row_texts
+                .iter()
                 .position(|r| r.contains(needle))
-                .unwrap_or_else(|| panic!("{needle:?} not in {rows:#?}"))
+                .unwrap_or_else(|| panic!("{needle:?} not in {:#?}", st.visible_row_texts))
         };
-        find(" details · PID 4242 ");
-        find("PID 4242 · PPID 7 · 1m12s");
-        find("(no live log — only ! commands and zoe delegate/review stream logs)");
-        find("c copy");
-        // The full command is wrapped (not truncated) inside the detail pane.
-        let first = find("/usr/bin/python3 -m pytest");
-        let last = find("--tail-marker");
+
+        // Opens on the newest process, live tail first; tabs are newest-first pills.
+        find(&st, "$ sleep 30");
+        find(&st, "PID 4343 · ● 5s");
+        find(&st, "(waiting for output…)");
+        find(&st, "←/→ switch · ↑↓/Space/b scroll · G follow · c copy · k kill · Esc close");
+        let pids: Vec<u32> = st.procs_tab_rects.iter().map(|r| r.4).collect();
+        assert_eq!(pids, [4343, 4242]);
+        let tab_row = st.procs_tab_rects[0].1 as usize;
+        assert!(st.visible_row_texts[tab_row].contains("[● sleep 30 5s] [● python3 -m pytest 1m12s]"));
+
+        // Log output is tailed with follow; scrolling up shows the indicator.
+        let Overlay::Procs(m) = &mut st.overlay else { panic!() };
+        m.log_lines = (0..200).map(|i| format!("line{i}")).collect();
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        find(&st, "line199");
+        let Overlay::Procs(m) = &mut st.overlay else { panic!() };
+        m.scroll_by(-3);
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        find(&st, "↓ 3 more · G to follow");
+        assert!(!st.visible_row_texts.iter().any(|r| r.contains("line199")));
+
+        // The process exits: its output stays on screen with an exited tab.
+        st.subprocesses.pop();
+        if let Overlay::Procs(m) = &mut st.overlay {
+            m.sync(&st.subprocesses);
+            m.scroll_by(isize::MAX);
+        }
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        find(&st, "PID 4343 · ✓ exited (5s)");
+        find(&st, "line199");
+        find(&st, "[✓ sleep 30]");
+        assert!(!st.visible_row_texts.iter().any(|r| r.contains("k kill")));
+
+        // Clicking the other tab drops the exited snapshot and shows details.
+        let (x, y, ..) = st.procs_tab_rects[1];
+        st.procs_click(y as usize, x);
+        assert!(st.procs_rescan);
+        terminal.draw(|f| draw(f, &mut st)).unwrap();
+        assert!(st.procs_tab_rects.is_empty(), "single process hides the tab bar");
+        find(&st, " Subprocess ");
+        find(&st, "PID 4242 · PPID 7 · 1m12s");
+        find(&st, "(no live log — only ! commands and zoe delegate/review stream logs)");
+        // The full command is wrapped (not truncated) and drag-copies as one line.
+        let first = find(&st, "  /usr/bin/python3 -m pytest");
+        let last = find(&st, "--tail-marker");
         assert!(last > first, "command wraps over several rows");
-        let joined: String = rows[first..=last]
-            .iter()
-            .map(|r| r.trim_matches(|c: char| c == ' ' || c == '│'))
-            .collect();
-        assert_eq!(joined.replace(' ', ""), long_cmd.replace(' ', ""));
-
-        // Geometry is recorded for mouse hit-testing; the list row maps to its process.
-        let (lx, ly, _, _, scroll) = st.procs_list_rect.expect("list rect");
-        assert_eq!(scroll, 0);
-        assert!(rows[ly as usize + 1].contains("[4343]"));
-        assert!(st.procs_popup_rect.is_some());
-
-        // Drag-copy columns line up with the buffer: select `4343` on the second list row.
-        let row = ly as usize + 1;
-        let byte = rows[row].find("4343").unwrap();
-        let col = UnicodeWidthStr::width(&rows[row][..byte]) as u16;
-        assert!(col > lx);
-        st.selection_anchor = Some((row, col));
-        st.selection_head = Some((row, col + 3));
-        assert_eq!(st.extract_selected_text().as_deref(), Some("4343"));
+        st.selection_anchor = Some((first, 0));
+        st.selection_head = Some((last, 99));
+        assert_eq!(st.extract_selected_text().as_deref(), Some(long_cmd.as_str()));
 
         // The drag highlight is painted on top of the popup.
         terminal.draw(|f| draw(f, &mut st)).unwrap();
-        let cell = terminal.backend().buffer().cell((col, row as u16)).unwrap().clone();
+        let (px, ..) = st.procs_popup_rect.unwrap();
+        let cell = terminal.backend().buffer().cell((px + 2, first as u16)).unwrap().clone();
         assert!(cell.modifier.contains(Modifier::REVERSED));
+
+        // Tiny terminals must not panic.
+        for (w, h) in [(1, 1), (5, 3), (12, 9), (30, 10)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw(f, &mut st)).unwrap();
+        }
 
         // Closing the overlay clears the geometry.
         st.overlay = Overlay::None;
         st.clear_selection();
         terminal.draw(|f| draw(f, &mut st)).unwrap();
-        assert!(st.procs_list_rect.is_none() && st.procs_popup_rect.is_none());
+        assert!(st.procs_tab_rects.is_empty() && st.procs_popup_rect.is_none());
     }
 
     #[test]
@@ -450,7 +477,7 @@ mod tests {
         // Follows the tail; scrolling up shows an indicator and holds still.
         st.push_shell_output(id, (0..5_000).map(|i| format!("line{i}")).collect());
         let rows = render(&mut st);
-        assert!(has(&rows, "line4999") && !has(&rows, "more · End"));
+        assert!(has(&rows, "line4999") && !has(&rows, "more · G"));
         let Overlay::Shell(m) = &mut st.overlay else { panic!() };
         m.scroll_by(-3);
         let rows = render(&mut st);

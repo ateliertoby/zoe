@@ -341,136 +341,203 @@ pub(super) fn draw_model_picker_overlay(frame: &mut Frame, area: Rect, m: &Model
     frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
-pub(super) fn draw_procs_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &ProcsModal) {
-    let procs = &state.subprocesses;
-    let popup = centered_rect(80, 70, area);
-    frame.render_widget(Clear, popup);
+/// Max display columns of a process label inside a `/ps` tab pill.
+const PROC_TAB_LABEL_MAX: usize = 24;
 
-    let title = if procs.is_empty() {
-        " No running subprocesses (/ps) ".to_string()
-    } else {
-        format!(" Running subprocesses ({}) ", procs.len())
+/// Wrap log lines into `(row, join, style)` body rows `width` columns wide.
+fn wrap_log_rows(lines: &[String], width: usize, rows: &mut Vec<(String, WrapJoin, Style)>) {
+    for line in lines {
+        let line = expand_tabs(line);
+        if line.len() <= width {
+            // Display width never exceeds the byte length.
+            rows.push((line, WrapJoin::Newline, Style::default()));
+            continue;
+        }
+        for (i, row) in wrap_text(&line, width).into_iter().enumerate() {
+            let join = if i == 0 { WrapJoin::Newline } else { WrapJoin::Direct };
+            rows.push((row, join, Style::default()));
+        }
+    }
+}
+
+/// `$ <first command line>` on the left and `status` on the right, `width` columns wide.
+fn command_header(command: &str, status: String, color: Color, width: usize) -> Line<'static> {
+    let status_w = UnicodeWidthStr::width(status.as_str());
+    let cmd_w = width.saturating_sub(status_w + 2);
+    let first = expand_tabs(command.lines().next().unwrap_or(""));
+    let mut cmd = format!("$ {first}");
+    if UnicodeWidthStr::width(cmd.as_str()) > cmd_w || command.lines().count() > 1 {
+        cmd = truncate_with_ellipsis(&cmd, cmd_w);
+    }
+    let gap = width.saturating_sub(UnicodeWidthStr::width(cmd.as_str()) + status_w);
+    Line::from(vec![
+        Span::styled(cmd, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(status, Style::default().fg(color)),
+    ])
+}
+
+/// `/ps`: a live mini-terminal tailing the viewed subprocess, with a tab bar when there are
+/// several processes.
+pub(super) fn draw_procs_overlay(frame: &mut Frame, area: Rect, state: &mut AppState, m: &mut ProcsModal) {
+    let popup = centered_rect(88, 75, area);
+    frame.render_widget(Clear, popup);
+    let muted = Style::default().fg(Color::DarkGray);
+
+    // Owned tab data so `state` can be mutated below.
+    let tabs: Vec<(u32, String, String, bool)> = m
+        .tab_procs(&state.subprocesses)
+        .into_iter()
+        .map(|(p, exited)| (p.pid, p.label.clone(), p.elapsed.clone(), exited))
+        .collect();
+    let live = state.subprocesses.len();
+    let title = match tabs.len() {
+        0 => " No running subprocesses (/ps) ".to_string(),
+        1 => " Subprocess ".to_string(),
+        _ => format!(" Subprocesses ({live}) "),
     };
     let outer = RBlock::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(title);
     let inner = outer.inner(popup);
-    frame.render_widget(outer, popup);
-
-    let detail_h = if m.log_open {
-        (inner.height * 3 / 5).clamp(4, 24)
-    } else {
-        0
-    };
+    let tabs_h = u16::from(tabs.len() >= 2);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(2),
-            Constraint::Length(detail_h),
-            Constraint::Length(1),
+            Constraint::Length(tabs_h), // Tab bar
+            Constraint::Length(1),      // Header
+            Constraint::Length(1),      // Divider
+            Constraint::Min(1),         // Output
+            Constraint::Length(1),      // Footer
         ])
+        .horizontal_margin(1)
         .split(inner);
+    let (tab_bar, header, divider, body, footer) =
+        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+    let width = body.width as usize;
 
-    let muted = Style::default().fg(Color::DarkGray);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if procs.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  (nothing running under this zoe)",
-            muted,
-        )));
-    }
-    for (idx, p) in procs.iter().enumerate() {
-        let is_sel = idx == m.selected;
-        let cursor = if is_sel { "▸" } else { " " };
-        let style = if is_sel {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        let mut spans = vec![Span::styled(
-            format!(" {cursor} [{}]  {:>6}  {}", p.pid, p.elapsed, p.label),
-            style,
-        )];
-        if p.log_path.is_some() {
-            spans.push(Span::styled("  [log]", Style::default().fg(Color::Cyan)));
-        }
-        lines.push(Line::from(spans));
-    }
-    let list = chunks[0];
-    let scroll = (m.selected + 1).saturating_sub(list.height as usize);
-    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
-
-    if m.log_open && detail_h > 0 {
-        let selected = procs.get(m.selected);
-        let kind = if selected.is_some_and(|p| p.log_path.is_some()) {
-            "live log"
-        } else {
-            "details"
-        };
-        let pane = RBlock::default()
-            .borders(Borders::TOP)
-            .border_style(muted)
-            .title(format!(
-                " {kind}{} ",
-                selected.map(|p| format!(" · PID {}", p.pid)).unwrap_or_default()
-            ));
-        let pane_inner = pane.inner(chunks[1]);
-        frame.render_widget(pane, chunks[1]);
-        let mut body: Vec<Line<'static>> = Vec::new();
-        if let Some(p) = selected {
-            body.push(Line::from(Span::styled(
-                format!("  PID {} · PPID {} · {}", p.pid, p.ppid, p.elapsed),
-                muted,
-            )));
-            let wrap_w = (pane_inner.width as usize).saturating_sub(4).max(1);
-            for row in wrap_text(&p.command, wrap_w) {
-                body.push(Line::from(Span::styled(
-                    format!("  {row}"),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                )));
-            }
-            if p.log_path.is_none() {
-                body.push(Line::from(Span::styled(
-                    "  (no live log — only ! commands and zoe delegate/review stream logs)",
-                    muted,
-                )));
-            } else if m.log_lines.is_empty() {
-                body.push(Line::from(Span::styled("  (log is empty so far)", muted)));
+    // Tab bar: `[● label elapsed]` pills, labels shrunk until they all fit.
+    let mut pills: Vec<(u32, String, Style)> = Vec::new();
+    if tabs_h == 1 {
+        let text = |label_w: usize, (_, label, elapsed, exited): &(u32, String, String, bool)| {
+            let label = if UnicodeWidthStr::width(label.as_str()) > label_w {
+                truncate_with_ellipsis(label, label_w)
             } else {
-                // Keep the command visible and show the newest log lines in the remaining rows.
-                let room = (pane_inner.height as usize).saturating_sub(body.len()).max(1);
-                let skip = m.log_lines.len().saturating_sub(room);
-                body.extend(
-                    m.log_lines[skip..]
-                        .iter()
-                        .map(|l| Line::from(Span::raw(format!("  {l}")))),
-                );
-            }
+                label.clone()
+            };
+            if *exited { format!("[✓ {label}]") } else { format!("[● {label} {elapsed}]") }
+        };
+        let total = |label_w: usize| -> usize {
+            tabs.iter()
+                .map(|t| UnicodeWidthStr::width(text(label_w, t).as_str()) + 1)
+                .sum()
+        };
+        let label_w = (4..=PROC_TAB_LABEL_MAX)
+            .rev()
+            .find(|&w| total(w) <= tab_bar.width as usize + 1)
+            .unwrap_or(4);
+        for t in &tabs {
+            let style = if Some(t.0) == m.selected_pid {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else if t.3 {
+                muted
+            } else {
+                Style::default().fg(Color::White)
+            };
+            pills.push((t.0, text(label_w, t), style));
         }
-        frame.render_widget(Paragraph::new(body), pane_inner);
+        // Still too wide: start the bar late enough that the selected pill is visible.
+        let sel = pills.iter().position(|(pid, ..)| Some(*pid) == m.selected_pid).unwrap_or(0);
+        let mut start = 0;
+        let span = |a: usize, b: usize| -> usize {
+            pills[a..=b].iter().map(|(_, t, _)| UnicodeWidthStr::width(t.as_str()) + 1).sum()
+        };
+        while start < sel && span(start, sel) > tab_bar.width as usize + 1 {
+            start += 1;
+        }
+        let mut x = tab_bar.x;
+        let right = tab_bar.x + tab_bar.width;
+        for (pid, text, style) in pills.drain(start..) {
+            let w = UnicodeWidthStr::width(text.as_str()) as u16;
+            if x + w > right {
+                break;
+            }
+            let rect = Rect { x, y: tab_bar.y, width: w, height: 1 };
+            frame.render_widget(Paragraph::new(Span::styled(text, style)), rect);
+            state.procs_tab_rects.push((x, tab_bar.y, w, 1, pid));
+            x += w + 1;
+        }
     }
 
-    let footer = Line::from(vec![
-        Span::styled(" ↑/↓ ", Style::default().fg(Color::Cyan)),
-        Span::raw("select  "),
-        Span::styled("Enter ", Style::default().fg(Color::Green)),
-        Span::raw(if m.log_open { "hide details  " } else { "details/log  " }),
-        Span::styled("c ", Style::default().fg(Color::Cyan)),
-        Span::raw("copy  "),
-        Span::styled("k ", Style::default().fg(Color::Red)),
-        Span::raw("kill (SIGTERM)  "),
-        Span::styled("Esc/q ", Style::default().fg(Color::DarkGray)),
-        Span::raw("close"),
-    ]);
-    frame.render_widget(Paragraph::new(footer), chunks[2]);
+    let mut rows: Vec<(String, WrapJoin, Style)> = Vec::new();
+    let header_line = match m.viewed.as_ref() {
+        Some(p) => {
+            let (status, color) = if m.exited {
+                (format!("PID {} · ✓ exited ({})", p.pid, p.elapsed), Color::Green)
+            } else {
+                (format!("PID {} · ● {}", p.pid, p.elapsed), Color::Cyan)
+            };
+            if p.log_path.is_some() {
+                wrap_log_rows(&m.log_lines, width, &mut rows);
+                if rows.is_empty() {
+                    let text = if m.exited { "(no output)" } else { "(waiting for output…)" };
+                    rows.push((text.into(), WrapJoin::Newline, muted));
+                }
+            } else {
+                let info = format!("PID {} · PPID {} · {}", p.pid, p.ppid, p.elapsed);
+                rows.push((info, WrapJoin::Newline, muted));
+                let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+                for (i, row) in wrap_text(&p.command, width.max(1)).into_iter().enumerate() {
+                    let join = if i == 0 { WrapJoin::Newline } else { WrapJoin::Direct };
+                    rows.push((row, join, bold));
+                }
+                rows.push((
+                    "(no live log — only ! commands and zoe delegate/review stream logs)".into(),
+                    WrapJoin::Newline,
+                    muted,
+                ));
+            }
+            command_header(&p.command, status, color, header.width as usize)
+        }
+        None => Line::from(Span::styled("(nothing running under this zoe)", muted)),
+    };
 
-    state.procs_list_rect = Some((list.x, list.y, list.width, list.height, scroll));
+    m.sync_layout(rows.len(), body.height as usize);
+    let below = m.max_scroll - m.scroll;
+    let outer = if below > 0 {
+        outer.title_bottom(Line::from(format!(" ↓ {below} more · G to follow ")).right_aligned())
+    } else {
+        outer
+    };
+    frame.render_widget(outer, popup);
+    frame.render_widget(Paragraph::new(header_line), header);
+    frame.render_widget(
+        Paragraph::new(Span::styled("─".repeat(divider.width as usize), muted)),
+        divider,
+    );
+    let visible: Vec<(String, WrapJoin, Style)> =
+        rows.into_iter().skip(m.scroll).take(m.page).collect();
+    let lines: Vec<Line<'_>> = visible
+        .iter()
+        .map(|(text, _, style)| Line::from(Span::styled(text.as_str(), *style)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), body);
+
+    let mut hint = String::new();
+    if tabs.len() >= 2 {
+        hint.push_str("←/→ switch · ");
+    }
+    hint.push_str("↑↓/Space/b scroll · G follow · c copy");
+    if m.viewed.is_some() && !m.exited {
+        hint.push_str(" · k kill");
+    }
+    hint.push_str(" · Esc close");
+    frame.render_widget(Paragraph::new(Span::styled(hint, muted)), footer);
+
     state.procs_popup_rect = Some((popup.x, popup.y, popup.width, popup.height));
     capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
+    register_body_rows_for_copy(state, area, popup, header, body, &visible);
 }
 
 /// Live output panel of a `! <cmd>` job.
@@ -512,40 +579,13 @@ pub(super) fn draw_shell_overlay(frame: &mut Frame, area: Rect, state: &mut AppS
                 Some(true) => (format!("✓ {desc} · {elapsed}"), Color::Green),
                 _ => (format!("✗ {desc} · {elapsed}"), Color::Red),
             };
-            let status_w = UnicodeWidthStr::width(status.as_str());
-            let cmd_w = (header.width as usize).saturating_sub(status_w + 2);
-            let first: String = expand_tabs(job.command.lines().next().unwrap_or(""));
-            let mut cmd = format!("$ {first}");
-            if UnicodeWidthStr::width(cmd.as_str()) > cmd_w || job.command.lines().count() > 1 {
-                cmd = truncate_with_ellipsis(&cmd, cmd_w);
-            }
-            let gap = (header.width as usize)
-                .saturating_sub(UnicodeWidthStr::width(cmd.as_str()) + status_w);
-            header_line = Line::from(vec![
-                Span::styled(
-                    cmd,
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(status, Style::default().fg(color)),
-            ]);
+            header_line = command_header(&job.command, status, color, header.width as usize);
 
             if job.truncated_lines > 0 {
                 let banner = format!("(… {} earlier lines trimmed)", job.truncated_lines);
                 rows.push((banner, WrapJoin::Newline, muted));
             }
-            for line in &job.lines {
-                let line = expand_tabs(line);
-                if line.len() <= width {
-                    // Display width never exceeds the byte length.
-                    rows.push((line, WrapJoin::Newline, Style::default()));
-                    continue;
-                }
-                for (i, row) in wrap_text(&line, width).into_iter().enumerate() {
-                    let join = if i == 0 { WrapJoin::Newline } else { WrapJoin::Direct };
-                    rows.push((row, join, Style::default()));
-                }
-            }
+            wrap_log_rows(&job.lines, width, &mut rows);
             if rows.is_empty() {
                 let text = if running { "(running…)" } else { "(no output)" };
                 rows.push((text.into(), WrapJoin::Newline, muted));
@@ -556,7 +596,7 @@ pub(super) fn draw_shell_overlay(frame: &mut Frame, area: Rect, state: &mut AppS
     m.sync_layout(rows.len(), body.height as usize);
     let below = m.max_scroll - m.scroll;
     let outer = if below > 0 {
-        outer.title_bottom(Line::from(format!(" ↓ {below} more · End to follow ")).right_aligned())
+        outer.title_bottom(Line::from(format!(" ↓ {below} more · G to follow ")).right_aligned())
     } else {
         outer
     };
@@ -570,14 +610,27 @@ pub(super) fn draw_shell_overlay(frame: &mut Frame, area: Rect, state: &mut AppS
         .collect();
     frame.render_widget(Paragraph::new(lines), body);
     let hint = if running {
-        "Esc hide (keeps running) · k / Ctrl+C stop · c copy · ↑↓/wheel scroll · drag copy"
+        "Esc hide (keeps running) · k / Ctrl+C stop · c copy · ↑↓/Space/b scroll · G follow"
     } else {
-        "Esc close · c copy · ↑↓/wheel scroll · drag copy"
+        "Esc close · c copy · ↑↓/Space/b scroll · G follow · drag copy"
     };
     frame.render_widget(Paragraph::new(Span::styled(hint, muted)), footer);
 
     // Drag-copy yields the output verbatim: no borders, no text beside the popup, no soft wraps.
     capture_rows_for_copy(frame, area, state, popup.y, popup.y + popup.height);
+    register_body_rows_for_copy(state, area, popup, header, body, &visible);
+}
+
+/// After [`capture_rows_for_copy`], make drag-copy over a terminal-style popup yield the body
+/// rows verbatim (original soft-wrap joins), keep the header row, and skip all other rows.
+fn register_body_rows_for_copy(
+    state: &mut AppState,
+    area: Rect,
+    popup: Rect,
+    header: Rect,
+    body: Rect,
+    visible: &[(String, WrapJoin, Style)],
+) {
     let gutter = (body.x - area.x) as usize;
     for y in popup.y..popup.y + popup.height {
         let row = (y - area.y) as usize;

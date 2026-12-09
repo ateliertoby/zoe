@@ -669,59 +669,151 @@ pub struct RowCopyMeta {
     pub tail_cols: usize,
 }
 
-/// `/ps` overlay: running subprocesses, with an optional live log tail of the selection.
-#[derive(Debug, Clone, Default)]
+/// `/ps` overlay: a live mini-terminal tailing one subprocess's log, with a tab per process.
+#[derive(Debug, Clone)]
 pub struct ProcsModal {
-    pub selected: usize,
-    /// PID of the selected row, so the selection follows the process across re-scans.
+    /// PID of the viewed process, so the view follows it across re-scans.
     pub selected_pid: Option<u32>,
-    pub log_open: bool,
+    /// Snapshot of the viewed process, kept after it exits so the operator can finish reading.
+    pub viewed: Option<SubprocessInfo>,
+    /// `viewed` is no longer running (no longer in `AppState::subprocesses`).
+    pub exited: bool,
     pub log_lines: Vec<String>,
+    /// First visible wrapped row (kept at the bottom while `follow`).
+    pub scroll: usize,
+    /// Largest valid `scroll` as of the most recent draw.
+    pub max_scroll: usize,
+    /// Visible body rows as of the most recent draw.
+    pub page: usize,
+    pub follow: bool,
+}
+
+impl Default for ProcsModal {
+    fn default() -> Self {
+        Self {
+            selected_pid: None,
+            viewed: None,
+            exited: false,
+            log_lines: Vec::new(),
+            scroll: 0,
+            max_scroll: 0,
+            page: 0,
+            follow: true,
+        }
+    }
 }
 
 impl ProcsModal {
+    /// View the newest process (`procs` is oldest-first).
     pub fn new(procs: &[SubprocessInfo]) -> Self {
         let mut m = Self::default();
         m.sync(procs);
         m
     }
 
-    /// Re-anchor the selection on `selected_pid` after the process list changed.
-    pub fn sync(&mut self, procs: &[SubprocessInfo]) {
-        if let Some(idx) = self
-            .selected_pid
-            .and_then(|pid| procs.iter().position(|p| p.pid == pid))
+    /// `(process, is_exited)` per tab in display order: newest first, with the exited
+    /// process still being viewed pinned at the front.
+    pub fn tab_procs<'a>(&'a self, procs: &'a [SubprocessInfo]) -> Vec<(&'a SubprocessInfo, bool)> {
+        let mut tabs = Vec::with_capacity(procs.len() + 1);
+        if self.exited
+            && let Some(v) = &self.viewed
         {
-            self.selected = idx;
+            tabs.push((v, true));
+        }
+        tabs.extend(procs.iter().rev().map(|p| (p, false)));
+        tabs
+    }
+
+    /// Re-anchor on `selected_pid` after the process list changed. An exited process stays
+    /// on screen (with its last output) until the operator moves on.
+    pub fn sync(&mut self, procs: &[SubprocessInfo]) {
+        if let Some(live) = self
+            .selected_pid
+            .and_then(|pid| procs.iter().find(|p| p.pid == pid))
+        {
+            self.viewed = Some(live.clone());
+            self.exited = false;
+        } else if self.viewed.is_some() {
+            self.exited = true;
+        } else if let Some(p) = procs.last() {
+            self.selected_pid = Some(p.pid);
+            self.viewed = Some(p.clone());
+            self.exited = false;
+            self.follow = true;
+            self.scroll = 0;
+        }
+    }
+
+    /// Switch to the live process `pid`; returns whether the view changed.
+    pub fn select_pid(&mut self, procs: &[SubprocessInfo], pid: u32) -> bool {
+        if self.selected_pid == Some(pid) {
+            return false;
+        }
+        let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+            return false;
+        };
+        self.selected_pid = Some(pid);
+        self.viewed = Some(p.clone());
+        self.exited = false;
+        self.log_lines.clear();
+        self.scroll = 0;
+        self.follow = true;
+        true
+    }
+
+    /// Move `delta` tabs (wrapping around when `wrap`, else clamping); returns whether the
+    /// view changed.
+    pub fn step_tab(&mut self, procs: &[SubprocessInfo], delta: isize, wrap: bool) -> bool {
+        let tabs = self.tab_procs(procs);
+        if tabs.is_empty() {
+            return false;
+        }
+        let n = tabs.len() as isize;
+        let cur = self
+            .selected_pid
+            .and_then(|pid| tabs.iter().position(|(p, _)| p.pid == pid))
+            .unwrap_or(0) as isize;
+        let next = if wrap {
+            (cur + delta).rem_euclid(n)
         } else {
-            if self.selected_pid.is_some() {
-                // The process we were tailing exited.
-                self.log_open = false;
-                self.log_lines.clear();
-            }
-            self.selected = self.selected.min(procs.len().saturating_sub(1));
+            (cur + delta).clamp(0, n - 1)
+        };
+        let (target, exited) = tabs[next as usize];
+        if exited {
+            return false;
         }
-        self.selected_pid = procs.get(self.selected).map(|p| p.pid);
+        let pid = target.pid;
+        self.select_pid(procs, pid)
     }
 
-    pub fn move_by(&mut self, procs: &[SubprocessInfo], delta: isize) {
-        if procs.is_empty() {
-            return;
-        }
-        let next = self.selected.saturating_add_signed(delta).min(procs.len() - 1);
-        if next != self.selected {
-            self.selected = next;
-            self.selected_pid = Some(procs[next].pid);
-            self.log_lines.clear();
-        }
-    }
-
-    /// Log file to tail for the selected process, when the tail pane is open.
+    /// Log file to tail for the viewed process (none once it exited).
     pub fn tail_path(&self, procs: &[SubprocessInfo]) -> Option<PathBuf> {
-        if !self.log_open {
+        if self.exited {
             return None;
         }
-        procs.get(self.selected).and_then(|p| p.log_path.clone())
+        let pid = self.selected_pid?;
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.log_path.clone())
+    }
+
+    /// Scrolling up stops following; reaching the bottom resumes it.
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll = self.scroll.saturating_add_signed(delta).min(self.max_scroll);
+        self.follow = delta >= 0 && self.scroll >= self.max_scroll;
+    }
+
+    /// Re-clamp after layout found `total_rows` wrapped rows in a `page`-row viewport.
+    pub fn sync_layout(&mut self, total_rows: usize, page: usize) {
+        self.page = page;
+        self.max_scroll = total_rows.saturating_sub(page);
+        self.follow |= self.max_scroll == 0;
+        self.scroll = if self.follow {
+            self.max_scroll
+        } else {
+            self.scroll.min(self.max_scroll)
+        };
     }
 }
 
@@ -950,8 +1042,8 @@ pub struct AppState {
     pub procs_pill_span: Option<(usize, u16, u16)>,
     /// Ask the event loop to re-scan subprocesses now (e.g. `/ps` opened, kill requested).
     pub procs_rescan: bool,
-    /// `/ps` process list area from the most recent draw: `(x, y, width, height, scroll)`.
-    pub procs_list_rect: Option<(u16, u16, u16, u16, usize)>,
+    /// `/ps` tab pills from the most recent draw: `(x, y, width, height, pid)`.
+    pub procs_tab_rects: Vec<(u16, u16, u16, u16, u32)>,
     /// `/ps` popup outer area from the most recent draw: `(x, y, width, height)`.
     pub procs_popup_rect: Option<(u16, u16, u16, u16)>,
     /// `/ps` kill to perform (off the event loop) on the next scan.
@@ -1072,7 +1164,7 @@ impl AppState {
             subprocesses: Vec::new(),
             procs_pill_span: None,
             procs_rescan: false,
-            procs_list_rect: None,
+            procs_tab_rects: Vec::new(),
             procs_popup_rect: None,
             pending_kill: None,
             pending_shell_cmd: None,
@@ -1465,9 +1557,8 @@ impl AppState {
         true
     }
 
-    /// Plain (non-drag) left click while `/ps` is open, at screen `(row, col)`: clicking a
-    /// process row selects it and opens its details (clicking the selected row toggles them);
-    /// clicking outside the popup closes the overlay.
+    /// Plain (non-drag) left click while `/ps` is open, at screen `(row, col)`: clicking a tab
+    /// pill switches to that process; clicking outside the popup closes the overlay.
     pub fn procs_click(&mut self, row: usize, col: u16) {
         let Overlay::Procs(modal) = &mut self.overlay else {
             return;
@@ -1476,19 +1567,12 @@ impl AppState {
         let inside = |(x, y, w, h): (u16, u16, u16, u16)| {
             col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
         };
-        if let Some((x, y, w, h, scroll)) = self.procs_list_rect
-            && inside((x, y, w, h))
+        if let Some(&(.., pid)) = self
+            .procs_tab_rects
+            .iter()
+            .find(|&&(x, y, w, h, _)| inside((x, y, w, h)))
         {
-            let idx = scroll + (row - y) as usize;
-            if idx < self.subprocesses.len() {
-                if modal.selected == idx {
-                    modal.log_open = !modal.log_open;
-                } else {
-                    modal.selected = idx;
-                    modal.selected_pid = Some(self.subprocesses[idx].pid);
-                    modal.log_open = true;
-                }
-                modal.log_lines.clear();
+            if modal.select_pid(&self.subprocesses, pid) {
                 self.procs_rescan = true;
             }
             return;
@@ -4114,49 +4198,85 @@ mod tests {
     }
 
     #[test]
-    fn procs_click_selects_toggles_and_closes() {
+    fn procs_click_switches_tabs_and_closes() {
         let mut s = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[]);
         s.set_subprocesses(vec![proc(1, "a"), proc(2, "b"), proc(3, "c")]);
         s.overlay = Overlay::Procs(ProcsModal::new(&s.subprocesses));
         s.procs_popup_rect = Some((10, 5, 60, 20));
-        // List starts at row 6, scrolled by one row: screen row 6 is process index 1.
-        s.procs_list_rect = Some((11, 6, 58, 2, 1));
+        // Newest-first pills on row 6.
+        s.procs_tab_rects = vec![(11, 6, 8, 1, 3), (20, 6, 8, 1, 2), (29, 6, 8, 1, 1)];
         let modal = |s: &AppState| match &s.overlay {
-            Overlay::Procs(m) => (m.selected, m.selected_pid, m.log_open),
+            Overlay::Procs(m) => (m.selected_pid, m.viewed.as_ref().map(|p| p.pid), m.exited),
             _ => panic!("overlay closed"),
         };
+        assert_eq!(modal(&s), (Some(3), Some(3), false), "opens on the newest process");
 
-        s.procs_click(6, 20);
-        assert_eq!(modal(&s), (1, Some(2), true), "click selects and opens details");
+        s.procs_click(6, 22);
+        assert_eq!(modal(&s), (Some(2), Some(2), false));
         assert!(s.procs_rescan);
-        s.procs_click(6, 20);
-        assert_eq!(modal(&s), (1, Some(2), false), "click on selected row toggles");
-        s.procs_click(7, 20);
-        assert_eq!(modal(&s), (2, Some(3), true));
-        // Inside the popup but past the list / below the last process: no-op.
+        s.procs_rescan = false;
+        s.procs_click(6, 22);
+        assert!(!s.procs_rescan, "clicking the selected tab is a no-op");
+        s.procs_click(6, 30);
+        assert_eq!(modal(&s), (Some(1), Some(1), false));
+        // Inside the popup but off the pills: no-op.
         s.procs_click(15, 20);
-        assert_eq!(modal(&s), (2, Some(3), true));
+        assert_eq!(modal(&s), (Some(1), Some(1), false));
         s.procs_click(2, 2);
         assert!(matches!(s.overlay, Overlay::None), "click outside closes /ps");
     }
 
     #[test]
-    fn procs_modal_follows_selected_pid() {
+    fn procs_modal_keeps_exited_process_until_switched() {
         let mut s = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[]);
         s.set_subprocesses(vec![proc(1, "a"), proc(2, "b"), proc(3, "c")]);
         s.overlay = Overlay::Procs(ProcsModal::new(&s.subprocesses));
-        if let Overlay::Procs(m) = &mut s.overlay {
-            m.move_by(&s.subprocesses, 1);
-            m.log_open = true;
-            assert_eq!(m.selected_pid, Some(2));
-            assert!(m.tail_path(&s.subprocesses).is_none(), "no log file");
-        }
-        s.set_subprocesses(vec![proc(2, "b"), proc(3, "c")]);
-        let Overlay::Procs(m) = &s.overlay else { unreachable!() };
-        assert_eq!((m.selected, m.selected_pid, m.log_open), (0, Some(2), true));
-        s.set_subprocesses(vec![proc(3, "c")]);
-        let Overlay::Procs(m) = &s.overlay else { unreachable!() };
-        assert_eq!((m.selected, m.selected_pid, m.log_open), (0, Some(3), false));
+        let Overlay::Procs(m) = &mut s.overlay else { unreachable!() };
+        assert!(m.follow && !m.exited);
+        let order: Vec<u32> = m.tab_procs(&s.subprocesses).iter().map(|(p, _)| p.pid).collect();
+        assert_eq!(order, [3, 2, 1], "tabs are newest-first");
+        assert!(m.step_tab(&s.subprocesses, 1, false));
+        assert_eq!(m.selected_pid, Some(2));
+        assert!(m.tail_path(&s.subprocesses).is_none(), "no log file");
+        m.log_lines = vec!["last words".into()];
+
+        s.set_subprocesses(vec![proc(1, "a"), proc(3, "c")]);
+        let Overlay::Procs(m) = &mut s.overlay else { unreachable!() };
+        assert!(m.exited);
+        assert_eq!(m.viewed.as_ref().map(|p| p.pid), Some(2));
+        assert_eq!(m.log_lines, ["last words"]);
+        let tabs: Vec<(u32, bool)> =
+            m.tab_procs(&s.subprocesses).iter().map(|(p, e)| (p.pid, *e)).collect();
+        assert_eq!(tabs, [(2, true), (3, false), (1, false)]);
+
+        // Clamped steps stop at the edges; wrapping steps go around.
+        assert!(!m.step_tab(&s.subprocesses, -1, false));
+        assert!(m.step_tab(&s.subprocesses, -1, true));
+        assert_eq!((m.selected_pid, m.exited), (Some(1), false));
+        assert!(m.log_lines.is_empty() && m.follow);
+        let tabs: Vec<u32> = m.tab_procs(&s.subprocesses).iter().map(|(p, _)| p.pid).collect();
+        assert_eq!(tabs, [3, 1], "the exited tab is dropped once switched away");
+
+        // Opened while empty: the first process to start is picked up.
+        let mut m = ProcsModal::new(&[]);
+        assert!(m.viewed.is_none() && !m.step_tab(&[], 1, true));
+        m.sync(&[proc(7, "x")]);
+        assert_eq!((m.selected_pid, m.exited), (Some(7), false));
+    }
+
+    #[test]
+    fn procs_modal_scrolls_like_shell_modal() {
+        let mut m = ProcsModal::new(&[proc(1, "a")]);
+        m.sync_layout(100, 10);
+        assert_eq!((m.scroll, m.max_scroll, m.follow), (90, 90, true));
+        m.scroll_by(-5);
+        assert_eq!((m.scroll, m.follow), (85, false));
+        m.sync_layout(120, 10);
+        assert_eq!(m.scroll, 85, "scrolled back stays put while output grows");
+        m.scroll_by(isize::MIN);
+        assert_eq!(m.scroll, 0);
+        m.scroll_by(isize::MAX);
+        assert_eq!((m.scroll, m.follow), (110, true));
     }
 
     #[test]
