@@ -496,6 +496,9 @@ pub struct SessionAcpState {
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    /// Opaque fingerprint of the `agy` account that owns the session (never the raw scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +575,8 @@ pub enum SessionEntry {
         context_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cached_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_fingerprint: Option<String>,
     },
     /// UI-only operator shell result, replayed into the timeline but never into model context.
     Notice {
@@ -785,6 +790,7 @@ impl Session {
                     workdir,
                     context_tokens,
                     cached_tokens,
+                    account_fingerprint,
                     ..
                 } => {
                     last_acp_session = session_id.zip(agent_key).map(|(session_id, agent_key)| {
@@ -794,6 +800,7 @@ impl Session {
                             workdir,
                             context_tokens,
                             cached_tokens,
+                            account_fingerprint,
                         }
                     });
                 }
@@ -897,6 +904,7 @@ impl Session {
             workdir: s.and_then(|s| s.workdir.clone()),
             context_tokens: s.and_then(|s| s.context_tokens),
             cached_tokens: s.and_then(|s| s.cached_tokens),
+            account_fingerprint: s.and_then(|s| s.account_fingerprint.clone()),
         })?;
         self.last_acp_session = state;
         Ok(())
@@ -1977,6 +1985,7 @@ mod tests {
             workdir: Some(PathBuf::from("/w")),
             context_tokens: Some(42_000),
             cached_tokens: Some(40_000),
+            account_fingerprint: None,
         }
     }
 
@@ -1989,7 +1998,13 @@ mod tests {
         s.push(Message::user_text("hi")).unwrap();
         s.record_acp_session(Some(acp_state("r1"))).unwrap();
         // Absent optional fields round-trip as `None`.
-        let bare = SessionAcpState { workdir: None, context_tokens: None, cached_tokens: None, ..acp_state("r2") };
+        let bare = SessionAcpState {
+            workdir: None,
+            context_tokens: None,
+            cached_tokens: None,
+            account_fingerprint: None,
+            ..acp_state("r2")
+        };
         s.record_acp_session(Some(bare.clone())).unwrap();
         assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), Some(&bare));
         s.record_acp_session(Some(acp_state("r3"))).unwrap();
@@ -2013,9 +2028,35 @@ mod tests {
             workdir: None,
             context_tokens: None,
             cached_tokens: None,
+            account_fingerprint: None,
         })
         .unwrap();
         assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), None);
+    }
+
+    #[test]
+    fn acp_session_account_fingerprint_persists_and_legacy_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = Session::create(&dir, tmp.path(), "m").unwrap();
+        s.push(Message::user_text("hi")).unwrap();
+        let tagged = SessionAcpState { account_fingerprint: Some("a1b2c3".into()), ..acp_state("r1") };
+        s.record_acp_session(Some(tagged.clone())).unwrap();
+        assert_eq!(Session::open(s.path()).unwrap().last_acp_session(), Some(&tagged));
+
+        // A pre-fingerprint log line (no `account_fingerprint` key) still resumes, as `None`.
+        let mut f = fs::OpenOptions::new().append(true).open(s.path()).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            f,
+            r#"{{"kind":"acp_session","ts_unix_ms":5,"session_id":"legacy","agent_key":"[\"agy\",[\"acp\"]]"}}"#
+        )
+        .unwrap();
+        drop(f);
+        let reopened = Session::open(s.path()).unwrap();
+        let st = reopened.last_acp_session().expect("legacy entry resumes");
+        assert_eq!(st.session_id, "legacy");
+        assert_eq!(st.account_fingerprint, None);
     }
 
     #[test]

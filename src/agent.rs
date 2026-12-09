@@ -1,4 +1,4 @@
-use crate::acp::AcpClient;
+use crate::acp::{AcpAccountChange, AcpClient};
 use crate::claude::ClaudeClient;
 use crate::config::{ProviderKind, ResolvedModel};
 use crate::physics::PhysicsRuntime;
@@ -218,6 +218,17 @@ pub struct Agent {
     defer_soft_compact: bool,
     /// Base backoff delay for transient harness retries (overridable in unit tests).
     retry_base_delay: std::time::Duration,
+    /// `(text, is_error)` notices raised while building the agent, drained by the UI.
+    pending_startup_notices: Vec<(String, bool)>,
+}
+
+/// Operator-facing report of an `agy` account change detected mid-run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountNotice {
+    pub text: String,
+    pub is_error: bool,
+    /// The new account may have a different plan: refetch the quota display.
+    pub refresh_quota: bool,
 }
 
 impl Agent {
@@ -263,6 +274,7 @@ impl Agent {
             last_cached_tokens: 0,
             defer_soft_compact: false,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            pending_startup_notices: Vec::new(),
         };
         agent.refresh_prompts();
         agent.restore_acp_session();
@@ -280,12 +292,63 @@ impl Agent {
                 if saved.agent_key == acp.agent_key()
                     && saved.workdir.as_deref() == Some(self.workdir.as_path()) =>
             {
+                // The remote session belongs to the account that created it: never resume it
+                // under another one (or none). Legacy entries without a fingerprint resume.
+                let notice = match (saved.account_fingerprint.as_deref(), acp.account_fingerprint()) {
+                    (Some(old), Some(new)) if old != new => Some((
+                        format!("↻ agy account switched (#{old} → #{new}) — cleared saved agent session"),
+                        false,
+                    )),
+                    (Some(old), None) => {
+                        Some((format!("⚠ agy logged out (was #{old}) — cleared saved agent session"), true))
+                    }
+                    _ => None,
+                };
+                if let Some(notice) = notice {
+                    self.forget_acp_session();
+                    self.pending_startup_notices.push(notice);
+                    return;
+                }
                 acp.set_resume_session_id(Some(saved.session_id));
                 self.last_input_tokens = saved.context_tokens.unwrap_or(0);
                 self.last_cached_tokens = saved.cached_tokens.unwrap_or(0);
             }
             _ => self.forget_acp_session(),
         }
+    }
+
+    /// Notices raised while building the agent (e.g. a saved session dropped after an `agy`
+    /// account change), for the UI to show once.
+    pub fn take_startup_notices(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.pending_startup_notices)
+    }
+
+    /// Detect an `agy` login change since the last check. The old subprocess group and remote
+    /// session are dropped; the local conversation stays, so the next turn hands it off to a
+    /// fresh `session/new` under the new account.
+    pub fn reconcile_acp_account(&mut self) -> Option<AccountNotice> {
+        let Backend::Acp(acp) = &mut self.backend else {
+            return None;
+        };
+        let change = acp.check_account_change()?;
+        self.forget_acp_session();
+        Some(match change {
+            AcpAccountChange::Switched { old, new } => AccountNotice {
+                text: format!("↻ agy account switched (#{old} → #{new}) — cleared old session"),
+                is_error: false,
+                refresh_quota: true,
+            },
+            AcpAccountChange::LoggedOut { old } => AccountNotice {
+                text: format!("⚠ agy logged out (#{old}) — stopped old agent session"),
+                is_error: true,
+                refresh_quota: false,
+            },
+            AcpAccountChange::SignedIn { new } => AccountNotice {
+                text: format!("✓ agy signed in (#{new})"),
+                is_error: false,
+                refresh_quota: true,
+            },
+        })
     }
 
     /// Invalidate the persisted ACP session so a later reload never resumes it.
@@ -691,6 +754,7 @@ impl Agent {
     /// On ACP, a transient failure that leaves the session dead (e.g. an in-band `⚠ NOT_FOUND`)
     /// is retried once on a fresh session reseeded from the zoe context.
     async fn acp_oneshot(&mut self, instruction: &str) -> Result<String> {
+        let _ = self.reconcile_acp_account();
         self.seed_acp_session();
         let (sink, _) = mpsc::unbounded_channel();
         let text = match &mut self.backend {
@@ -1213,6 +1277,9 @@ impl Agent {
         if *cancel.borrow() {
             return Err(TurnCancelled::new().into());
         }
+        if let Some(note) = self.reconcile_acp_account() {
+            let _ = events.send(AgentEvent::Notice(note.text));
+        }
         self.seed_acp_session();
         self.push_prompt(user_prompt, &events)?;
 
@@ -1313,6 +1380,7 @@ impl Agent {
                 workdir: Some(self.workdir.clone()),
                 context_tokens: used,
                 cached_tokens: cached,
+                account_fingerprint: acp.account_fingerprint().map(str::to_string),
             }));
         }
         self.finish_external_turn(turn.into_content_blocks(), used, &events)
@@ -2905,6 +2973,153 @@ mod tests {
             assert_eq!(acp_method_count(&log, "session/resume"), 0, "{case}");
             assert!(last_acp_prompt(&log).1.starts_with("[zoe harness]"), "{case}");
         }
+    }
+
+    /// Boot an ACP agent whose `agy` account scope is the test file `scope`, over a session
+    /// whose saved remote state carries `saved_fp`. Returns the agent and the scope file.
+    async fn boot_acp_with_account(
+        dir: &std::path::Path,
+        scope: Option<&str>,
+        saved_fp: Option<&str>,
+    ) -> (Agent, std::path::PathBuf) {
+        let workdir = dir.join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.join("store"), false).await.unwrap();
+        let scope_path = dir.join("credential-user-scope");
+        if let Some(sc) = scope {
+            std::fs::write(&scope_path, sc).unwrap();
+        }
+        let mut acp = AcpClient::new("python3", vec!["mock.py".into()], "m", None);
+        acp.set_account_scope_path_for_test(Some(scope_path.clone()));
+        let mut session = Session::create(&dir.join("sessions"), &workdir, "m").unwrap();
+        session.push(Message::user_text("earlier question")).unwrap();
+        session
+            .record_acp_session(Some(SessionAcpState {
+                session_id: "remote-1".into(),
+                agent_key: acp.agent_key(),
+                workdir: Some(workdir.clone()),
+                context_tokens: Some(4242),
+                cached_tokens: Some(42),
+                account_fingerprint: saved_fp.map(str::to_string),
+            }))
+            .unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let agent = Agent::with_backend(workdir, Backend::Acp(acp), Session::open(&path).unwrap(), physics);
+        (agent, scope_path)
+    }
+
+    fn fp_of(scope: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s");
+        std::fs::write(&p, scope).unwrap();
+        crate::acp::read_account_fingerprint(&p).unwrap()
+    }
+
+    #[tokio::test]
+    async fn acp_restore_drops_a_saved_session_from_another_agy_account() {
+        let (a, b) = (fp_of("scope-a"), fp_of("scope-b"));
+        // (current scope, saved fingerprint, resumes?, expected notice)
+        let cases: Vec<(Option<&str>, Option<&str>, bool, Option<(String, bool)>)> = vec![
+            (Some("scope-a"), Some(&a), true, None),
+            (Some("scope-a"), None, true, None), // legacy entry
+            (
+                Some("scope-b"),
+                Some(&a),
+                false,
+                Some((format!("↻ agy account switched (#{a} → #{b}) — cleared saved agent session"), false)),
+            ),
+            (
+                None,
+                Some(&a),
+                false,
+                Some((format!("⚠ agy logged out (was #{a}) — cleared saved agent session"), true)),
+            ),
+        ];
+        for (i, (scope, saved, resumes, notice)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut agent, _) = boot_acp_with_account(dir.path(), scope, saved).await;
+            assert_eq!(agent.session().last_acp_session().is_some(), resumes, "case {i}");
+            let usage = if resumes { (4242, 42) } else { (0, 0) };
+            assert_eq!((agent.last_input_tokens(), agent.last_cached_tokens()), usage, "case {i}");
+            assert_eq!(agent.take_startup_notices(), notice.into_iter().collect::<Vec<_>>(), "case {i}");
+            assert!(agent.take_startup_notices().is_empty(), "drained once");
+            assert_eq!(agent.session().context_messages().len(), 1, "local history kept, case {i}");
+            // Persisted: a later reload does not resurrect the dropped session either.
+            let reopened = Session::open(agent.session().path()).unwrap();
+            assert_eq!(reopened.last_acp_session().is_some(), resumes, "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_acp_account_drops_the_remote_session_but_keeps_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (fp_of("scope-a"), fp_of("scope-b"));
+        let (mut agent, scope) = boot_acp_with_account(dir.path(), Some("scope-a"), Some(&a)).await;
+        assert!(agent.session().last_acp_session().is_some());
+        assert_eq!(agent.reconcile_acp_account(), None, "unchanged");
+        assert!(agent.session().last_acp_session().is_some());
+
+        std::fs::write(&scope, "scope-b").unwrap();
+        assert_eq!(
+            agent.reconcile_acp_account(),
+            Some(AccountNotice {
+                text: format!("↻ agy account switched (#{a} → #{b}) — cleared old session"),
+                is_error: false,
+                refresh_quota: true,
+            })
+        );
+        assert_eq!(agent.session().last_acp_session(), None);
+        assert_eq!(Session::open(agent.session().path()).unwrap().last_acp_session(), None);
+        assert_eq!(agent.session().context_messages().len(), 1, "local history kept");
+        assert_eq!(agent.reconcile_acp_account(), None, "reported once");
+
+        std::fs::remove_file(&scope).unwrap();
+        assert_eq!(
+            agent.reconcile_acp_account(),
+            Some(AccountNotice {
+                text: format!("⚠ agy logged out (#{b}) — stopped old agent session"),
+                is_error: true,
+                refresh_quota: false,
+            })
+        );
+        std::fs::write(&scope, "scope-a").unwrap();
+        assert_eq!(
+            agent.reconcile_acp_account(),
+            Some(AccountNotice { text: format!("✓ agy signed in (#{a})"), is_error: false, refresh_quota: true })
+        );
+        assert_eq!(agent.session().context_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn acp_turn_after_an_account_switch_hands_off_to_a_fresh_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        let scope = dir.path().join("credential-user-scope");
+        std::fs::write(&scope, "scope-a").unwrap();
+        {
+            let Backend::Acp(acp) = &mut agent.backend else { panic!("not ACP") };
+            acp.set_account_scope_path_for_test(Some(scope.clone()));
+        }
+        run_turn(&mut agent, "hello").await;
+        let fp = |agent: &Agent| agent.session().last_acp_session().and_then(|s| s.account_fingerprint.clone());
+        assert_eq!(fp(&agent), Some(fp_of("scope-a")), "turns record the account");
+        assert!(acp_session_live(&mut agent));
+
+        std::fs::write(&scope, "scope-b").unwrap();
+        let events = run_turn(&mut agent, "after switch").await;
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("↻ agy account switched"))),
+            "{events:?}"
+        );
+        assert_eq!(acp_method_count(&log, "session/new"), 2);
+        assert_eq!(acp_method_count(&log, "session/resume"), 0);
+        let (_, text) = last_acp_prompt(&log);
+        assert!(text.contains("User: hello"), "local history handed off: {text}");
+        assert!(text.ends_with("after switch"), "{text}");
+        assert_eq!(fp(&agent), Some(fp_of("scope-b")));
     }
 
     #[tokio::test]

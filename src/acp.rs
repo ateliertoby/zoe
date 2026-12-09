@@ -12,6 +12,7 @@ use crate::provider::Usage;
 use crate::session::ContentBlock;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
@@ -459,6 +460,57 @@ pub struct AcpClient {
     next_id: u64,
     /// `thought_level` options last reported by the agent (`configOptions`); empty if unknown.
     available_efforts: Vec<String>,
+    /// `agy`'s opaque `credential-user-scope` file; `None` for non-`agy` agents.
+    account_scope_path: Option<PathBuf>,
+    /// Short hash of the scope file last observed (`None`: logged out or unknown).
+    account_fingerprint: Option<String>,
+}
+
+/// How the `agy` account changed since it was last observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpAccountChange {
+    Switched { old: String, new: String },
+    LoggedOut { old: String },
+    SignedIn { new: String },
+}
+
+/// Whether `cmd` launches `agy` (by basename, so absolute paths match too).
+pub fn is_agy_command(cmd: &str) -> bool {
+    let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
+    base == crate::config::AGY_COMMAND
+}
+
+/// Location of `agy`'s `credential-user-scope` file, which changes with the signed-in account.
+#[cfg(target_os = "macos")]
+pub fn default_agy_scope_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join("Library/Application Support/antigravity/credential-user-scope"))
+}
+
+/// Location of `agy`'s `credential-user-scope` file, which changes with the signed-in account.
+#[cfg(not(target_os = "macos"))]
+pub fn default_agy_scope_path() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        Some(x) => PathBuf::from(x),
+        None => PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join(".config"),
+    };
+    Some(base.join("antigravity/credential-user-scope"))
+}
+
+/// 6-hex-char FNV-1a fingerprint of the trimmed scope file; `None` if missing or empty.
+/// The raw scope content is never stored or logged.
+pub fn read_account_fingerprint(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(format!("{:06x}", (h ^ (h >> 32)) & 0x00ff_ffff))
 }
 
 /// Extract the `thought_level` option values from an ACP `configOptions` array, in order and
@@ -487,6 +539,8 @@ pub fn parse_thought_level_options(config_options: &Value) -> Option<Vec<String>
 
 impl AcpClient {
     pub fn new(command: &str, args: Vec<String>, model: &str, reasoning_effort: Option<String>) -> Self {
+        let account_scope_path = is_agy_command(command).then(default_agy_scope_path).flatten();
+        let account_fingerprint = account_scope_path.as_deref().and_then(read_account_fingerprint);
         Self {
             command: command.to_string(),
             args,
@@ -501,7 +555,38 @@ impl AcpClient {
             last_stderr: None,
             next_id: 1,
             available_efforts: Vec::new(),
+            account_scope_path,
+            account_fingerprint,
         }
+    }
+
+    /// Fingerprint of the `agy` account last observed (`None`: non-`agy`, logged out, unknown).
+    pub fn account_fingerprint(&self) -> Option<&str> {
+        self.account_fingerprint.as_deref()
+    }
+
+    /// Re-read the `agy` account scope; on a change, kill the old subprocess group and forget
+    /// the remote session (it belongs to the old account) and report the transition.
+    pub fn check_account_change(&mut self) -> Option<AcpAccountChange> {
+        let path = self.account_scope_path.as_deref()?;
+        let now = read_account_fingerprint(path);
+        if now == self.account_fingerprint {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.account_fingerprint, now.clone());
+        self.shutdown();
+        match (prev, now) {
+            (Some(old), Some(new)) => Some(AcpAccountChange::Switched { old, new }),
+            (Some(old), None) => Some(AcpAccountChange::LoggedOut { old }),
+            (None, Some(new)) => Some(AcpAccountChange::SignedIn { new }),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_account_scope_path_for_test(&mut self, path: Option<PathBuf>) {
+        self.account_fingerprint = path.as_deref().and_then(read_account_fingerprint);
+        self.account_scope_path = path;
     }
 
     pub fn from_resolved(r: &ResolvedModel) -> Self {
@@ -1628,5 +1713,71 @@ pub(crate) mod tests {
         assert_eq!(parse_thought_level_options(&json!([{"id": "thought_level", "options": []}])), None);
         assert_eq!(parse_thought_level_options(&json!([{"id": "model", "options": ["a"]}])), None);
         assert_eq!(parse_thought_level_options(&Value::Null), None);
+    }
+
+    #[test]
+    fn account_fingerprint_is_deterministic_trimmed_and_none_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("credential-user-scope");
+        assert_eq!(read_account_fingerprint(&p), None, "missing");
+        std::fs::write(&p, "  \n\t ").unwrap();
+        assert_eq!(read_account_fingerprint(&p), None, "blank");
+        std::fs::write(&p, "user-a@example").unwrap();
+        let a = read_account_fingerprint(&p).unwrap();
+        assert_eq!(a.len(), 6);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(!a.contains("user"), "raw scope must not leak");
+        std::fs::write(&p, "\n user-a@example \n").unwrap();
+        assert_eq!(read_account_fingerprint(&p).as_deref(), Some(a.as_str()), "trimmed");
+        std::fs::write(&p, "user-b@example").unwrap();
+        assert_ne!(read_account_fingerprint(&p).unwrap(), a);
+        // Pinned to the published FNV-1a 64 test vector for "a".
+        std::fs::write(&p, "a").unwrap();
+        let h: u64 = 0xaf63_dc4c_8601_ec8c;
+        assert_eq!(read_account_fingerprint(&p).unwrap(), format!("{:06x}", (h ^ (h >> 32)) & 0x00ff_ffff));
+    }
+
+    #[test]
+    fn check_account_change_reports_transitions_and_drops_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("credential-user-scope");
+        std::fs::write(&p, "scope-a").unwrap();
+        let mut acp = AcpClient::new("/opt/bin/agy", vec!["acp".into()], "m", None);
+        acp.set_account_scope_path_for_test(Some(p.clone()));
+        let a = acp.account_fingerprint().unwrap().to_string();
+        assert_eq!(acp.check_account_change(), None, "unchanged");
+
+        acp.session_id = Some("s1".into());
+        acp.set_resume_session_id(Some("r1".into()));
+        std::fs::write(&p, "scope-b").unwrap();
+        let b = read_account_fingerprint(&p).unwrap();
+        assert_eq!(acp.check_account_change(), Some(AcpAccountChange::Switched { old: a, new: b.clone() }));
+        assert_eq!(acp.session_id(), None);
+        assert_eq!(acp.resume_session_id, None);
+        assert_eq!(acp.account_fingerprint(), Some(b.as_str()));
+        assert_eq!(acp.check_account_change(), None, "change is reported once");
+
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(acp.check_account_change(), Some(AcpAccountChange::LoggedOut { old: b }));
+        assert_eq!(acp.account_fingerprint(), None);
+        assert_eq!(acp.check_account_change(), None);
+
+        std::fs::write(&p, "scope-c\n").unwrap();
+        let c = read_account_fingerprint(&p).unwrap();
+        assert_eq!(acp.check_account_change(), Some(AcpAccountChange::SignedIn { new: c }));
+    }
+
+    #[test]
+    fn non_agy_agents_never_watch_the_account() {
+        assert!(is_agy_command("agy"));
+        assert!(is_agy_command("/usr/local/bin/agy"));
+        assert!(!is_agy_command("python3"));
+        assert!(!is_agy_command("agy-wrapper"));
+        let mut acp = AcpClient::new("python3", vec!["mock.py".into()], "m", None);
+        assert_eq!(acp.account_scope_path, None);
+        assert_eq!(acp.account_fingerprint(), None);
+        acp.set_resume_session_id(Some("r".into()));
+        assert_eq!(acp.check_account_change(), None);
+        assert_eq!(acp.resume_session_id.as_deref(), Some("r"), "untouched");
     }
 }

@@ -1511,20 +1511,39 @@ pub async fn run_tui(
         }
         // Startup / `--resume`: a resumed session gets a complete log from Turn 1 at once.
         refresh_history(&agent, &ev_tx);
+        for (text, is_error) in agent.take_startup_notices() {
+            let _ = ev_tx.send(WorkerEvent::Notice { text, is_error });
+        }
         let mut last_quota_refresh: Option<Instant> = None;
         let mut last_session_id = agent.session().id().to_string();
         if let Some(r) = agent.resolved_model().cloned() {
             spawn_quota_refresh(r, ev_tx.clone(), false);
             last_quota_refresh = Some(Instant::now());
         }
+        // Watch for `agy` logout / account switches made outside zoe (cheap file read).
+        let mut account_poll = tokio::time::interval(Duration::from_secs(2));
+        account_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        account_poll.tick().await;
         loop {
-            // The worker runs one command at a time, so a keepwarm tick can only fire while
-            // idle (no turn, compaction, or review in flight).
+            // The worker runs one command at a time, so a keepwarm or account tick can only
+            // fire while idle (no turn, compaction, or review in flight).
             let cmd = tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
                     Some(cmd) => cmd,
                     None => break,
                 },
+                _ = account_poll.tick() => {
+                    if let Some(note) = agent.reconcile_acp_account() {
+                        let _ = ev_tx.send(WorkerEvent::Notice { text: note.text, is_error: note.is_error });
+                        if note.refresh_quota
+                            && let Some(r) = agent.resolved_model().cloned()
+                        {
+                            spawn_quota_refresh(r, ev_tx.clone(), false);
+                            last_quota_refresh = Some(Instant::now());
+                        }
+                    }
+                    continue;
+                }
                 _ = tokio::time::sleep_until(keepwarm.deadline),
                     if keepwarm.enabled() && keepwarm.armed => {
                     if agent.session().context_messages().is_empty() {
