@@ -1579,6 +1579,7 @@ pub async fn run_tui(
         sandbox_active,
         &agent.session().timeline(),
     );
+    state.seed_prompt_history(agent.session().all_user_prompts());
     state.attach_session_store(
         agent.session().sessions_dir().map(Path::to_path_buf),
         agent.session().parent_session_id().map(str::to_string),

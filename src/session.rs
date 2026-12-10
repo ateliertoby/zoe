@@ -1071,6 +1071,45 @@ impl Session {
         Self::open_in_dir(dir, parent)
     }
 
+    /// Every operator prompt ever sent, oldest first, for shell-style prompt history: up to
+    /// four rolled-over ancestors, then this session; every branch of each conversation tree
+    /// (including rewound ones), consecutive duplicates collapsed, newest 200 kept.
+    pub fn all_user_prompts(&self) -> Vec<String> {
+        const MAX_ANCESTORS: usize = 4;
+        const MAX_PROMPTS: usize = 200;
+        let mut ancestors = Vec::new();
+        let mut next = self.open_parent().ok().flatten();
+        while let Some(parent) = next {
+            if ancestors.len() >= MAX_ANCESTORS {
+                break;
+            }
+            next = parent.open_parent().ok().flatten();
+            ancestors.push(parent);
+        }
+        let mut out: Vec<String> = Vec::new();
+        let sessions = ancestors.iter().rev().chain(std::iter::once(self));
+        for s in sessions {
+            // `tree.nodes` is sorted by `id`, i.e. in send order across all branches.
+            for n in s.tree.nodes.iter().filter(|n| n.is_prompt()) {
+                let summary = n.message.text_summary();
+                let text = summary.trim();
+                if text.is_empty()
+                    || text.starts_with(CLEAR_BRIEF_HEADER)
+                    || text.starts_with(COMPACT_SUMMARY_HEADER)
+                {
+                    continue;
+                }
+                if out.last().map(String::as_str) != Some(text) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        if out.len() > MAX_PROMPTS {
+            out.drain(..out.len() - MAX_PROMPTS);
+        }
+        out
+    }
+
     /// Open `<id>.jsonl` inside `sessions_dir` after validating the ID and refusing symlinks.
     /// `Ok(None)` if the session file does not exist.
     pub fn open_in_dir(sessions_dir: &Path, id: &str) -> Result<Option<Session>> {
@@ -2779,5 +2818,36 @@ mod tests {
         e.checkout(0, None).unwrap();
         e.checkout(2, None).unwrap();
         assert_eq!(texts(&e), ["q1", "a1"]);
+    }
+
+    #[test]
+    fn all_user_prompts_spans_branches_and_ancestors() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut s = Session::create(&dir, tmp.path(), "m").unwrap();
+        s.push(Message::user_text("A")).unwrap();
+        s.push(assistant("a")).unwrap();
+        s.push(Message::user_text("B")).unwrap();
+        s.push(assistant("b")).unwrap();
+        // Rewind to just after A's reply, then send C on a new branch.
+        s.rewind(2, 0).unwrap();
+        s.push(Message::user_text("  C  ")).unwrap();
+        s.push(Message {
+            role: Role::User,
+            content: vec![tool_result("t1", "tool output")],
+        })
+        .unwrap();
+        s.push(Message::user_text("C")).unwrap();
+        s.push(Message::user_text(format!("{CLEAR_BRIEF_HEADER}\nbrief"))).unwrap();
+        s.push(Message::user_text(format!("{COMPACT_SUMMARY_HEADER}\nsummary"))).unwrap();
+        s.push(Message::user_text("   ")).unwrap();
+        s.push(Message::user_text("D")).unwrap();
+        assert_eq!(s.all_user_prompts(), ["A", "B", "C", "D"]);
+
+        // Prompts from before a `/clear` rollover come first.
+        s.rollover_if_needed(0, BoundaryKind::Clear, Some("brief".into())).unwrap().unwrap();
+        s.push(Message::user_text("E")).unwrap();
+        let reopened = Session::open(s.path()).unwrap();
+        assert_eq!(reopened.all_user_prompts(), ["A", "B", "C", "D", "E"]);
     }
 }

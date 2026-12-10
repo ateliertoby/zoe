@@ -841,6 +841,8 @@ impl OscProgressState {
 pub const SHELL_JOB_MAX_LINES: usize = 4_000;
 /// Max finished [`ShellJob`]s kept.
 const SHELL_JOB_HISTORY: usize = 16;
+/// Max entries kept in the prompt bar's Up/Down history.
+pub const PROMPT_HISTORY_CAP: usize = 200;
 
 /// One `! <cmd>` background job. Operator-local: never part of the `Session`.
 #[derive(Debug, Clone)]
@@ -1008,6 +1010,13 @@ pub struct AppState {
     pub last_input_width: u16,
     /// First visible prompt row (sticky viewport) when the input overflows its max height.
     pub input_scroll_row: usize,
+    /// Sent prompts, oldest first (capped at `PROMPT_HISTORY_CAP`), for shell-style Up/Down
+    /// recall. Includes prompts from rewound branches: rewinding never removes an entry.
+    pub prompt_history: Vec<String>,
+    /// Index into `prompt_history` while browsing it with Up/Down.
+    pub history_cursor: Option<usize>,
+    /// Unsent input saved when history browsing started; restored past the newest entry.
+    pub history_draft: Option<String>,
     /// Max visible prompt rows from the most recent draw (dynamic with terminal height).
     pub last_input_max_rows: usize,
     /// Screen row (0-based) of the prompt box's top border from the most recent draw.
@@ -1148,6 +1157,9 @@ impl AppState {
             last_viewport_height: 20,
             last_input_width: 78,
             input_scroll_row: 0,
+            prompt_history: Vec::new(),
+            history_cursor: None,
+            history_draft: None,
             last_input_max_rows: 6,
             last_input_top_row: 0,
             visible_row_blocks: Vec::new(),
@@ -1734,6 +1746,7 @@ impl AppState {
     }
 
     pub fn push_user_turn(&mut self, prompt: String) {
+        self.record_prompt_history(&prompt);
         let anchor_block = self.blocks.len();
         let sent_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2136,6 +2149,41 @@ impl AppState {
     fn input_edited(&mut self) {
         self.slash_menu_dismissed = false;
         self.slash_menu_selected = 0;
+        // Editing (or submitting) a recalled prompt detaches from history navigation.
+        self.history_cursor = None;
+        self.history_draft = None;
+    }
+
+    /// Replace prompt history with previously sent prompts (e.g. from the session log),
+    /// trimming, collapsing consecutive duplicates, and keeping the newest entries.
+    pub fn seed_prompt_history(&mut self, prompts: Vec<String>) {
+        self.prompt_history.clear();
+        for p in prompts {
+            self.record_prompt_history(&p);
+        }
+    }
+
+    /// Append a sent prompt to history unless it is empty or repeats the newest entry.
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        let text = prompt.trim();
+        if text.is_empty() || self.prompt_history.last().map(String::as_str) == Some(text) {
+            return;
+        }
+        self.prompt_history.push(text.to_string());
+        if self.prompt_history.len() > PROMPT_HISTORY_CAP {
+            let excess = self.prompt_history.len() - PROMPT_HISTORY_CAP;
+            self.prompt_history.drain(..excess);
+            // Keep an in-progress browse pointing at the same entry.
+            self.history_cursor = self.history_cursor.and_then(|i| i.checked_sub(excess));
+        }
+    }
+
+    /// Show history entry `idx` in the prompt without marking it as an edit.
+    fn recall_history(&mut self, idx: usize) {
+        self.history_cursor = Some(idx);
+        self.input = self.prompt_history[idx].clone();
+        self.slash_menu_selected = 0;
+        self.input_scroll_row = 0;
     }
 
     /// Replace the whole input (palette completion), cursor at the end.
@@ -2359,22 +2407,55 @@ impl AppState {
         self.input.drain(pos..end);
     }
 
+    /// Move up one prompt row; on the top row, step back through prompt history.
     pub fn move_cursor_up(&mut self) {
         let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX, 0);
-        if layout.abs_cursor_row == 0 {
+        if layout.abs_cursor_row > 0 {
+            let target_row = &layout.all_rows[layout.abs_cursor_row - 1];
+            self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
             return;
         }
-        let target_row = &layout.all_rows[layout.abs_cursor_row - 1];
-        self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        let idx = match self.history_cursor {
+            None => {
+                self.history_draft = Some(std::mem::take(&mut self.input));
+                self.prompt_history.len() - 1
+            }
+            Some(0) => return,
+            Some(i) => i - 1,
+        };
+        self.recall_history(idx);
+        // Single row: cursor at the end for editing. Multi-row: stay on row 0 so the next
+        // Up keeps stepping through history instead of walking up the recalled prompt.
+        let single_row = !self.input.contains('\n')
+            && compute_input_layout(&self.input, 0, self.last_input_width, usize::MAX, 0).all_rows.len() == 1;
+        self.cursor_byte = if single_row { self.input.len() } else { 0 };
     }
 
+    /// Move down one prompt row; on the bottom row, step forward through prompt history,
+    /// restoring the saved draft past the newest entry.
     pub fn move_cursor_down(&mut self) {
         let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX, 0);
-        if layout.abs_cursor_row + 1 >= layout.all_rows.len() {
+        if layout.abs_cursor_row + 1 < layout.all_rows.len() {
+            let target_row = &layout.all_rows[layout.abs_cursor_row + 1];
+            self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
             return;
         }
-        let target_row = &layout.all_rows[layout.abs_cursor_row + 1];
-        self.cursor_byte = byte_offset_for_col(&self.input, target_row, layout.cursor_col);
+        let Some(idx) = self.history_cursor else {
+            return;
+        };
+        if idx + 1 < self.prompt_history.len() {
+            self.recall_history(idx + 1);
+        } else {
+            self.history_cursor = None;
+            self.input = self.history_draft.take().unwrap_or_default();
+            self.slash_menu_selected = 0;
+            self.input_scroll_row = 0;
+        }
+        // Bottom row, so the next Down keeps stepping forward.
+        self.cursor_byte = self.input.len();
     }
 
     pub fn take_input(&mut self) -> String {
@@ -3760,6 +3841,114 @@ mod tests {
         st.move_cursor_down();
         let l = compute_input_layout(&st.input, st.cursor_byte, 10, 9, 0);
         assert_eq!(l.abs_cursor_row, 2);
+    }
+
+    #[test]
+    fn prompt_history_up_down_cycles_and_restores_draft() {
+        let mut st = st();
+        // Empty history: Up/Down on a single row is a no-op.
+        type_str(&mut st, "draft");
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.history_cursor), ("draft", None));
+
+        st.seed_prompt_history(vec![" a ".into(), "a".into(), "".into(), "b".into()]);
+        st.record_prompt_history("c");
+        st.record_prompt_history("c");
+        assert_eq!(st.prompt_history, ["a", "b", "c"]);
+
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.cursor_byte, st.history_cursor), ("c", 1, Some(2)));
+        st.move_cursor_up();
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.history_cursor), ("a", Some(0)));
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.history_cursor), ("a", Some(0)), "stops at oldest");
+
+        st.move_cursor_down();
+        assert_eq!(st.input, "b");
+        st.move_cursor_down();
+        assert_eq!(st.input, "c");
+        st.move_cursor_down();
+        assert_eq!((st.input.as_str(), st.cursor_byte, st.history_cursor), ("draft", 5, None));
+        assert_eq!(st.history_draft, None);
+        st.move_cursor_down();
+        assert_eq!(st.input, "draft", "Down past the draft is a no-op");
+
+        // Submitting a recalled prompt records it once and ends browsing.
+        st.move_cursor_up();
+        let sent = st.take_input();
+        assert_eq!((sent.as_str(), st.history_cursor, st.history_draft.as_deref()), ("c", None, None));
+        st.push_user_turn(sent);
+        assert_eq!(st.prompt_history, ["a", "b", "c"]);
+
+        // Capped at the newest entries.
+        st.seed_prompt_history((0..PROMPT_HISTORY_CAP + 5).map(|i| i.to_string()).collect());
+        assert_eq!(st.prompt_history.len(), PROMPT_HISTORY_CAP);
+        assert_eq!(st.prompt_history[0], "5");
+    }
+
+    #[test]
+    fn editing_recalled_prompt_detaches_from_history() {
+        let mut st = st();
+        st.seed_prompt_history(vec!["one".into(), "two".into()]);
+        type_str(&mut st, "dr");
+        st.move_cursor_up();
+        st.move_cursor_up();
+        assert_eq!(st.input, "one");
+        type_str(&mut st, "!");
+        assert_eq!((st.history_cursor, st.history_draft.as_deref()), (None, None));
+        st.move_cursor_down();
+        assert_eq!(st.input, "one!", "Down must not clobber the edit");
+        // Up starts a fresh browse with the edit as the new draft.
+        st.move_cursor_up();
+        assert_eq!(st.input, "two");
+        st.move_cursor_down();
+        assert_eq!(st.input, "one!");
+    }
+
+    #[test]
+    fn prompt_history_multiline_moves_within_rows_first() {
+        let mut st = st();
+        st.last_input_width = 20;
+        st.seed_prompt_history(vec!["old".into(), "m0\nm1\nm2".into(), "new".into()]);
+        type_str(&mut st, "x\ny");
+        // Up from the bottom row first moves within the draft.
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.history_cursor, st.cursor_byte), ("x\ny", None, 1));
+        st.move_cursor_up();
+        assert_eq!(st.input, "new");
+        // A multi-line entry is recalled with the cursor on row 0, so Up steps past it.
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.cursor_byte), ("m0\nm1\nm2", 0));
+        st.move_cursor_up();
+        assert_eq!(st.input, "old");
+        // Down lands at the end of a multi-line entry, so Down keeps stepping forward.
+        st.move_cursor_down();
+        assert_eq!((st.input.as_str(), st.cursor_byte), ("m0\nm1\nm2", 8));
+        st.move_cursor_down();
+        assert_eq!(st.input, "new");
+        st.move_cursor_down();
+        assert_eq!((st.input.as_str(), st.history_cursor), ("x\ny", None));
+        // A wrapped single logical line also counts as multi-row.
+        st.last_input_width = 4;
+        st.take_input();
+        st.seed_prompt_history(vec!["aaaa bbbb cccc".into()]);
+        st.move_cursor_up();
+        assert_eq!((st.input.as_str(), st.cursor_byte), ("aaaa bbbb cccc", 0));
+    }
+
+    #[test]
+    fn rewound_prompts_stay_recallable() {
+        let mut st = st();
+        st.push_user_turn("A".into());
+        st.push_user_turn("B".into());
+        // Rewind to just A: B leaves the conversation but not the prompt history.
+        st.replace_timeline(&[TimelineEntry::from(Message::user_text("A"))]);
+        st.streaming = false;
+        st.move_cursor_up();
+        assert_eq!(st.input, "B");
+        st.move_cursor_up();
+        assert_eq!(st.input, "A");
     }
 
     #[test]
