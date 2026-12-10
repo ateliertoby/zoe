@@ -916,7 +916,9 @@ fn clean_up_on_fatal_signals() {
     }
 }
 
-#[tokio::main]
+// zoe is I/O-bound: two workers are plenty, and capping them keeps hundreds of concurrent
+// idle sessions from each parking one OS thread per CPU core.
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     // Capture the executable path & on-disk fingerprint before any rebuild can replace it.
     let binary_watch = zoe::tui::BinaryWatch::capture_current();

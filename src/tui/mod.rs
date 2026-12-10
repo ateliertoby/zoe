@@ -270,6 +270,9 @@ enum WorkerEvent {
     ContextEstimate(u64),
     /// `/clear` (manual or automatic) rolled the log over into a new chained session file.
     SessionChanged { session_id: String },
+    /// The worker hit its idle deadline (`[procs].agent_idle_mins`): release idle-only TUI
+    /// caches without redrawing (a redraw would rebuild them at once).
+    IdleTrim,
 }
 
 impl WorkerEvent {
@@ -287,21 +290,46 @@ const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const TITLE_SPINNER_INTERVAL: Duration = Duration::from_millis(250);
 /// Subprocess observer poll cadence (`/ps`, status-bar pill, background tab spinner).
 const PROC_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// Poll cadence when nothing is running or watched: cuts idle `/bin/ps` fork+exec 15x.
+/// Poll cadence while idle but live background subprocesses still need monitoring / reaping.
 const PROC_POLL_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+/// Minimum spacing between on-demand rebuilt-binary checks (one `stat` each).
+const BUILD_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Next subprocess scan delay: fast while a turn streams, subprocesses or running shell jobs
-/// exist, or `/ps` is open; slow when completely idle.
-fn proc_poll_interval(state: &AppState) -> Duration {
+/// Next subprocess scan delay: fast while a turn streams, a shell job runs, or `/ps` is open;
+/// slow while only background subprocesses exist; `None` (no `/bin/ps` forks at all) when
+/// completely idle. Events that can create subprocesses schedule one-shot scans explicitly.
+fn proc_poll_interval(state: &AppState) -> Option<Duration> {
     if state.streaming
-        || !state.subprocesses.is_empty()
         || state.shell_jobs.iter().any(|j| j.is_running())
         || matches!(state.overlay, Overlay::Procs(_))
     {
-        PROC_POLL_INTERVAL
+        Some(PROC_POLL_INTERVAL)
+    } else if !state.subprocesses.is_empty() {
+        Some(PROC_POLL_IDLE_INTERVAL)
     } else {
-        PROC_POLL_IDLE_INTERVAL
+        None
     }
+}
+
+/// On-demand (event-driven) check for a rebuilt zoe binary, throttled to one `stat` per
+/// `BUILD_CHECK_MIN_INTERVAL`. Returns whether a new build was just detected.
+fn maybe_check_new_build(
+    binary_watch: Option<&BinaryWatch>,
+    state: &mut AppState,
+    last_build_check: &mut Option<Instant>,
+) -> bool {
+    let Some(watch) = binary_watch else {
+        return false;
+    };
+    if state.new_build_available || last_build_check.is_some_and(|t| t.elapsed() < BUILD_CHECK_MIN_INTERVAL) {
+        return false;
+    }
+    *last_build_check = Some(Instant::now());
+    if watch.has_changed() {
+        state.new_build_available = true;
+        return true;
+    }
+    false
 }
 /// Live log tail shown in the `/ps` modal.
 const PROC_LOG_TAIL_LINES: usize = 400;
@@ -1630,6 +1658,9 @@ pub async fn run_tui(
             let hibernate_deadline = (agent_idle_mins > 0 && !hibernated)
                 .then(|| last_activity.checked_add(Duration::from_secs(agent_idle_mins.saturating_mul(60))))
                 .flatten();
+            // Only a live `agy` subprocess needs background account polling; otherwise the
+            // pre-turn reconcile covers it and this tick never wakes the worker.
+            let watch_account = agent.should_poll_acp_account();
             // The worker runs one command at a time, so a keepwarm, account, or hibernation
             // tick can only fire while idle (no turn, compaction, or review in flight).
             let cmd = tokio::select! {
@@ -1648,9 +1679,11 @@ pub async fn run_tui(
                             is_error: false,
                         });
                     }
+                    // Every backend (LLM ones included) frees idle TUI caches.
+                    let _ = ev_tx.send(WorkerEvent::IdleTrim);
                     continue;
                 }
-                _ = account_poll.tick() => {
+                _ = account_poll.tick(), if watch_account => {
                     if let Some(note) = agent.reconcile_acp_account() {
                         let _ = ev_tx.send(WorkerEvent::Notice { text: note.text, is_error: note.is_error });
                         if note.refresh_quota
@@ -2224,12 +2257,13 @@ pub async fn run_tui(
     let mut all_expanded = false;
     let mut last_title = String::new();
     let mut last_osc = OscProgressState::Clear;
-    let mut build_poll = tokio::time::interval(Duration::from_secs(3));
-    build_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Rebuilt-binary detection is event-driven (input, focus, turn end): no idle timer.
+    let mut last_build_check: Option<Instant> = None;
     let mut title_spinner = tokio::time::interval(TITLE_SPINNER_INTERVAL);
     title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // Adaptive subprocess scan schedule (see `proc_poll_interval`); the first scan runs at once.
-    let mut next_proc_poll = Instant::now();
+    // Adaptive subprocess scan schedule (see `proc_poll_interval`); `None` = no scan scheduled.
+    // A fresh zoe has no child subprocesses yet, so nothing is polled until something happens.
+    let mut next_proc_poll: Option<Instant> = None;
     let mut last_proc_scan = Instant::now();
     let mut was_streaming = state.streaming;
     let procs_cfg = reload_config().map(|c| c.procs).unwrap_or_default();
@@ -2244,6 +2278,7 @@ pub async fn run_tui(
     let mut dirty = true;
     let mut last_draw = Instant::now();
     let mut pending_frame: Option<Instant> = None;
+    let mut trim_after_idle_draw = false;
     let mut ev_open = true;
     let mut term_open = true;
     let mut ws_bridge_open = true;
@@ -2259,6 +2294,19 @@ pub async fn run_tui(
         let _ = cmd_tx.send(WorkerCmd::SendTurn(p));
     }
     loop {
+        // Turn start and end both rescan at once: a turn may spawn background daemons, and
+        // exited children should be cleared promptly so polling can stop. Check before draw
+        // so a newly detected build badge renders in the same frame as turn completion.
+        if state.streaming != was_streaming {
+            next_proc_poll = Some(Instant::now());
+            if !state.streaming {
+                dirty |= maybe_check_new_build(binary_watch.as_ref(), &mut state, &mut last_build_check);
+            }
+            if state.streaming {
+                trim_after_idle_draw = false;
+            }
+        }
+        was_streaming = state.streaming;
         sync_terminal_indicators(&state, &mut last_title, &mut last_osc);
         if dirty {
             terminal.draw(|f| render::draw(f, &mut state))?;
@@ -2266,15 +2314,29 @@ pub async fn run_tui(
             dirty = false;
             pending_frame = None;
         }
+        // Once the hibernation notice and its subprocess-clear redraw have settled, drop the
+        // render cache so ACP/Claude sessions also sit at 0 cached bytes while idle.
+        if trim_after_idle_draw
+            && !state.streaming
+            && proc_scan.is_none()
+            && next_proc_poll.is_none()
+            && pending_frame.is_none()
+        {
+            state.trim_idle_caches();
+            trim_after_idle_draw = false;
+        }
         if state.should_quit || (!ev_open && !term_open) {
             break;
         }
-        // Becoming active (turn start, `/ps` opened, ...) pulls an idle-spaced scan forward.
-        if state.streaming && !was_streaming {
-            next_proc_poll = Instant::now();
+        // Becoming active (`/ps` opened, shell job, ...) pulls an idle-spaced scan forward; with
+        // no interval only an explicitly scheduled one-shot scan stays armed. While a scan is
+        // in flight, `next_proc_poll` only records one-shot requests (see scan completion).
+        if proc_scan.is_none()
+            && let Some(interval) = proc_poll_interval(&state)
+        {
+            let due = last_proc_scan + interval;
+            next_proc_poll = Some(next_proc_poll.map_or(due, |cur| cur.min(due)));
         }
-        was_streaming = state.streaming;
-        next_proc_poll = next_proc_poll.min(last_proc_scan + proc_poll_interval(&state));
         let notice_expiry = state
             .status_notice
             .as_ref()
@@ -2287,18 +2349,38 @@ pub async fn run_tui(
                     continue;
                 };
                 // Drain the queue so a burst of deltas costs one frame, not one per delta.
-                let mut urgent = !wev.is_stream_delta();
-                handle_worker_event(&mut state, wev, &cmd_tx);
-                while let Ok(more) = ev_rx.try_recv() {
-                    urgent |= !more.is_stream_delta();
-                    handle_worker_event(&mut state, more, &cmd_tx);
+                // `IdleTrim` alone must not redraw: that would rebuild the cache it just freed.
+                let mut urgent = false;
+                let mut visible = false;
+                let mut idle_trim = false;
+                let mut next = Some(wev);
+                while let Some(wev) = next {
+                    let trim = matches!(wev, WorkerEvent::IdleTrim);
+                    idle_trim |= trim;
+                    visible |= !trim;
+                    urgent |= !trim && !wev.is_stream_delta();
+                    handle_worker_event(&mut state, wev, &cmd_tx);
+                    next = ev_rx.try_recv().ok();
+                }
+                // A just-hibernated agent subprocess should vanish from the list promptly.
+                if idle_trim {
+                    if !state.subprocesses.is_empty() {
+                        next_proc_poll = Some(Instant::now());
+                    }
+                    // If this batch (e.g. hibernation notice) or a follow-up scan will redraw,
+                    // re-trim once the idle screen has settled.
+                    if visible || !state.subprocesses.is_empty() {
+                        trim_after_idle_draw = true;
+                    }
                 }
                 // The turn (or command) that requested a workspace move has wound down.
                 if pending_move.is_some() && !state.streaming && !state.should_quit {
                     dispatch_pending_move(&mut state, &mut pending_move, &cmd_tx);
                     urgent = true;
                 }
-                if urgent || last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
+                if !visible {
+                    // Nothing to show.
+                } else if urgent || last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
                     dirty = true;
                 } else {
                     pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
@@ -2317,7 +2399,7 @@ pub async fn run_tui(
                     next = if budget > 0 { shell_ev_rx.try_recv().ok() } else { None };
                 }
                 if exited {
-                    next_proc_poll = Instant::now();
+                    next_proc_poll = Some(Instant::now());
                 }
                 if exited || (visible && last_draw.elapsed() >= STREAM_FRAME_INTERVAL) {
                     dirty = true;
@@ -2344,13 +2426,16 @@ pub async fn run_tui(
             maybe_tev = async { term_events.as_mut().expect("guarded by is_some").next().await }, if term_open && term_events.is_some() => {
                 match maybe_tev {
                     Some(Ok(ev)) => {
+                        trim_after_idle_draw = false;
+                        // Any interaction (focus, key, mouse, paste, resize) checks for a rebuild.
+                        dirty |= maybe_check_new_build(binary_watch.as_ref(), &mut state, &mut last_build_check);
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                         if std::mem::take(&mut state.procs_rescan) {
-                            next_proc_poll = Instant::now();
+                            next_proc_poll = Some(Instant::now());
                         }
                         if let Some(shell_cmd) = state.pending_bg_shell_cmd.take() {
                             spawn_shell_job(&mut state, shell_cmd, &live_workdir, &shell_ev_tx, &mut shell_tasks);
-                            next_proc_poll = Instant::now();
+                            next_proc_poll = Some(Instant::now());
                             dirty = true;
                         }
                         if let Some(shell_cmd) = state.pending_shell_cmd.take() {
@@ -2361,6 +2446,8 @@ pub async fn run_tui(
                             last_title.clear();
                             last_osc = OscProgressState::Clear;
                             term_events = Some(EventStream::new());
+                            // The operator may have backgrounded something from the shell.
+                            next_proc_poll = Some(Instant::now());
                             dirty = true;
                         }
                     }
@@ -2368,13 +2455,9 @@ pub async fn run_tui(
                     None => term_open = false,
                 }
             }
-            _ = build_poll.tick(), if binary_watch.is_some() && !state.new_build_available => {
-                if binary_watch.as_ref().is_some_and(BinaryWatch::has_changed) {
-                    state.new_build_available = true;
-                    dirty = true;
-                }
-            }
-            _ = tokio::time::sleep_until(next_proc_poll), if proc_scan.is_none() => {
+            _ = tokio::time::sleep_until(next_proc_poll.unwrap_or(last_draw)),
+                if proc_scan.is_none() && next_proc_poll.is_some() => {
+                next_proc_poll = None;
                 proc_scan = Some(spawn_proc_scan(&mut state, &idle_reaper));
                 // Tick the elapsed time in the shell panel.
                 dirty |= state.visible_shell_job().is_some_and(|j| j.is_running());
@@ -2385,7 +2468,12 @@ pub async fn run_tui(
                     dirty |= apply_proc_scan(&mut state, scan);
                 }
                 last_proc_scan = Instant::now();
-                next_proc_poll = last_proc_scan + proc_poll_interval(&state);
+                // Keep any one-shot rescan requested mid-scan (it may postdate this snapshot).
+                let due = proc_poll_interval(&state).map(|d| last_proc_scan + d);
+                next_proc_poll = match (next_proc_poll, due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
             }
             _ = title_spinner.tick(), if state.streaming || state.has_tab_background_work() => {
                 // Background procs only animate the OSC tab title; streaming also animates the
@@ -2752,6 +2840,7 @@ fn handle_worker_event(
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
         WorkerEvent::SessionChanged { session_id } => state.session_rolled_over(session_id),
+        WorkerEvent::IdleTrim => state.trim_idle_caches(),
         WorkerEvent::Brief(res) => {
             if res.is_err() {
                 state.fail_streaming();
@@ -3898,16 +3987,16 @@ mod tests {
     }
 
     #[test]
-    fn proc_poll_interval_is_fast_when_active_and_slow_when_idle() {
+    fn proc_poll_interval_is_off_when_idle_slow_with_subprocesses_fast_when_active() {
         use super::{PROC_POLL_IDLE_INTERVAL, PROC_POLL_INTERVAL, proc_poll_interval};
         let idle = || super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         let st = idle();
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_IDLE_INTERVAL);
+        assert_eq!(proc_poll_interval(&st), None, "completely idle: zero ps forks");
         assert_eq!(PROC_POLL_IDLE_INTERVAL, PROC_POLL_INTERVAL * 15);
 
         let mut st = idle();
         st.streaming = true;
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "turn streaming");
+        assert_eq!(proc_poll_interval(&st), Some(PROC_POLL_INTERVAL), "turn streaming");
 
         let mut st = idle();
         st.subprocesses.push(crate::procs::SubprocessInfo {
@@ -3919,17 +4008,34 @@ mod tests {
             command: "cargo build".into(),
             log_path: None,
         });
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "subprocesses present");
+        assert_eq!(proc_poll_interval(&st), Some(PROC_POLL_IDLE_INTERVAL), "only subprocesses");
+        st.streaming = true;
+        assert_eq!(proc_poll_interval(&st), Some(PROC_POLL_INTERVAL), "subprocesses + streaming");
 
         let mut st = idle();
         st.start_shell_job("sleep 5".into(), Some(4242));
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "running shell job");
+        assert_eq!(proc_poll_interval(&st), Some(PROC_POLL_INTERVAL), "running shell job");
         st.shell_jobs[0].finished_at = Some(std::time::Instant::now());
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_IDLE_INTERVAL, "finished jobs are idle");
+        assert_eq!(proc_poll_interval(&st), None, "finished jobs are idle");
 
         let mut st = idle();
         st.overlay = super::Overlay::Procs(super::state::ProcsModal::new(&[]));
-        assert_eq!(proc_poll_interval(&st), PROC_POLL_INTERVAL, "/ps overlay open");
+        assert_eq!(proc_poll_interval(&st), Some(PROC_POLL_INTERVAL), "/ps overlay open");
+    }
+
+    #[test]
+    fn idle_trim_releases_the_render_cache_without_a_redraw() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.push_notice("hello", false);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| super::render::draw(f, &mut st)).unwrap();
+        assert!(st.render_cache.entries_capacity() > 0, "draw populated the cache");
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        super::handle_worker_event(&mut st, super::WorkerEvent::IdleTrim, &cmd_tx);
+        assert_eq!(st.render_cache.entries_capacity(), 0, "heap released");
+        term.draw(|f| super::render::draw(f, &mut st)).unwrap();
+        assert!(st.render_cache.entries_capacity() > 0, "next draw rebuilds on demand");
     }
 
     #[test]

@@ -583,6 +583,11 @@ impl AcpClient {
         }
     }
 
+    /// `true` when this client tracks an `agy` account scope (logout / account switches).
+    pub fn watches_account(&self) -> bool {
+        self.account_scope_path.is_some()
+    }
+
     #[cfg(test)]
     pub fn set_account_scope_path_for_test(&mut self, path: Option<PathBuf>) {
         self.account_fingerprint = path.as_deref().and_then(read_account_fingerprint);

@@ -1225,6 +1225,11 @@ impl AppState {
         self.sync_load_earlier_banner();
     }
 
+    /// Release idle-only memory (the conversation render cache); the next draw rebuilds it.
+    pub fn trim_idle_caches(&mut self) {
+        self.render_cache.release_memory();
+    }
+
     /// The log rolled over into a child session: what is on screen now belongs to its parent,
     /// whose tree nodes cannot be checked out.
     pub fn session_rolled_over(&mut self, session_id: String) {

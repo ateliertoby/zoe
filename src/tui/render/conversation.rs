@@ -68,6 +68,18 @@ impl ConversationCache {
         self.entries.clear();
     }
 
+    /// Drop all cached rendered lines and release their backing heap allocation while idle.
+    /// `block_starts` is tiny (`Vec<usize>`) and stays intact until the next draw repopulates
+    /// `entries` on demand.
+    pub fn release_memory(&mut self) {
+        self.entries = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub fn entries_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Mirror `blocks.splice(0..remove, <added new blocks>)`.
     pub fn splice_front(&mut self, remove: usize, added: usize) {
         let remove = remove.min(self.entries.len());

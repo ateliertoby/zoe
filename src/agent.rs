@@ -495,6 +495,16 @@ impl Agent {
         }
     }
 
+    /// True only when an `agy` ACP subprocess is currently live in memory and needs background
+    /// logout/account-switch polling. When idle/hibernated or using another backend, pre-turn
+    /// `reconcile_acp_account()` handles account changes with zero background wakeups.
+    pub fn should_poll_acp_account(&mut self) -> bool {
+        match &mut self.backend {
+            Backend::Acp(acp) => acp.watches_account() && acp.has_live_subprocess(),
+            _ => false,
+        }
+    }
+
     /// Kill an idle external agent subprocess (ACP / Claude Code) to free RAM and flush cached
     /// in-memory credentials. The conversation survives: ACP queues `session/resume` with the
     /// zoe context as fallback; Claude Code reseeds its fresh process from the zoe context.
@@ -3161,6 +3171,43 @@ mod tests {
             Some(AccountNotice { text: format!("✓ agy signed in (#{a})"), is_error: false, refresh_quota: true })
         );
         assert_eq!(agent.session().context_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_poll_acp_account_only_while_a_watched_agy_subprocess_is_live() {
+        // Non-ACP backend: never polls.
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let physics = PhysicsRuntime::start(&workdir, &dir.path().join("store"), false).await.unwrap();
+        let session = Session::create(&dir.path().join("sessions"), &workdir, "m").unwrap();
+        let mut llm = Agent::new(workdir, Box::new(MockProvider { model: "m", effort: None }), session, physics);
+        assert!(!llm.should_poll_acp_account());
+
+        // ACP without an `agy` account scope: never polls, even while live.
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, _log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        run_turn(&mut agent, "hello").await;
+        assert!(!agent.should_poll_acp_account(), "no account scope");
+
+        // Watched ACP: false before spawn, true while live, false after hibernation.
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args, _log) = crate::acp::tests::mock_resumable_agent(dir.path(), "ok");
+        let resolved = acp_resolved(cmd, args, "gemini-4-carbon");
+        let mut agent = boot_acp(dir.path(), "repo", &resolved, None).await;
+        let scope = dir.path().join("credential-user-scope");
+        std::fs::write(&scope, "scope-a").unwrap();
+        {
+            let Backend::Acp(acp) = &mut agent.backend else { panic!("not ACP") };
+            acp.set_account_scope_path_for_test(Some(scope));
+        }
+        assert!(!agent.should_poll_acp_account(), "nothing spawned yet");
+        run_turn(&mut agent, "hello").await;
+        assert!(agent.should_poll_acp_account(), "live agy subprocess");
+        assert_eq!(agent.hibernate_idle_subprocess(), Some("acp"));
+        assert!(!agent.should_poll_acp_account(), "hibernated");
     }
 
     #[tokio::test]
