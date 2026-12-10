@@ -282,6 +282,24 @@ pub(super) fn build_status_rows(
         ));
     }
 
+    // Operator-queued follow-ups: always shown so the operator knows what will be sent next.
+    if let Some(label) = queued_prompt_label(&state.queued_prompts) {
+        let sep = if left_w > 0 { 2 } else { 0 };
+        let room = left_budget.saturating_sub(left_w + sep);
+        if room > 0 {
+            if sep > 0 {
+                left_spans.push(Span::raw("  "));
+                left_w += sep;
+            }
+            let text = if label.width() > room { truncate_with_ellipsis(&label, room) } else { label };
+            left_w += text.width();
+            left_spans.push(Span::styled(
+                text,
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
     if let Some((msg, color)) = notice {
         let sep = if left_w > 0 { 2 } else { 0 };
         let room = left_budget.saturating_sub(left_w + sep);
@@ -346,6 +364,18 @@ pub(super) fn build_status_rows(
     }
 
     (vec![Line::from(spans)], procs_pill)
+}
+
+/// `↳ queued: <preview>` / `↳ N queued: <preview>` for the next queued prompt, single-line.
+fn queued_prompt_label(queue: &std::collections::VecDeque<String>) -> Option<String> {
+    let next = queue.front()?;
+    let flat = next.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = |max: usize| if flat.width() > max { truncate_with_ellipsis(&flat, max) } else { flat.clone() };
+    Some(if queue.len() == 1 {
+        format!("↳ queued: {}", preview(36))
+    } else {
+        format!("↳ {} queued: {}", queue.len(), preview(32))
+    })
 }
 
 /// Compact low-contrast text for running subprocesses (`None` when there are none).

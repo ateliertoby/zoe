@@ -253,6 +253,28 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_queued_prompt_preview() {
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let text = |st: &AppState| {
+            build_status_rows(st, 120, 1)
+                .0
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!text(&st).contains("queued"));
+        st.enqueue_prompt("run the tests\nthen fix them".into());
+        assert!(text(&st).contains("↳ queued: run the tests then fix them"), "{}", text(&st));
+        st.enqueue_prompt("x".repeat(80));
+        let t = text(&st);
+        assert!(t.contains("↳ 2 queued: run the tests then fix them"), "{t}");
+        st.queued_prompts.pop_front();
+        let t = text(&st);
+        assert!(t.contains(&format!("↳ queued: {}…", "x".repeat(35))), "{t}");
+        assert!(!t.contains(&"x".repeat(36)), "{t}");
+    }
+
+    #[test]
     fn footer_shows_queued_inbox_pill() {
         let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
         let text = |st: &AppState, w: usize| {

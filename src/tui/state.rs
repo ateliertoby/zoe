@@ -1018,6 +1018,9 @@ pub struct AppState {
     pub history_cursor: Option<usize>,
     /// Unsent input saved when history browsing started; restored past the newest entry.
     pub history_draft: Option<String>,
+    /// Prompts submitted while a turn was streaming, oldest first. The next one is sent when
+    /// the current turn completes; an explicit cancel restores the oldest into the input instead.
+    pub queued_prompts: std::collections::VecDeque<String>,
     /// Max visible prompt rows from the most recent draw (dynamic with terminal height).
     pub last_input_max_rows: usize,
     /// Screen row (0-based) of the prompt box's top border from the most recent draw.
@@ -1169,6 +1172,7 @@ impl AppState {
             prompt_history: Vec::new(),
             history_cursor: None,
             history_draft: None,
+            queued_prompts: std::collections::VecDeque::new(),
             last_input_max_rows: 6,
             last_input_top_row: 0,
             visible_row_blocks: Vec::new(),
@@ -1763,16 +1767,60 @@ impl AppState {
     }
 
     /// Whether a queued inbox event may start a turn now without disturbing the operator:
-    /// idle, nothing typed, no popup or rewind open, and no reload / workspace move pending.
+    /// idle, nothing typed or queued, no popup or rewind open, and no reload / workspace move
+    /// pending. Operator-queued prompts always go first.
     pub fn is_ready_for_inbox(&self) -> bool {
+        self.queued_prompts.is_empty() && self.is_ready_for_queued_prompt() && self.input.is_empty()
+    }
+
+    /// Whether the next operator-queued prompt may be sent now: idle, no popup or rewind open,
+    /// and no reload / workspace move pending. A half-typed follow-up does not block it.
+    pub fn is_ready_for_queued_prompt(&self) -> bool {
         !self.streaming
-            && self.input.is_empty()
             && matches!(self.overlay, Overlay::None)
             && !self.is_rewinding()
             && !self.pending_rewind
             && !self.should_quit
             && !self.workspace_move_in_flight
             && self.reload_exit.is_none()
+    }
+
+    /// Queue a follow-up prompt typed while a turn is streaming (blank prompts are ignored).
+    pub fn enqueue_prompt(&mut self, prompt: String) {
+        let trimmed = prompt.trim();
+        if !trimmed.is_empty() {
+            self.queued_prompts.push_back(trimmed.to_string());
+        }
+    }
+
+    /// Pull the most recently queued prompt back into an empty input for editing.
+    pub fn pop_queued_into_input(&mut self) -> bool {
+        if !self.input.is_empty() {
+            return false;
+        }
+        let Some(prompt) = self.queued_prompts.pop_back() else {
+            return false;
+        };
+        self.set_input_from_queue(prompt);
+        true
+    }
+
+    /// After an explicit cancel, move the oldest queued prompt into an empty input so it is
+    /// never sent silently; the operator decides whether to resend it.
+    pub fn restore_queued_on_cancel(&mut self) {
+        if !self.input.is_empty() {
+            return;
+        }
+        if let Some(prompt) = self.queued_prompts.pop_front() {
+            self.set_input_from_queue(prompt);
+        }
+    }
+
+    fn set_input_from_queue(&mut self, prompt: String) {
+        self.input_edited();
+        self.input = prompt;
+        self.cursor_byte = self.input.len();
+        self.input_scroll_row = 0;
     }
 
     pub fn push_user_turn(&mut self, prompt: String) {
@@ -2348,6 +2396,9 @@ impl AppState {
     }
 
     pub fn backspace(&mut self) {
+        if self.pop_queued_into_input() {
+            return;
+        }
         self.input_edited();
         if self.cursor_byte == 0 {
             return;
@@ -2440,6 +2491,9 @@ impl AppState {
 
     /// Move up one prompt row; on the top row, step back through prompt history.
     pub fn move_cursor_up(&mut self) {
+        if self.history_cursor.is_none() && self.pop_queued_into_input() {
+            return;
+        }
         let layout = compute_input_layout(&self.input, self.cursor_byte, self.last_input_width, usize::MAX, 0);
         if layout.abs_cursor_row > 0 {
             let target_row = &layout.all_rows[layout.abs_cursor_row - 1];
@@ -3324,6 +3378,61 @@ mod tests {
         assert!(!s.is_ready_for_inbox(), "quitting");
         s.should_quit = false;
         assert!(s.is_ready_for_inbox());
+    }
+
+    #[test]
+    fn queued_prompts_pop_back_into_empty_input() {
+        let mut s = st();
+        s.streaming = true;
+        s.enqueue_prompt("  first  ".into());
+        s.enqueue_prompt("   ".into());
+        s.enqueue_prompt("second".into());
+        assert_eq!(s.queued_prompts, ["first", "second"]);
+
+        // Up on an empty prompt pulls the newest queued prompt back for editing.
+        s.move_cursor_up();
+        assert_eq!((s.input.as_str(), s.cursor_byte), ("second", 6));
+        assert_eq!(s.queued_prompts, ["first"]);
+        // With text in the box, Backspace edits normally.
+        s.backspace();
+        assert_eq!((s.input.as_str(), s.queued_prompts.len()), ("secon", 1));
+        s.take_input();
+        // Backspace on an empty prompt pops the remaining one.
+        s.backspace();
+        assert_eq!((s.input.as_str(), s.cursor_byte), ("first", 5));
+        assert!(s.queued_prompts.is_empty());
+        // Empty queue: Up falls through to prompt history.
+        s.take_input();
+        s.record_prompt_history("old");
+        s.move_cursor_up();
+        assert_eq!(s.input, "old");
+    }
+
+    #[test]
+    fn queued_prompts_block_inbox_dispatch() {
+        let mut s = st();
+        assert!(s.is_ready_for_inbox());
+        s.enqueue_prompt("follow-up".into());
+        assert!(!s.is_ready_for_inbox(), "operator prompt queued");
+        assert!(s.is_ready_for_queued_prompt());
+        type_str(&mut s, "draft");
+        assert!(s.is_ready_for_queued_prompt(), "typing does not hold the queue");
+        s.streaming = true;
+        assert!(!s.is_ready_for_queued_prompt());
+    }
+
+    #[test]
+    fn cancel_restores_oldest_queued_prompt_into_empty_input() {
+        let mut s = st();
+        s.enqueue_prompt("a".into());
+        s.enqueue_prompt("b".into());
+        s.restore_queued_on_cancel();
+        assert_eq!((s.input.as_str(), s.cursor_byte), ("a", 1));
+        assert_eq!(s.queued_prompts, ["b"]);
+        // A non-empty input is never overwritten.
+        s.restore_queued_on_cancel();
+        assert_eq!(s.input, "a");
+        assert_eq!(s.queued_prompts, ["b"]);
     }
 
     #[test]

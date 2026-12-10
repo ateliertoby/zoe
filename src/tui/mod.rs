@@ -2317,6 +2317,9 @@ pub async fn run_tui(
     let mut next_proc_poll: Option<Instant> = None;
     let mut last_proc_scan = Instant::now();
     let mut was_streaming = state.streaming;
+    // Set when a turn ends normally with prompts queued; cleared by dispatch or a cancel so an
+    // explicit Esc never auto-fires the queue.
+    let mut drain_queued = false;
     let procs_cfg = reload_config().map(|c| c.procs).unwrap_or_default();
     let idle_reaper = Arc::new(Mutex::new(crate::procs::IdleReaper::new(&procs_cfg)));
     let mut proc_scan: Option<tokio::task::JoinHandle<ProcScan>> = None;
@@ -2357,6 +2360,28 @@ pub async fn run_tui(
             let _ = crate::inbox::complete(&live_workdir, &cur_path);
             state.inbox_pending = crate::inbox::pending_count(&live_workdir);
             dirty = true;
+        }
+        if was_streaming && !state.streaming {
+            if *cancel_tx.borrow() {
+                // Explicit cancel: hand the next queued prompt back instead of sending it.
+                state.restore_queued_on_cancel();
+                drain_queued = false;
+                let _ = cancel_tx.send(false);
+            } else {
+                drain_queued = !state.queued_prompts.is_empty();
+            }
+            dirty = true;
+        }
+        // Operator-queued prompts run before any inbox event.
+        if drain_queued && pending_move.is_none() && state.is_ready_for_queued_prompt() {
+            drain_queued = false;
+            if let Some(next) = state.queued_prompts.pop_front() {
+                state.push_user_turn(next.clone());
+                let _ = cancel_tx.send(false);
+                state.cancelling = false;
+                let _ = cmd_tx.send(WorkerCmd::SendTurn(next));
+                dirty = true;
+            }
         }
         // Dispatch the oldest queued event only when the operator is not using the prompt.
         if state.inbox_pending > 0 && pending_move.is_none() && state.is_ready_for_inbox() {
@@ -2804,6 +2829,27 @@ fn handle_workspace_bridge_call(
     } else {
         dispatch_pending_move(state, pending_move, cmd_tx);
     }
+}
+
+/// Enter while a turn streams: queue a plain prompt as a follow-up. Commands are refused
+/// (and kept in the prompt bar) because they could race the running turn.
+fn queue_streaming_input(state: &mut AppState) {
+    let raw = state.take_input();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed == "/quit" || trimmed == "/exit" {
+        state.should_quit = true;
+        return;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('!') {
+        state.set_status_notice("finish or Esc current turn before running commands".to_string());
+        state.input = raw;
+        state.cursor_byte = state.input.len();
+        return;
+    }
+    state.enqueue_prompt(trimmed.to_string());
 }
 
 /// Hand an accepted workspace move to the worker once nothing else is in flight.
@@ -3650,6 +3696,7 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 if state.streaming {
+                    queue_streaming_input(state);
                     return;
                 }
                 let raw = state.take_input();
@@ -4354,6 +4401,40 @@ mod tests {
     fn wide_reply() -> (String, String) {
         let code = format!("{}END\n\tshort      # gap", "0123456789".repeat(12));
         (format!("```\nfits\n```\ntext\n```text\n{code}\n```\ntail\n"), code)
+    }
+
+    #[test]
+    fn enter_while_streaming_queues_prompts_but_keeps_commands_in_the_input() {
+        use crossterm::event::KeyCode::{Backspace, Enter, Up};
+        let mut d = Driver::new("hi");
+        d.st.streaming = true;
+        let type_and_enter = |d: &mut Driver, text: &str| {
+            for c in text.chars() {
+                d.press(crossterm::event::KeyCode::Char(c));
+            }
+            d.press(Enter);
+        };
+        type_and_enter(&mut d, " next step ");
+        type_and_enter(&mut d, "then this");
+        assert_eq!(d.st.queued_prompts, ["next step", "then this"]);
+        assert!(d.st.input.is_empty() && d.st.streaming);
+        assert!(d.st.visible_row_texts[23].contains("↳ 2 queued: next step"));
+
+        type_and_enter(&mut d, "/help");
+        assert_eq!(d.st.input, "/help", "commands stay in the prompt bar");
+        assert_eq!(d.st.queued_prompts.len(), 2);
+        d.st.take_input();
+
+        d.press(Up);
+        assert_eq!((d.st.input.as_str(), d.st.queued_prompts.len()), ("then this", 1));
+        d.st.take_input();
+        d.press(Backspace);
+        assert_eq!(d.st.input, "next step");
+        assert!(d.st.queued_prompts.is_empty());
+
+        d.st.take_input();
+        type_and_enter(&mut d, "/quit");
+        assert!(d.st.should_quit);
     }
 
     #[test]
