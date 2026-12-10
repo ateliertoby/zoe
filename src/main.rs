@@ -242,6 +242,25 @@ enum Commands {
         action: WorkspaceSubcommand,
     },
     /// Deliver a structured hook event to a workspace's inbox (host-only; refused inside sandbox)
+    #[command(after_help = "\
+DELIVERY & SAFETY:
+  Events are written atomically to <workspace>/.zoe/inbox/new/ (0700/0600) and wake any live
+  zoe TUI in that workspace with zero polling. The TUI dispatches a queued hook only when idle
+  (not streaming, empty prompt bar, no modal/rewind open). External payload text is wrapped in
+  <untrusted_hook_data> and separated from trusted instructions.
+
+TRUSTED TEMPLATES (<workspace>/.zoe/hooks.toml, or [hooks.templates] in ~/.config/zoe/config.toml):
+  [templates]
+  \"issue.needs_fix\" = \"Reproduce and fix the issue below, run tests, and report back.\"
+  \"alarm.fired\"     = \"Run the scheduled check below and report any errors.\"
+
+LOOP GUARD (~/.config/zoe/config.toml):
+  [hooks]
+  max_triggers_per_ref = 3   # max deliveries per (source, ref) in 24h (0 = unlimited)
+
+EXAMPLE:
+  zoe hook ~/Project/scope --source gitea --kind issue.needs_fix --ref scope#42 \\
+    --title \"Click fails on shadow DOM\" \"Repro steps: ...\"")]
     Hook {
         /// Target workspace directory path (tilde `~` expanded)
         workspace: String,
