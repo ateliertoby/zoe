@@ -253,6 +253,23 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_queued_inbox_pill() {
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let text = |st: &AppState, w: usize| {
+            build_status_rows(st, w, 1)
+                .0
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!text(&st, 120).contains('✉'));
+        st.inbox_pending = 2;
+        st.input = "typing".into();
+        assert!(text(&st, 120).contains("✉ 2 queued"), "{}", text(&st, 120));
+        assert!(text(&st, 8).contains("✉ 2") && !text(&st, 8).contains("queued"));
+    }
+
+    #[test]
     fn max_input_rows_scales_with_terminal_height() {
         assert_eq!(max_input_rows(45), 12);
         assert_eq!(max_input_rows(60), 12);

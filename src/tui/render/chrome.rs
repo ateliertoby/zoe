@@ -229,6 +229,16 @@ pub(super) fn build_status_rows(
         }
     }
 
+    // Queued machine-sent events (stays visible while typing or mid-turn).
+    if state.inbox_pending > 0 {
+        let style = Style::default().fg(Color::Cyan);
+        let label = format!("✉ {} queued", state.inbox_pending);
+        if !push_right(&mut right_items, &mut right_w, label, style, false, right_budget) {
+            let short = format!("✉ {}", state.inbox_pending);
+            let _ = push_right(&mut right_items, &mut right_w, short, style, false, right_budget);
+        }
+    }
+
     // New build indicator (secondary).
     if state.new_build_available {
         let style = Style::default().fg(Color::Magenta);

@@ -221,6 +221,8 @@ enum WorkerEvent {
     },
     Diff(Result<Vec<FileDiff>, String>),
     Rewound(Result<RewindReport, String>),
+    /// A `LoadRewindView` had nothing to show (e.g. no sibling branch).
+    RewindViewUnavailable,
     RewindView {
         view: Box<RewindView>,
         /// Prompt of the previewed sibling branch (`None` when entering the mode).
@@ -735,14 +737,33 @@ fn branch_request(agent: &Agent, user_node_id: u64, delta: isize) -> Result<Chec
 }
 
 /// Hand an inline rewind action to the worker.
-fn send_rewind_action(action: RewindAction, cmd_tx: &mpsc::UnboundedSender<WorkerCmd>) {
-    let _ = cmd_tx.send(match action {
+fn send_rewind_action(
+    state: &mut AppState,
+    action: RewindAction,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+) {
+    match action {
         RewindAction::PreviewBranch { user_node_id, delta } => {
-            WorkerCmd::LoadRewindView { branch: Some((user_node_id, delta)) }
+            request_rewind_view(state, cmd_tx, Some((user_node_id, delta)));
         }
-        RewindAction::LoadDiff { from, to, bytes } => WorkerCmd::LoadDiff { from, to, bytes },
-        RewindAction::Checkout(req) => WorkerCmd::Checkout(req),
-    });
+        RewindAction::LoadDiff { from, to, bytes } => {
+            let _ = cmd_tx.send(WorkerCmd::LoadDiff { from, to, bytes });
+        }
+        RewindAction::Checkout(req) => {
+            let _ = cmd_tx.send(WorkerCmd::Checkout(req));
+        }
+    }
+}
+
+/// Ask the worker for a rewind view; inbox dispatch is held until it arrives.
+fn request_rewind_view(
+    state: &mut AppState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    branch: Option<(u64, isize)>,
+) {
+    if cmd_tx.send(WorkerCmd::LoadRewindView { branch }).is_ok() {
+        state.pending_rewind = true;
+    }
 }
 
 /// Push a fresh local context-size estimate to the header (`ctx:~…`).
@@ -1851,12 +1872,14 @@ pub async fn run_tui(
                         None => Some(agent.session().head_id()),
                         Some((id, delta)) => agent.session().sibling_turn(id, delta),
                     };
-                    if let Some(through) = through {
-                        let _ = ev_tx.send(WorkerEvent::RewindView {
+                    // Always answer so the UI's `pending_rewind` gate clears.
+                    let _ = ev_tx.send(match through {
+                        Some(through) => WorkerEvent::RewindView {
                             view: Box::new(RewindView::load(&agent, through)),
                             select: branch.map(|_| through),
-                        });
-                    }
+                        },
+                        None => WorkerEvent::RewindViewUnavailable,
+                    });
                 }
                 cmd @ (WorkerCmd::Checkout(_) | WorkerCmd::SwitchBranch { .. }) => {
                     let req = match cmd {
@@ -2311,6 +2334,11 @@ pub async fn run_tui(
     let mut term_open = true;
     let mut ws_bridge_open = true;
     let mut pending_move: Option<PendingWorkspaceMove> = None;
+    // Machine-sent prompts (`zoe send`): woken by a Unix socket, never polled. Binding can fail
+    // (e.g. a second zoe in this workspace); queued events are still picked up when idle.
+    let inbox_wake = crate::inbox::InboxWakeListener::bind(&live_workdir).ok();
+    let mut active_inbox_file: Option<PathBuf> = None;
+    state.inbox_pending = crate::inbox::pending_count(&live_workdir);
 
     if let Some(notice) = startup_notice {
         state.push_notice(notice, false);
@@ -2322,6 +2350,33 @@ pub async fn run_tui(
         let _ = cmd_tx.send(WorkerCmd::SendTurn(p));
     }
     loop {
+        // The turn an inbox event started has ended (completed, failed, or cancelled).
+        if !state.streaming
+            && let Some(cur_path) = active_inbox_file.take()
+        {
+            let _ = crate::inbox::complete(&live_workdir, &cur_path);
+            state.inbox_pending = crate::inbox::pending_count(&live_workdir);
+            dirty = true;
+        }
+        // Dispatch the oldest queued event only when the operator is not using the prompt.
+        if state.inbox_pending > 0 && pending_move.is_none() && state.is_ready_for_inbox() {
+            match crate::inbox::claim_next(&live_workdir) {
+                Ok(Some((cur_path, ev))) => {
+                    active_inbox_file = Some(cur_path);
+                    state.inbox_pending = crate::inbox::pending_count(&live_workdir);
+                    let prompt = ev.format_prompt();
+                    state.push_user_turn(prompt.clone());
+                    let _ = cancel_tx.send(false);
+                    let _ = cmd_tx.send(WorkerCmd::SendTurn(prompt));
+                }
+                Ok(None) => state.inbox_pending = crate::inbox::pending_count(&live_workdir),
+                Err(e) => {
+                    state.inbox_pending = 0;
+                    state.push_notice(format!("[inbox error] {e:#}"), true);
+                }
+            }
+            dirty = true;
+        }
         // Turn start and end both rescan at once: a turn may spawn background daemons, and
         // exited children should be cleared promptly so polling can stop. Check before draw
         // so a newly detected build badge renders in the same frame as turn completion.
@@ -2443,6 +2498,14 @@ pub async fn run_tui(
                     pending_frame.get_or_insert(last_draw + STREAM_FRAME_INTERVAL);
                 }
             }
+            _ = async { inbox_wake.as_ref().expect("guarded by is_some").recv().await },
+                if inbox_wake.is_some() => {
+                let pending = crate::inbox::pending_count(&live_workdir);
+                if pending != state.inbox_pending {
+                    state.inbox_pending = pending;
+                    dirty = true;
+                }
+            }
             maybe_call = ws_bridge_rx.recv(), if ws_bridge_open => {
                 let Some(call) = maybe_call else {
                     ws_bridge_open = false;
@@ -2465,9 +2528,21 @@ pub async fn run_tui(
                         trim_after_idle_draw = false;
                         // Any interaction (focus, key, mouse, paste, resize) checks for a rebuild.
                         dirty |= maybe_check_new_build(binary_watch.as_ref(), &mut state, &mut last_build_check);
+                        // Reconcile a missed wake (e.g. no listener bound) without idle timers.
+                        if matches!(ev, Event::FocusGained) {
+                            let pending = crate::inbox::pending_count(&live_workdir);
+                            if pending != state.inbox_pending {
+                                state.inbox_pending = pending;
+                                dirty = true;
+                            }
+                        }
                         dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
                         if std::mem::take(&mut state.procs_rescan) {
                             next_proc_poll = Some(Instant::now());
+                        }
+                        if let Some(clear) = state.pending_inbox_cmd.take() {
+                            run_inbox_command(&mut state, &live_workdir, clear);
+                            dirty = true;
                         }
                         if let Some(shell_cmd) = state.pending_bg_shell_cmd.take() {
                             spawn_shell_job(&mut state, shell_cmd, &live_workdir, &shell_ev_tx, &mut shell_tasks);
@@ -2802,10 +2877,14 @@ fn handle_worker_event(
                 Err(e) => state.push_notice(format!("[rewind error] {e}"), true),
             }
         }
-        WorkerEvent::RewindView { view, select } => match select {
-            None => state.enter_rewind(*view),
-            Some(id) => state.preview_branch(*view, id),
-        },
+        WorkerEvent::RewindView { view, select } => {
+            state.pending_rewind = false;
+            match select {
+                None => state.enter_rewind(*view),
+                Some(id) => state.preview_branch(*view, id),
+            }
+        }
+        WorkerEvent::RewindViewUnavailable => state.pending_rewind = false,
         WorkerEvent::CheckedOut(res) => match res {
             Ok(out) => {
                 state.stop_streaming();
@@ -3417,7 +3496,7 @@ fn handle_key(
     // 1e. Inline rewind mode
     if state.rewind.is_some() {
         if let Some(action) = state.handle_rewind_key(key) {
-            send_rewind_action(action, cmd_tx);
+            send_rewind_action(state, action, cmd_tx);
         }
         return;
     }
@@ -3435,7 +3514,7 @@ fn handle_key(
                 return;
             }
             KeyCode::Char('r') if !state.streaming => {
-                let _ = cmd_tx.send(WorkerCmd::LoadRewindView { branch: None });
+                request_rewind_view(state, cmd_tx, None);
                 return;
             }
             _ => {}
@@ -3669,8 +3748,15 @@ fn handle_key(
                         let _ = cmd_tx.send(WorkerCmd::CompactContext(focus));
                     }
                     "/ps" => open_procs_modal(state),
+                    _ if slash_arg(trimmed, "/inbox").is_some() => {
+                        match slash_arg(trimmed, "/inbox").flatten() {
+                            None => state.pending_inbox_cmd = Some(false),
+                            Some("clear") => state.pending_inbox_cmd = Some(true),
+                            Some(_) => state.push_notice("usage: /inbox [clear]", true),
+                        }
+                    }
                     "/rewind" => {
-                        let _ = cmd_tx.send(WorkerCmd::LoadRewindView { branch: None });
+                        request_rewind_view(state, cmd_tx, None);
                     }
                     "/timeline" => {
                         let _ = cmd_tx.send(WorkerCmd::LoadTimeline);
@@ -3831,6 +3917,49 @@ fn handle_key(
 }
 
 /// Parse `/cmd` or `/cmd <arg>`: `None` if not this command, `Some(None)` if no argument.
+/// `/inbox` (list queued events) or `/inbox clear` (drop them).
+fn run_inbox_command(state: &mut AppState, workdir: &Path, clear: bool) {
+    if clear {
+        match crate::inbox::clear_pending(workdir) {
+            Ok(n) => state.push_notice(format!("cleared {n} queued inbox event(s)"), false),
+            Err(e) => state.push_notice(format!("[inbox error] {e:#}"), true),
+        }
+        state.inbox_pending = crate::inbox::pending_count(workdir);
+        return;
+    }
+    let pending = crate::inbox::list_pending(workdir);
+    state.inbox_pending = crate::inbox::pending_count(workdir);
+    if pending.is_empty() {
+        state.push_notice("inbox is empty", false);
+        return;
+    }
+    state.push_notice(format_inbox_listing(&pending), false);
+}
+
+fn format_inbox_listing(pending: &[(PathBuf, crate::inbox::InboxEvent)]) -> String {
+    let mut out = format!("{} queued inbox event(s):", pending.len());
+    for (_, ev) in pending {
+        let mut parts = vec![ev.from.clone()];
+        if let Some(c) = ev.correlation.as_deref() {
+            parts.push(c.to_string());
+        }
+        parts.push(format!("hop {}/{}", ev.hop, ev.max_hops));
+        let first = ev.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let preview: String = if first.chars().count() > 80 {
+            first.chars().take(79).chain(['…']).collect()
+        } else {
+            first.to_string()
+        };
+        let header: String = parts
+            .join(" · ")
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        out.push_str(&format!("\n  {header}: {preview}"));
+    }
+    out
+}
+
 fn slash_arg<'a>(input: &'a str, cmd: &str) -> Option<Option<&'a str>> {
     let rest = input.strip_prefix(cmd)?;
     if rest.is_empty() {
@@ -3855,7 +3984,8 @@ fn request_modal_diff(modal: &RewindModal, cmd_tx: &mpsc::UnboundedSender<Worker
 
 #[cfg(test)]
 mod tests {
-    use super::{Keepwarm, KeepwarmState, Usage, slash_arg};
+    use super::{Keepwarm, KeepwarmState, Usage, format_inbox_listing, slash_arg};
+    use std::path::PathBuf;
 
     #[test]
     fn keepwarm_pauses_on_cold_cache_and_after_two_errors() {
@@ -3887,6 +4017,23 @@ mod tests {
         assert!(!off.enabled());
         assert_eq!(off.arm(), None);
         assert!(!off.armed);
+    }
+
+    #[test]
+    fn inbox_listing_previews_first_line() {
+        let ev = crate::inbox::InboxEvent {
+            from: "scope".into(),
+            reply_to: None,
+            correlation: Some("gitea:scope#42".into()),
+            hop: 1,
+            max_hops: 3,
+            ts_unix_ms: 1,
+            body: "\nFixed in abc1234\nmore".into(),
+        };
+        assert_eq!(
+            format_inbox_listing(&[(PathBuf::new(), ev)]),
+            "1 queued inbox event(s):\n  scope · gitea:scope#42 · hop 1/3: Fixed in abc1234"
+        );
     }
 
     #[test]

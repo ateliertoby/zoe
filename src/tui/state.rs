@@ -229,6 +229,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     cmd("/rewind", "", "undo prompts inline, step forward, switch branches (Ctrl+R)", false),
     cmd("/timeline", "", "raw disk snapshot timeline and byte diffs", false),
     cmd("/ps", "", "inspect or kill running subprocesses", false),
+    cmd("/inbox", "[clear]", "show or clear queued inbox events", false),
     cmd("/allow", "[--session] [--tcp] <host> ...", "allow mutating requests", true),
     cmd("/mv", "<name|path>", "rename this workspace and reload in place", true),
     cmd("/cd", "<dir>", "move this session into another directory and reload there", true),
@@ -1079,7 +1080,13 @@ pub struct AppState {
     pub reload_exit: Option<super::TuiExit>,
     /// True while a `/mv`, `/cd`, or bridge workspace move is executing in the worker.
     pub workspace_move_in_flight: bool,
+    /// True between sending `LoadRewindView` and the worker's answer; holds inbox dispatch.
+    pub pending_rewind: bool,
     pub should_quit: bool,
+    /// Machine-sent events waiting in `.zoe/inbox/new/` (see `crate::inbox`).
+    pub inbox_pending: usize,
+    /// `/inbox` request for the event loop (which owns the workspace path): `true` = clear.
+    pub pending_inbox_cmd: Option<bool>,
 
     /// Directory holding the session `.jsonl` / `.blobs` files (`None` for ephemeral sessions).
     pub sessions_dir: Option<PathBuf>,
@@ -1194,7 +1201,10 @@ impl AppState {
             new_build_available: false,
             reload_exit: None,
             workspace_move_in_flight: false,
+            pending_rewind: false,
             should_quit: false,
+            inbox_pending: 0,
+            pending_inbox_cmd: None,
             sessions_dir: None,
             deferred_timeline: timeline[..window_start].to_vec(),
             deferred_owner,
@@ -1746,6 +1756,23 @@ impl AppState {
     pub fn turn_cancelled(&mut self) {
         self.stop_streaming();
         self.push_notice("[cancelled] turn interrupted", false);
+    }
+
+    pub fn is_rewinding(&self) -> bool {
+        self.rewind.is_some()
+    }
+
+    /// Whether a queued inbox event may start a turn now without disturbing the operator:
+    /// idle, nothing typed, no popup or rewind open, and no reload / workspace move pending.
+    pub fn is_ready_for_inbox(&self) -> bool {
+        !self.streaming
+            && self.input.is_empty()
+            && matches!(self.overlay, Overlay::None)
+            && !self.is_rewinding()
+            && !self.pending_rewind
+            && !self.should_quit
+            && !self.workspace_move_in_flight
+            && self.reload_exit.is_none()
     }
 
     pub fn push_user_turn(&mut self, prompt: String) {
@@ -3271,6 +3298,32 @@ mod tests {
 
     fn displays(m: &SlashMenu) -> Vec<&str> {
         m.items.iter().map(|i| i.display.as_str()).collect()
+    }
+
+    #[test]
+    fn inbox_dispatch_waits_for_an_idle_untouched_prompt() {
+        let mut s = st();
+        assert!(s.is_ready_for_inbox());
+        s.streaming = true;
+        assert!(!s.is_ready_for_inbox(), "mid-turn");
+        s.streaming = false;
+        type_str(&mut s, "half-typed");
+        assert!(!s.is_ready_for_inbox(), "operator is typing");
+        s.take_input();
+        assert!(s.is_ready_for_inbox());
+        s.overlay = Overlay::Procs(ProcsModal::new(&[]));
+        assert!(!s.is_ready_for_inbox(), "popup open");
+        s.overlay = Overlay::None;
+        s.workspace_move_in_flight = true;
+        assert!(!s.is_ready_for_inbox(), "workspace move");
+        s.workspace_move_in_flight = false;
+        s.pending_rewind = true;
+        assert!(!s.is_ready_for_inbox(), "rewind view loading");
+        s.pending_rewind = false;
+        s.should_quit = true;
+        assert!(!s.is_ready_for_inbox(), "quitting");
+        s.should_quit = false;
+        assert!(s.is_ready_for_inbox());
     }
 
     #[test]

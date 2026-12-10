@@ -116,6 +116,7 @@ impl PhysicsRuntime {
             .store_dir()
             .join(format!("ca-{}.pem", std::process::id()));
         let proxy = MitmProxy::start_with_tcp(ca_path, allow_hosts, allow_tcp, config_path).await?;
+        proxy.set_workdir(workdir.clone());
 
         Ok(Self {
             workdir,
@@ -186,6 +187,18 @@ impl PhysicsRuntime {
         // orphan lease to make the next zoe launch signal host processes (Red Line 1).
         if let Some(ldir) = crate::procs::ensure_lease_dir() {
             protected_write_paths.push(ldir);
+        }
+        // Protect the workspace inbox so a sandboxed agent can only deliver events through
+        // `/__zoe/send` (peer allowlist + operator hop ceiling), never by writing `new/` directly.
+        let inbox_dir = self.workdir.join(".zoe").join("inbox");
+        if cfg!(target_os = "macos") || inbox_dir.exists() {
+            protected_write_paths.push(inbox_dir);
+        }
+        // Protect `~/.config/zoe/run` so wake sockets cannot be planted, replaced, or removed.
+        if let Some(rdir) = crate::inbox::run_dir()
+            && (cfg!(target_os = "macos") || rdir.exists())
+        {
+            protected_write_paths.push(rdir);
         }
         let mut protected_secret_paths = Vec::new();
         if let Some(sdir) = crate::secrets::secrets_dir() {

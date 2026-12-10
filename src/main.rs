@@ -241,6 +241,31 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceSubcommand,
     },
+    /// Send an event/prompt to another zoe workspace's inbox
+    Send {
+        /// Target peer name (from `[events.peers]`) or workspace path (outer terminal only)
+        target: String,
+        /// Prompt/event body (reads from stdin if omitted and stdin is piped)
+        message: Vec<String>,
+        /// Sender label (defaults to current directory name)
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional reply-to peer name or workspace path
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Optional correlation ID (e.g. `gitea:scope#42`)
+        #[arg(long)]
+        correlation: Option<String>,
+        /// Current hop number in an inter-agent chain (default 1)
+        #[arg(long)]
+        hop: Option<u32>,
+        /// Max allowed hops before loop guard stops delivery (default from `[events].default_max_hops`)
+        #[arg(long)]
+        max_hops: Option<u32>,
+        /// Allow sending to the current workspace itself
+        #[arg(long = "self")]
+        allow_self: bool,
+    },
     /// Run live verification of all 3 physics laws on this machine
     Verify,
 }
@@ -1167,6 +1192,33 @@ async fn main() -> Result<()> {
         Commands::Workspace { action } => {
             run_workspace_cli(action).await?;
         }
+        Commands::Send {
+            target,
+            message,
+            from,
+            reply_to,
+            correlation,
+            hop,
+            max_hops,
+            allow_self,
+        } => {
+            let wd = match cli.workdir {
+                Some(p) => std::fs::canonicalize(&p)
+                    .with_context(|| format!("invalid workdir {}", p.display()))?,
+                None => std::env::current_dir()?,
+            };
+            let req = zoe::physics::proxy::SendBridgeRequest {
+                target,
+                body: String::new(),
+                from,
+                reply_to,
+                correlation,
+                hop,
+                max_hops,
+                allow_self,
+            };
+            run_send_cli(&wd, req, message).await?;
+        }
         Commands::Verify => {
             run_live_verify().await?;
         }
@@ -1225,6 +1277,115 @@ async fn run_workspace_cli(action: WorkspaceSubcommand) -> Result<()> {
         .map(|r| r.message)
         .unwrap_or(text);
     println!("{}", message.trim_end());
+    Ok(())
+}
+
+/// `zoe send`: deliver an event into a peer workspace's inbox. Inside a zoe sandbox this goes
+/// through the authenticated `/__zoe/send` bridge (allowlisted peers only); from an outer
+/// terminal it writes the target inbox directly.
+async fn run_send_cli(
+    workdir: &Path,
+    mut req: zoe::physics::proxy::SendBridgeRequest,
+    message: Vec<String>,
+) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    use zoe::physics::proxy::{BRIDGE_TOKEN_HEADER, SEND_BRIDGE_PATH, SendBridgeResponse};
+
+    let mut body = message.join(" ");
+    if body.trim().is_empty() && !io::stdin().is_terminal() {
+        let limit = zoe::inbox::MAX_EVENT_BODY_BYTES;
+        let mut buf = Vec::new();
+        io::stdin().take(limit as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() > limit {
+            bail!("refused: stdin body exceeds {limit} bytes");
+        }
+        body = String::from_utf8(buf).context("stdin body is not valid UTF-8")?;
+    }
+    if body.trim().is_empty() {
+        bail!("nothing to send (pass a message or pipe it on stdin)");
+    }
+    if body.len() > zoe::inbox::MAX_EVENT_BODY_BYTES {
+        bail!(
+            "refused: event body is {} bytes (max {})",
+            body.len(),
+            zoe::inbox::MAX_EVENT_BODY_BYTES
+        );
+    }
+    req.body = body;
+
+    let bridge = match (
+        std::env::var("ZOE_PROXY_PORT").ok().filter(|v| !v.is_empty()),
+        std::env::var("ZOE_BRIDGE_TOKEN").ok().filter(|v| !v.is_empty()),
+    ) {
+        (Some(p), Some(t)) => Some((p, t)),
+        _ => None,
+    };
+    if let Some((port, token)) = bridge {
+        let url = format!("http://127.0.0.1:{port}{SEND_BRIDGE_PATH}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        let resp = client
+            .post(&url)
+            .header(BRIDGE_TOKEN_HEADER, token)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            eprintln!("{}", text.trim_end());
+            std::process::exit(1);
+        }
+        match serde_json::from_str::<SendBridgeResponse>(&text) {
+            Ok(r) => println!("sent to {} ({})", r.peer, r.target),
+            Err(_) => println!("{}", text.trim_end()),
+        }
+        return Ok(());
+    }
+
+    let cfg = load_file_config(None)?;
+    let (label, target_dir) = match cfg.events.resolve_peer(&req.target) {
+        Some(found) => found,
+        None => {
+            let p = zoe::config::expand_tilde(req.target.trim());
+            if !p.is_dir() {
+                bail!(
+                    "`{}` is neither a peer in [events.peers] nor an existing directory",
+                    req.target
+                );
+            }
+            (String::new(), p)
+        }
+    };
+    let target_dir = std::fs::canonicalize(&target_dir)
+        .with_context(|| format!("target workspace {} does not exist", target_dir.display()))?;
+    let own = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    if target_dir == own && !req.allow_self {
+        bail!("refused: target is the current workspace (pass --self to override)");
+    }
+    let from = req.from.filter(|f| !f.trim().is_empty()).unwrap_or_else(|| {
+        own.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "zoe".into())
+    });
+    let event = zoe::inbox::InboxEvent {
+        from,
+        reply_to: req.reply_to.filter(|r| !r.trim().is_empty()),
+        correlation: req.correlation.filter(|c| !c.trim().is_empty()),
+        hop: req.hop.unwrap_or(1),
+        max_hops: req.max_hops.unwrap_or(cfg.events.default_max_hops),
+        ts_unix_ms: zoe::inbox::now_unix_ms(),
+        body: req.body,
+    };
+    zoe::inbox::enqueue(&target_dir, &event)?;
+    if label.is_empty() {
+        println!("sent to {}", target_dir.display());
+    } else {
+        println!("sent to {label} ({})", target_dir.display());
+    }
     Ok(())
 }
 

@@ -226,6 +226,67 @@ impl Default for SnapshotsConfig {
     }
 }
 
+/// Machine-sent prompt delivery between workspaces (`[events]`, see `crate::inbox`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EventsConfig {
+    /// Named peer workspaces that `zoe send <peer>` may deliver events to.
+    /// Values are directory paths (tilde `~` expanded). Required when sending from
+    /// inside a sandboxed agent.
+    pub peers: BTreeMap<String, String>,
+    /// Default maximum hop count for inter-agent event chains (loop guard, default 3).
+    pub default_max_hops: u32,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            default_max_hops: 3,
+        }
+    }
+}
+
+impl EventsConfig {
+    /// Resolve `target` against `[events.peers]`, first by peer name, then by matching a
+    /// configured peer's canonical path. Returns `(peer_name, path)`; the path is canonical
+    /// when the directory exists, otherwise the `~`-expanded configured value.
+    pub fn resolve_peer(&self, target: &str) -> Option<(String, PathBuf)> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(raw) = self.peers.get(target) {
+            return Some((target.to_string(), canonical_or_expanded(raw)));
+        }
+        self.resolve_peer_by_path(Path::new(&expand_tilde(target)))
+    }
+
+    /// Match `path` (canonicalized when it exists) against each configured peer's canonical path.
+    pub fn resolve_peer_by_path(&self, path: &Path) -> Option<(String, PathBuf)> {
+        let want = std::fs::canonicalize(path).ok()?;
+        self.peers.iter().find_map(|(name, raw)| {
+            let have = std::fs::canonicalize(expand_tilde(raw)).ok()?;
+            (have == want).then(|| (name.clone(), have))
+        })
+    }
+}
+
+/// Expand a leading `~` / `~/` using `HOME`; other paths are returned unchanged.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    match (raw, home) {
+        ("~", Some(h)) => PathBuf::from(h),
+        (r, Some(h)) if r.starts_with("~/") => PathBuf::from(h).join(&r[2..]),
+        (r, _) => PathBuf::from(r),
+    }
+}
+
+fn canonical_or_expanded(raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    std::fs::canonicalize(&expanded).unwrap_or(expanded)
+}
+
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +302,7 @@ pub struct FileConfig {
     pub web: WebConfig,
     pub procs: ProcsConfig,
     pub snapshots: SnapshotsConfig,
+    pub events: EventsConfig,
     pub models: BTreeMap<String, ModelProfile>,
 }
 
@@ -256,6 +318,7 @@ impl Default for FileConfig {
             web: WebConfig::default(),
             procs: ProcsConfig::default(),
             snapshots: SnapshotsConfig::default(),
+            events: EventsConfig::default(),
             models: BTreeMap::new(),
         }
     }
@@ -1067,6 +1130,65 @@ fn is_local_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_config_defaults_and_parses() {
+        let cfg: FileConfig = toml::from_str("").unwrap();
+        assert!(cfg.events.peers.is_empty());
+        assert_eq!(cfg.events.default_max_hops, 3);
+
+        let cfg: FileConfig = toml::from_str(
+            "[events]\ndefault_max_hops = 5\n[events.peers]\nscope = \"/tmp/scope\"\nweb = \"~/web\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.events.default_max_hops, 5);
+        assert_eq!(cfg.events.peers.len(), 2);
+        assert_eq!(cfg.events.peers["web"], "~/web");
+
+        let cfg: FileConfig = toml::from_str("[events.peers]\na = \"/x\"\n").unwrap();
+        assert_eq!(cfg.events.default_max_hops, 3, "partial table keeps defaults");
+    }
+
+    #[test]
+    fn events_resolve_peer_by_name_and_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer_dir = dir.path().join("peer");
+        std::fs::create_dir(&peer_dir).unwrap();
+        let canon = std::fs::canonicalize(&peer_dir).unwrap();
+        let mut events = EventsConfig::default();
+        events
+            .peers
+            .insert("peer".into(), peer_dir.to_string_lossy().into_owned());
+        events.peers.insert("ghost".into(), "/nonexistent/zoe-ghost".into());
+
+        assert_eq!(events.resolve_peer("peer"), Some(("peer".into(), canon.clone())));
+        // Exact (non-canonical spelling) path of an allowlisted peer resolves to its name.
+        let alt = dir.path().join("peer/../peer");
+        assert_eq!(
+            events.resolve_peer(&alt.to_string_lossy()),
+            Some(("peer".into(), canon.clone()))
+        );
+        // Configured-but-missing peers still resolve by name to their expanded path.
+        assert_eq!(
+            events.resolve_peer("ghost"),
+            Some(("ghost".into(), PathBuf::from("/nonexistent/zoe-ghost")))
+        );
+        // Unconfigured names and paths never resolve.
+        assert_eq!(events.resolve_peer("nope"), None);
+        assert_eq!(events.resolve_peer(&dir.path().to_string_lossy()), None);
+        assert_eq!(events.resolve_peer("  "), None);
+    }
+
+    #[test]
+    fn expand_tilde_uses_home() {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return;
+        };
+        assert_eq!(expand_tilde("~/a/b"), PathBuf::from(&home).join("a/b"));
+        assert_eq!(expand_tilde("~"), PathBuf::from(&home));
+        assert_eq!(expand_tilde("/abs/~/x"), PathBuf::from("/abs/~/x"));
+        assert_eq!(expand_tilde("~other/x"), PathBuf::from("~other/x"));
+    }
 
     #[test]
     fn procs_config_defaults_and_parses() {

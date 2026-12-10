@@ -824,6 +824,10 @@ mod tests {
         st.streaming = true;
         st.enter_rewind(view(&s, s.head_id()));
         assert!(st.rewind.is_none());
+        st.streaming = false;
+        assert!(st.is_ready_for_inbox());
+        st.enter_rewind(view(&s, s.head_id()));
+        assert!(st.is_rewinding() && !st.is_ready_for_inbox(), "inbox waits out rewind");
         let empty = Session::create_ephemeral("m");
         let mut st = app(&empty);
         st.enter_rewind(view(&empty, 0));

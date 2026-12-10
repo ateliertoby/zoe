@@ -3,6 +3,7 @@ pub mod agent;
 pub mod brief;
 pub mod claude;
 pub mod config;
+pub mod inbox;
 pub mod physics;
 pub mod procs;
 pub mod provider;
