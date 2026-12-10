@@ -1047,6 +1047,9 @@ pub struct AppState {
     pub tab_focused: bool,
     /// The worker hibernated after its idle deadline; shown as a muted header badge only.
     pub hibernated: bool,
+    /// Set in Observe Mode: a headless `zoe hook --run` worker owns the session and this TUI
+    /// only renders its live stream (read-only).
+    pub observing_headless: Option<crate::inbox::HeadlessMeta>,
     /// Set when a turn completes while the tab is unfocused; cleared on focus or user input.
     pub unseen_completion: bool,
     /// Set when a turn fails while the tab is unfocused; cleared on focus or user input.
@@ -1187,6 +1190,7 @@ impl AppState {
             custom_title: None,
             tab_focused: true,
             hibernated: false,
+            observing_headless: None,
             unseen_completion: false,
             unseen_error: false,
             subprocesses: Vec::new(),

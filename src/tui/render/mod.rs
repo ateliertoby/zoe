@@ -253,6 +253,40 @@ mod tests {
     }
 
     #[test]
+    fn header_and_footer_show_observe_mode() {
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let header = |st: &AppState| {
+            build_header_rows(st, 200, 2)
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        let footer = |st: &AppState| {
+            build_status_rows(st, 200, 1)
+                .0
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!header(&st).contains("◉ observing"));
+        assert!(!footer(&st).contains("Esc stop headless"));
+        st.observing_headless = Some(crate::inbox::HeadlessMeta {
+            pid: 42,
+            source: "gitea".into(),
+            kind: "issue.needs_fix".into(),
+            r#ref: Some("scope#42".into()),
+            title: None,
+            started_unix_ms: 0,
+        });
+        assert!(
+            header(&st).contains("◉ observing gitea:issue.needs_fix · scope#42"),
+            "{}",
+            header(&st)
+        );
+        assert!(footer(&st).contains("Esc stop headless"), "{}", footer(&st));
+    }
+
+    #[test]
     fn footer_shows_queued_prompt_preview() {
         let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
         let text = |st: &AppState| {

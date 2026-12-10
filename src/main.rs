@@ -249,6 +249,11 @@ DELIVERY & SAFETY:
   (not streaming, empty prompt bar, no modal/rewind open). External payload text is wrapped in
   <untrusted_hook_data> and separated from trusted instructions.
 
+HEADLESS (--run):
+  With --run and no live TUI in the workspace, this process drains the inbox itself (resuming
+  the latest session) and exits when the queue is empty; one worker per workspace (flock). Open
+  `zoe` there meanwhile to watch it live (Esc stops it); it hands over once the run ends.
+
 TRUSTED TEMPLATES (<workspace>/.zoe/hooks.toml, or [hooks.templates] in ~/.config/zoe/config.toml):
   [templates]
   \"issue.needs_fix\" = \"Reproduce and fix the issue below, run tests, and report back.\"
@@ -281,6 +286,10 @@ EXAMPLE:
         /// Bypass the per-ref 24h loop guard
         #[arg(long)]
         force: bool,
+        /// If no live TUI is listening, run queued hooks headlessly (resuming latest session)
+        /// and exit when done
+        #[arg(long)]
+        run: bool,
     },
     /// Run live verification of all 3 physics laws on this machine
     Verify,
@@ -880,7 +889,7 @@ fn exec_reload(
 
 /// Reap what dead sessions left behind, start this session's orphan lease, and make fatal
 /// signals clean up too.
-fn start_process_hygiene() {
+fn start_process_hygiene(exit_on_interrupt: bool) {
     let procs_cfg = zoe::config::load_file_config(None)
         .map(|c| c.procs)
         .unwrap_or_default();
@@ -894,7 +903,7 @@ fn start_process_hygiene() {
         }
     }
     zoe::procs::init_lease();
-    clean_up_on_fatal_signals();
+    clean_up_on_fatal_signals(exit_on_interrupt);
 }
 
 /// Stop every remaining subprocess and drop the lease: nothing may outlive this session.
@@ -912,7 +921,14 @@ struct HygieneGuard {
 
 impl HygieneGuard {
     fn start() -> Self {
-        start_process_hygiene();
+        start_process_hygiene(true);
+        Self { armed: true }
+    }
+
+    /// Like [`Self::start`], but SIGINT/SIGTERM are left to the caller (a headless run turns
+    /// them into a graceful cancel).
+    fn start_headless() -> Self {
+        start_process_hygiene(false);
         Self { armed: true }
     }
 
@@ -932,9 +948,12 @@ impl Drop for HygieneGuard {
 
 /// Children run in their own process groups, so the terminal no longer delivers Ctrl+C or a
 /// hangup to them: pass it on before dying of it.
-fn clean_up_on_fatal_signals() {
+fn clean_up_on_fatal_signals(exit_on_interrupt: bool) {
     #[cfg(unix)]
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if !exit_on_interrupt && sig != libc::SIGHUP {
+            continue;
+        }
         // SAFETY: a null `act` only queries the disposition into the zeroed `old`.
         let ignored = unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
@@ -969,11 +988,25 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::Chat(sub_flags) => {
-            let flags = sub_flags.merge_over(top_flags);
+            let mut flags = sub_flags.merge_over(top_flags);
             let explicit_store = cli.store.clone();
             // clap only sees conflicts within one level (not `zoe -r chat -n`).
             if flags.new && flags.resume.is_some() {
                 bail!("--new cannot be used with --resume");
+            }
+            let launch = match cli.workdir.clone() {
+                Some(dir) => dir,
+                None => std::env::current_dir()?,
+            };
+            // A running headless hook means "watch it, then continue its session": never start
+            // a scratch workspace instead.
+            if !flags.plain
+                && !flags.new
+                && flags.resume.is_none()
+                && std::fs::canonicalize(&launch)
+                    .is_ok_and(|d| zoe::inbox::probe_headless(&d).is_some())
+            {
+                flags.resume = Some("latest".into());
             }
             let ChatPaths {
                 workdir: wd,
@@ -983,13 +1016,35 @@ async fn main() -> Result<()> {
             } = resolve_chat_paths(
                 &flags,
                 cli.workdir.is_some(),
-                &match cli.workdir {
-                    Some(dir) => dir,
-                    None => std::env::current_dir()?,
-                },
+                &launch,
                 cli.store,
                 zoe::workspace::create_scratch_workspace,
             )?;
+            // A headless `zoe hook --run` owns this workspace's session: watch it read-only
+            // first, then continue interactively in the session it just updated.
+            let mut handover = zoe::tui::TuiHandover::default();
+            if !flags.plain
+                && !flags.new
+                && let Some(meta) = zoe::inbox::probe_headless(&wd)
+            {
+                match zoe::tui::run_observe_tui(&wd, meta).await? {
+                    zoe::tui::ObserveExit::Quit => return Ok(()),
+                    zoe::tui::ObserveExit::Handover {
+                        queued_prompts,
+                        draft_input,
+                    } => {
+                        if flags.resume.is_none()
+                            && matches!(Session::open_latest(&sessions_dir(&wd)), Ok(Some(_)))
+                        {
+                            flags.resume = Some("latest".into());
+                        }
+                        handover = zoe::tui::TuiHandover {
+                            queued_prompts,
+                            draft_input,
+                        };
+                    }
+                }
+            }
             let hygiene = HygieneGuard::start();
             let exit = if flags.plain {
                 run_chat_plain(&wd, &st, flags.clone(), binary_watch.clone(), startup_notice)
@@ -1008,6 +1063,7 @@ async fn main() -> Result<()> {
                     binary_watch.clone(),
                     flags.continue_prompt.clone(),
                     startup_notice,
+                    handover,
                 )
                 .await?
             };
@@ -1145,7 +1201,7 @@ async fn main() -> Result<()> {
             )
             .await?;
             apply_snapshot_retention(&mut rt, file_cfg.snapshots.max_steps);
-            clean_up_on_fatal_signals();
+            clean_up_on_fatal_signals(true);
             let out = rt.run_command(&cmd).await?;
             if !out.stdout.is_empty() {
                 print!("{}", out.stdout);
@@ -1216,6 +1272,7 @@ async fn main() -> Result<()> {
             title,
             payload,
             force,
+            run,
         } => {
             run_hook_cli(HookArgs {
                 workspace,
@@ -1225,7 +1282,9 @@ async fn main() -> Result<()> {
                 title,
                 payload,
                 force,
-            })?;
+                run,
+            })
+            .await?;
         }
         Commands::Verify => {
             run_live_verify().await?;
@@ -1296,12 +1355,13 @@ struct HookArgs {
     title: Option<String>,
     payload: Vec<String>,
     force: bool,
+    run: bool,
 }
 
 /// `zoe hook`: deliver a structured hook event into a workspace inbox. Host-only: a sandboxed
 /// agent must never be able to trigger itself or other workspaces, so this refuses to run when
 /// the zoe sandbox environment is present (the inbox is also write-protected under Law 2).
-fn run_hook_cli(args: HookArgs) -> Result<()> {
+async fn run_hook_cli(args: HookArgs) -> Result<()> {
     use std::io::{IsTerminal, Read};
     use zoe::inbox::{HOOK_PROTOCOL_VERSION, HookEvent, MAX_HOOK_PAYLOAD_BYTES};
 
@@ -1349,8 +1409,188 @@ fn run_hook_cli(args: HookArgs) -> Result<()> {
         cfg.hooks.max_triggers_per_ref
     };
     let path = zoe::inbox::enqueue_checked(&target_dir, &event, max_triggers)?;
-    println!("hooked {}:{} -> {}", event.source, event.kind, path.display());
+    let hooked = format!("hooked {}:{} -> {}", event.source, event.kind, path.display());
+    if !args.run {
+        println!("{hooked}");
+        return Ok(());
+    }
+    if zoe::inbox::is_live_tui_listening(&target_dir) {
+        println!("{hooked} (dispatched to live TUI)");
+        return Ok(());
+    }
+    let meta = zoe::inbox::HeadlessMeta {
+        pid: std::process::id(),
+        source: event.source.clone(),
+        kind: event.kind.clone(),
+        r#ref: event.r#ref.clone(),
+        title: event.title.clone(),
+        started_unix_ms: zoe::inbox::now_unix_ms(),
+    };
+    let Some(mut lock) = zoe::inbox::HeadlessLock::try_acquire(&target_dir, &meta)? else {
+        println!("{hooked} (queued for active headless worker)");
+        return Ok(());
+    };
+    // A TUI may have started between the probe and taking the lock: it dispatches instead.
+    if zoe::inbox::is_live_tui_listening(&target_dir) {
+        drop(lock);
+        println!("{hooked} (dispatched to live TUI)");
+        return Ok(());
+    }
+    println!("{hooked} (running headlessly)");
+    let hygiene = HygieneGuard::start_headless();
+    let (cancel_tx, _) = tokio::sync::watch::channel(false);
+    spawn_headless_cancel_on_signals(cancel_tx.clone());
+    loop {
+        let res = run_headless_inbox(&target_dir, &mut lock, &cancel_tx).await;
+        drop(lock);
+        res?;
+        // An event enqueued while we still held the lock found it busy and was left to us:
+        // pick it up now that the lock is free, unless stopped or a TUI took over.
+        if *cancel_tx.borrow()
+            || zoe::inbox::pending_count(&target_dir) == 0
+            || zoe::inbox::is_live_tui_listening(&target_dir)
+        {
+            break;
+        }
+        let meta = zoe::inbox::HeadlessMeta {
+            started_unix_ms: zoe::inbox::now_unix_ms(),
+            ..meta.clone()
+        };
+        match zoe::inbox::HeadlessLock::try_acquire(&target_dir, &meta)? {
+            Some(l) => lock = l,
+            None => break,
+        }
+    }
+    drop(hygiene);
     Ok(())
+}
+
+/// First SIGINT/SIGTERM (e.g. Esc in an observing TUI) stops the in-flight headless turn and
+/// the queue; a second one exits at once.
+fn spawn_headless_cancel_on_signals(cancel_tx: tokio::sync::watch::Sender<bool>) {
+    #[cfg(unix)]
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        let kind = tokio::signal::unix::SignalKind::from_raw(sig);
+        let Ok(mut stream) = tokio::signal::unix::signal(kind) else {
+            continue;
+        };
+        let cancel_tx = cancel_tx.clone();
+        tokio::spawn(async move {
+            while stream.recv().await.is_some() {
+                if *cancel_tx.borrow() {
+                    stop_process_hygiene();
+                    std::process::exit(128 + sig);
+                }
+                let _ = cancel_tx.send(true);
+            }
+        });
+    }
+}
+
+/// Drain `target_dir`'s inbox one event per turn in the latest session, streaming every turn
+/// to `headless.stream.jsonl` for observing TUIs. Stops early once `cancel_tx` is set.
+async fn run_headless_inbox(
+    target_dir: &Path,
+    lock: &mut zoe::inbox::HeadlessLock,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use zoe::inbox::{HeadlessStreamEvent as Hs, HeadlessStreamWriter};
+
+    let flags = AgentFlags {
+        resume: matches!(Session::open_latest(&sessions_dir(target_dir)), Ok(Some(_)))
+            .then(|| "latest".to_string()),
+        ..Default::default()
+    };
+    let store = target_dir.join(".zoe").join("store");
+    let (mut agent, _, _) = init_agent(target_dir, &store, &flags, false).await?;
+    let writer = Arc::new(Mutex::new(HeadlessStreamWriter::create(target_dir)?));
+    let write = |ev: Hs| {
+        if let Ok(mut w) = writer.lock() {
+            w.write(&ev);
+        }
+    };
+    let mut result = Ok(());
+    while !*cancel_tx.borrow() {
+        let (cur_path, ev) = match zoe::inbox::claim_next(target_dir) {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        let _ = lock.update_meta(&zoe::inbox::HeadlessMeta {
+            pid: std::process::id(),
+            source: ev.source.clone(),
+            kind: ev.kind.clone(),
+            r#ref: ev.r#ref.clone(),
+            title: ev.title.clone(),
+            started_unix_ms: zoe::inbox::now_unix_ms(),
+        });
+        // Re-read templates per event so operator edits apply without a restart.
+        let templates = load_file_config(None)
+            .map(|c| c.hooks.templates)
+            .unwrap_or_default();
+        let template = zoe::inbox::resolve_template(target_dir, &ev.kind, &templates);
+        let prompt = ev.format_prompt(template.as_deref());
+        write(Hs::Prompt { text: prompt.clone() });
+        eprintln!("[zoe] headless: running {}:{}", ev.source, ev.kind);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let fwd_writer = Arc::clone(&writer);
+        let fwd = tokio::spawn(async move {
+            while let Some(aev) = rx.recv().await {
+                let out = match aev {
+                    AgentEvent::ThinkingDelta(text) => Hs::ThinkingDelta { text },
+                    AgentEvent::TextDelta(text) => Hs::TextDelta { text },
+                    AgentEvent::ToolStart { id, name, summary, input } => Hs::ToolStart {
+                        id,
+                        name,
+                        summary,
+                        input: input.to_string(),
+                    },
+                    AgentEvent::ToolDone { id, name, is_error, output, .. } => Hs::ToolEnd {
+                        id,
+                        name,
+                        output,
+                        is_error,
+                    },
+                    AgentEvent::Notice(text) => Hs::Notice { text, is_error: false },
+                    AgentEvent::Compacted { auto, .. } => Hs::Notice {
+                        text: if auto { "context auto-compacted" } else { "context compacted" }
+                            .into(),
+                        is_error: false,
+                    },
+                    _ => continue,
+                };
+                if let Ok(mut w) = fwd_writer.lock() {
+                    w.write(&out);
+                }
+            }
+        });
+        let res = agent
+            .send_turn_cancellable(&prompt, tx, cancel_tx.subscribe())
+            .await;
+        let _ = fwd.await;
+        match res {
+            Ok(()) => write(Hs::TurnDone),
+            Err(e) if zoe::agent::is_turn_cancelled(&e) => {
+                write(Hs::Notice { text: "[cancelled] headless turn interrupted".into(), is_error: false });
+                write(Hs::TurnDone);
+                eprintln!("[zoe] headless: cancelled");
+            }
+            Err(e) => {
+                write(Hs::TurnError { message: format!("{e:#}") });
+                eprintln!("[zoe] headless: turn failed: {e:#}");
+            }
+        }
+        let _ = zoe::inbox::complete(target_dir, &cur_path);
+    }
+    // Before `agent` drops: killing its subprocess would reparent (and so hide) the rest.
+    zoe::procs::terminate_all_descendants(EXIT_GRACE);
+    drop(agent);
+    result
 }
 
 async fn run_review_cli(

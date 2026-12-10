@@ -223,6 +223,13 @@ fn ensure_layout(workdir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// `<workdir>/.zoe/inbox` if both components exist and neither is a symlink.
+fn existing_root(workdir: &Path) -> Option<PathBuf> {
+    let zoe = workdir.join(".zoe");
+    let root = zoe.join("inbox");
+    (check_real_dir(&zoe).ok()? && check_real_dir(&root).ok()?).then_some(root)
+}
+
 /// `<workdir>/.zoe/inbox/<sub>` if every component exists and none is a symlink.
 fn existing_subdir(workdir: &Path, sub: &str) -> Option<PathBuf> {
     let zoe = workdir.join(".zoe");
@@ -559,6 +566,12 @@ pub fn wake_socket_path(workdir: &Path) -> Option<PathBuf> {
 
 /// Fire-and-forget, non-blocking connect to the wake socket (no payload; errors ignored).
 fn wake(path: &Path) {
+    let _ = connect_nonblocking(path);
+}
+
+/// Non-blocking connect to the Unix socket at `path`, closed at once (no payload). `true` when
+/// something is listening: the connect succeeded or is pending on a full accept backlog.
+fn connect_nonblocking(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: plain socket syscalls on a zero-initialized `sockaddr_un` whose path is bounds
@@ -566,7 +579,7 @@ fn wake(path: &Path) {
     unsafe {
         let mut addr: libc::sockaddr_un = std::mem::zeroed();
         if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
-            return;
+            return false;
         }
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
@@ -585,20 +598,32 @@ fn wake(path: &Path) {
         }
         let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
         if fd < 0 {
-            return;
+            return false;
         }
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags >= 0 {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::connect(
+        let rc = libc::connect(
             fd,
             &addr as *const libc::sockaddr_un as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
         );
+        let ok = rc == 0
+            || matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINPROGRESS | libc::EAGAIN)
+            );
         libc::close(fd);
+        ok
     }
+}
+
+/// Whether a live interactive zoe is listening on this workspace's wake socket (and so will
+/// dispatch queued hooks itself).
+pub fn is_live_tui_listening(workdir: &Path) -> bool {
+    wake_socket_path(workdir).is_some_and(|p| connect_nonblocking(&p))
 }
 
 /// Zero-polling wakeup listener for a live interactive zoe (see [`wake_socket_path`]).
@@ -665,6 +690,285 @@ impl Drop for InboxWakeListener {
         {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless hook runner (`zoe hook --run`): single-worker lock and live event stream.
+// ---------------------------------------------------------------------------------------------
+
+/// Lock file held (`flock`) by the one headless worker draining this workspace's inbox.
+const HEADLESS_LOCK_FILE: &str = "headless.lock";
+/// Live JSONL event stream of the current headless run (truncated when a run starts).
+const HEADLESS_STREAM_FILE: &str = "headless.stream.jsonl";
+/// Cap on the lock file's metadata read back by [`probe_headless`].
+const MAX_HEADLESS_META_BYTES: u64 = 8 * 1024;
+/// Most bytes [`HeadlessStreamReader::read_new`] pulls in per call.
+const MAX_STREAM_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the headless worker is doing, stored in `headless.lock` while the lock is held.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeadlessMeta {
+    pub pid: u32,
+    pub source: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub started_unix_ms: u64,
+}
+
+impl HeadlessMeta {
+    /// Placeholder for a held lock whose metadata cannot be read (mid-write or corrupt).
+    fn unknown() -> Self {
+        Self {
+            pid: 0,
+            source: "hook".into(),
+            kind: "running".into(),
+            r#ref: None,
+            title: None,
+            started_unix_ms: 0,
+        }
+    }
+}
+
+/// Open `path` as a regular file (never following a symlink), `0600` when created.
+fn open_private_file(path: &Path, write: bool, create: bool, extra_flags: i32) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | extra_flags)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if !f.metadata()?.is_file() {
+        bail!("refused: {} is not a regular file", path.display());
+    }
+    Ok(f)
+}
+
+/// Non-blocking exclusive `flock`: `Ok(false)` when another open file description holds it.
+fn try_flock_exclusive(f: &fs::File) -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `flock` on a valid, owned fd.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EWOULDBLOCK) => Ok(false),
+        #[allow(unreachable_patterns)] // EAGAIN == EWOULDBLOCK on macOS and Linux.
+        Some(libc::EAGAIN) => Ok(false),
+        _ => Err(err).context("flock headless.lock"),
+    }
+}
+
+/// Exclusive single-worker lock for `zoe hook --run`, released (and its metadata cleared) on
+/// drop or process exit.
+pub struct HeadlessLock {
+    file: fs::File,
+}
+
+impl HeadlessLock {
+    /// Take the workspace's headless lock without blocking; `Ok(None)` when a worker holds it.
+    pub fn try_acquire(workdir: &Path, meta: &HeadlessMeta) -> Result<Option<Self>> {
+        let root = ensure_layout(workdir)?;
+        let file = open_private_file(&root.join(HEADLESS_LOCK_FILE), true, true, 0)?;
+        // An observer's `probe_headless` holds the lock for an instant; only a lock that stays
+        // held belongs to a worker.
+        let mut acquired = false;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if try_flock_exclusive(&file)? {
+                acquired = true;
+                break;
+            }
+        }
+        if !acquired {
+            return Ok(None);
+        }
+        let mut lock = Self { file };
+        lock.update_meta(meta)?;
+        Ok(Some(lock))
+    }
+
+    /// Replace the metadata observers see (e.g. when the worker moves on to the next event).
+    pub fn update_meta(&mut self, meta: &HeadlessMeta) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let json = serde_json::to_vec(meta)?;
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&json)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for HeadlessLock {
+    fn drop(&mut self) {
+        // Clear before closing (which releases the `flock`) so no stale metadata outlives us.
+        let _ = self.file.set_len(0);
+    }
+}
+
+fn read_headless_meta(f: &mut fs::File) -> Option<HeadlessMeta> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_HEADLESS_META_BYTES).read_to_end(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+/// The running headless worker's metadata, or `None` when no worker holds the lock. Never
+/// reports `None` while the lock is held, even if the metadata is mid-write.
+pub fn probe_headless(workdir: &Path) -> Option<HeadlessMeta> {
+    let root = existing_root(workdir)?;
+    let mut f = open_private_file(&root.join(HEADLESS_LOCK_FILE), false, false, 0).ok()?;
+    match try_flock_exclusive(&f) {
+        // Nobody holds it; closing `f` releases our probe lock at once.
+        Ok(true) => None,
+        Ok(false) => read_headless_meta(&mut f)
+            .or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                read_headless_meta(&mut f)
+            })
+            .or_else(|| Some(HeadlessMeta::unknown())),
+        Err(_) => None,
+    }
+}
+
+/// One line of `headless.stream.jsonl`: what an observing TUI renders live.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HeadlessStreamEvent {
+    Prompt {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        #[serde(default)]
+        summary: String,
+        input: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    Notice {
+        text: String,
+        is_error: bool,
+    },
+    TurnDone,
+    TurnError {
+        message: String,
+    },
+}
+
+/// Append-only writer of the headless event stream (best-effort: errors are swallowed).
+pub struct HeadlessStreamWriter {
+    file: fs::File,
+}
+
+impl HeadlessStreamWriter {
+    /// Start an empty `headless.stream.jsonl` for a new run. The old file is replaced rather
+    /// than truncated, so a reader tells the runs apart by inode even if the new one has
+    /// already grown past its offset.
+    pub fn create(workdir: &Path) -> Result<Self> {
+        let root = ensure_layout(workdir)?;
+        let path = root.join(HEADLESS_STREAM_FILE);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+        }
+        let file = open_private_file(&path, true, true, libc::O_EXCL)?;
+        Ok(Self { file })
+    }
+
+    pub fn write(&mut self, ev: &HeadlessStreamEvent) {
+        use std::io::{Seek, SeekFrom};
+        let Ok(mut line) = serde_json::to_vec(ev) else {
+            return;
+        };
+        line.push(b'\n');
+        // Always append at the end, even if something else truncated the file meanwhile.
+        if self.file.seek(SeekFrom::End(0)).is_ok() {
+            let _ = self.file.write_all(&line);
+            let _ = self.file.flush();
+        }
+    }
+}
+
+/// Incremental tail of `headless.stream.jsonl` that only ever consumes complete lines.
+pub struct HeadlessStreamReader {
+    workdir: PathBuf,
+    offset: u64,
+    /// `(dev, ino)` of the file `offset` refers to.
+    file_id: Option<(u64, u64)>,
+}
+
+impl HeadlessStreamReader {
+    pub fn new(workdir: &Path) -> Self {
+        Self {
+            workdir: workdir.to_path_buf(),
+            offset: 0,
+            file_id: None,
+        }
+    }
+
+    /// Events appended since the last call. A partial trailing line is left for the next call;
+    /// a file that shrank (a new run truncated it) is re-read from the start.
+    pub fn read_new(&mut self) -> Vec<HeadlessStreamEvent> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        let Some(root) = existing_root(&self.workdir) else {
+            return Vec::new();
+        };
+        let Ok(mut f) = open_private_file(&root.join(HEADLESS_STREAM_FILE), false, false, libc::O_NONBLOCK) else {
+            return Vec::new();
+        };
+        let Ok(m) = f.metadata() else {
+            return Vec::new();
+        };
+        let (len, id) = (m.len(), Some((m.dev(), m.ino())));
+        if len < self.offset || id != self.file_id {
+            self.offset = 0;
+            self.file_id = id;
+        }
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if f.take(MAX_STREAM_READ_BYTES).read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            // A single line longer than the read cap can never complete here: skip past it.
+            if buf.len() as u64 >= MAX_STREAM_READ_BYTES {
+                self.offset += buf.len() as u64;
+            }
+            return Vec::new();
+        };
+        self.offset += last_nl as u64 + 1;
+        buf[..last_nl]
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect()
     }
 }
 
@@ -1051,6 +1355,114 @@ mod tests {
         // Exactly at the window edge still counts.
         assert_eq!(count_recent_ref_triggers(wd, "gitea", "scope#42", t0 + REF_LOOP_WINDOW_MS), 4);
         enqueue_checked(wd, &ref_ev("scope#42", later), 3).unwrap();
+    }
+
+    fn meta(kind: &str) -> HeadlessMeta {
+        HeadlessMeta {
+            pid: std::process::id(),
+            source: "gitea".into(),
+            kind: kind.into(),
+            r#ref: Some("scope#42".into()),
+            title: None,
+            started_unix_ms: 7,
+        }
+    }
+
+    #[test]
+    fn headless_lock_is_exclusive_and_probed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        assert_eq!(probe_headless(wd), None, "no inbox yet");
+
+        let mut lock = HeadlessLock::try_acquire(wd, &meta("issue.needs_fix")).unwrap().unwrap();
+        let lock_path = wd.join(".zoe/inbox/headless.lock");
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(probe_headless(wd), Some(meta("issue.needs_fix")));
+        assert!(HeadlessLock::try_acquire(wd, &meta("other")).unwrap().is_none());
+
+        lock.update_meta(&meta("alarm.fired")).unwrap();
+        assert_eq!(probe_headless(wd).unwrap().kind, "alarm.fired");
+
+        // Held but unreadable metadata still reports a running worker.
+        fs::OpenOptions::new().write(true).open(&lock_path).unwrap().set_len(0).unwrap();
+        let fallback = probe_headless(wd).unwrap();
+        assert_eq!((fallback.pid, fallback.kind.as_str()), (0, "running"));
+
+        drop(lock);
+        assert_eq!(fs::read(&lock_path).unwrap().len(), 0, "metadata cleared on drop");
+        assert_eq!(probe_headless(wd), None);
+        // A probe never leaves the lock held.
+        let again = HeadlessLock::try_acquire(wd, &meta("x")).unwrap();
+        assert!(again.is_some());
+    }
+
+    #[test]
+    fn headless_lock_refuses_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        ensure_layout(wd).unwrap();
+        let target = wd.join("elsewhere");
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, wd.join(".zoe/inbox/headless.lock")).unwrap();
+        assert!(HeadlessLock::try_acquire(wd, &meta("x")).is_err());
+        assert_eq!(probe_headless(wd), None);
+    }
+
+    #[test]
+    fn headless_stream_reads_complete_lines_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let mut reader = HeadlessStreamReader::new(wd);
+        assert!(reader.read_new().is_empty(), "missing file");
+
+        let mut w = HeadlessStreamWriter::create(wd).unwrap();
+        let prompt = HeadlessStreamEvent::Prompt { text: "fix it\nplease".into() };
+        w.write(&prompt);
+        w.write(&HeadlessStreamEvent::TextDelta { text: "ok".into() });
+        assert_eq!(
+            reader.read_new(),
+            vec![prompt.clone(), HeadlessStreamEvent::TextDelta { text: "ok".into() }]
+        );
+        assert!(reader.read_new().is_empty());
+
+        // A partial trailing line is held back until its newline arrives; corrupt lines skip.
+        let path = wd.join(".zoe/inbox/headless.stream.jsonl");
+        let mut raw = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        raw.write_all(b"not json\n{\"type\":\"turn_").unwrap();
+        assert!(reader.read_new().is_empty());
+        raw.write_all(b"done\"}\n").unwrap();
+        assert_eq!(reader.read_new(), vec![HeadlessStreamEvent::TurnDone]);
+
+        // A new run truncates the stream: the reader starts over.
+        let mut w = HeadlessStreamWriter::create(wd).unwrap();
+        w.write(&HeadlessStreamEvent::TurnError { message: "boom".into() });
+        assert_eq!(
+            reader.read_new(),
+            vec![HeadlessStreamEvent::TurnError { message: "boom".into() }]
+        );
+        // A fresh reader replays from the start.
+        assert_eq!(HeadlessStreamReader::new(wd).read_new().len(), 1);
+
+        // A new run that already grew past the old offset is still read from its start.
+        let mut w = HeadlessStreamWriter::create(wd).unwrap();
+        let long = HeadlessStreamEvent::TextDelta { text: "z".repeat(4096) };
+        w.write(&long);
+        assert_eq!(reader.read_new(), vec![long]);
+    }
+
+    #[test]
+    fn live_tui_probe_tracks_wake_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_live_tui_listening(dir.path()));
+        // Restricted environments (e.g. nested sandbox) may forbid binding: skip there.
+        let Ok(listener) = InboxWakeListener::bind(dir.path()) else {
+            return;
+        };
+        assert!(is_live_tui_listening(dir.path()));
+        drop(listener);
+        assert!(!is_live_tui_listening(dir.path()));
     }
 
     #[test]

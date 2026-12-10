@@ -122,6 +122,16 @@ pub(super) fn build_header_rows(state: &AppState, max_width: usize, max_rows: us
     if state.hibernated {
         brand.push(Span::styled(" · ☾ idle", Style::default().fg(Color::DarkGray)));
     }
+    if let Some(meta) = &state.observing_headless {
+        let mut badge = format!(" · ◉ observing {}:{}", meta.source, meta.kind);
+        if let Some(r) = meta.r#ref.as_deref() {
+            badge.push_str(&format!(" · {r}"));
+        }
+        brand.push(Span::styled(
+            badge,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let mut items = vec![BarItem::new(brand, "")];
     if state.last_input_tokens > 0 {
@@ -315,6 +325,9 @@ pub(super) fn build_status_rows(
     } else if state.rewind.is_none() {
         let hint_style = Style::default().fg(Color::DarkGray);
         let hints: &[&str] = match state.focus {
+            FocusMode::Input if state.observing_headless.is_some() => {
+                &["Esc stop headless", "type + Enter to queue", "Ctrl+C exit"]
+            }
             FocusMode::Input => &["Shift+Tab:browse", "Ctrl+R:rewind", "Ctrl+O:toggle", "/help"],
             FocusMode::Browse if state.selected_code.is_some() => {
                 &["↑/↓:select", "←/→:pan", "w:wrap", "c:copy", "Esc:input"]

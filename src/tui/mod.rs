@@ -63,6 +63,25 @@ pub enum TuiExit {
     },
 }
 
+/// How an Observe Mode TUI ([`run_observe_tui`]) ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObserveExit {
+    /// The headless run ended: continue in the interactive TUI with what the operator typed.
+    Handover {
+        queued_prompts: std::collections::VecDeque<String>,
+        draft_input: String,
+    },
+    /// The operator stopped watching (the headless worker, if any, keeps running).
+    Quit,
+}
+
+/// Operator input carried from Observe Mode into the interactive TUI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiHandover {
+    pub queued_prompts: std::collections::VecDeque<String>,
+    pub draft_input: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BinaryStamp {
     modified: Option<SystemTime>,
@@ -1611,6 +1630,7 @@ pub async fn run_tui(
     binary_watch: Option<BinaryWatch>,
     initial_prompt: Option<String>,
     startup_notice: Option<String>,
+    handover: TuiHandover,
 ) -> Result<TuiExit> {
     let mut state = AppState::new(
         agent.model_name().to_string(),
@@ -2346,6 +2366,14 @@ pub async fn run_tui(
     if let Some(notice) = startup_notice {
         state.push_notice(notice, false);
     }
+    // Prompts queued while observing a headless run go first, then the rest drain in order.
+    state.queued_prompts = handover.queued_prompts;
+    if !handover.draft_input.is_empty() {
+        state.set_input(&handover.draft_input);
+    }
+    let initial_prompt = initial_prompt
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| state.queued_prompts.pop_front());
     // An agent-initiated workspace move continues seamlessly in the new directory.
     if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
         state.push_user_turn(p.clone());
@@ -2833,6 +2861,234 @@ fn handle_workspace_bridge_call(
 
 /// Enter while a turn streams: queue a plain prompt as a follow-up. Commands are refused
 /// (and kept in the prompt bar) because they could race the running turn.
+/// Poll cadence of Observe Mode (headless stream tail and lock probe).
+const OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Observe Mode: render a running headless `zoe hook --run` worker live and read-only. Never
+/// writes the session or touches snapshots; Esc asks the worker to stop, and typed prompts are
+/// queued for the interactive TUI that takes over once the worker exits.
+pub async fn run_observe_tui(
+    workdir: &Path,
+    initial_meta: crate::inbox::HeadlessMeta,
+) -> Result<ObserveExit> {
+    use crate::inbox::{HeadlessStreamEvent, HeadlessStreamReader};
+
+    // Read the stream before the session: the worker persists a turn before it reports
+    // `TurnDone`, so finished turns are always already in the session we load next.
+    let mut reader = HeadlessStreamReader::new(workdir);
+    let backlog = reader.read_new();
+    let session = crate::session::Session::open_latest(&workdir.join(".zoe").join("sessions"))
+        .ok()
+        .flatten();
+    let (model, session_id, mut timeline) = match &session {
+        Some(s) => (
+            s.last_model().map_or_else(|| "headless".to_string(), |m| m.model.clone()),
+            s.id().to_string(),
+            s.timeline(),
+        ),
+        None => ("headless".to_string(), "headless".to_string(), Vec::new()),
+    };
+    let replay = in_flight_turn(&backlog);
+    if let Some(HeadlessStreamEvent::Prompt { text }) = replay.first() {
+        cut_timeline_at_prompt(&mut timeline, text);
+    }
+    let sandbox_active = cfg!(target_os = "macos") || cfg!(target_os = "linux");
+    let mut state = AppState::new(
+        model,
+        session_id,
+        workdir.display().to_string(),
+        0,
+        sandbox_active,
+        &timeline,
+    );
+    if let Some(s) = &session {
+        state.seed_prompt_history(s.all_user_prompts());
+        state.attach_session_store(
+            s.sessions_dir().map(Path::to_path_buf),
+            s.parent_session_id().map(str::to_string),
+        );
+        state.profile = s
+            .last_model()
+            .and_then(|m| m.profile.as_deref())
+            .map(|p| p.split('/').next().unwrap_or(p).to_string())
+            .unwrap_or_default();
+    }
+    state.observing_headless = Some(initial_meta);
+    for ev in replay.iter().cloned() {
+        apply_headless_event(&mut state, ev);
+    }
+    state.streaming = true;
+
+    let guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+    let mut term_events = EventStream::new();
+    let mut poll = tokio::time::interval(OBSERVE_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut title_spinner = tokio::time::interval(TITLE_SPINNER_INTERVAL);
+    title_spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // No worker here: commands the shared key handler would send go nowhere.
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+    let mut all_expanded = false;
+    let mut last_title = String::new();
+    let mut last_osc = OscProgressState::Clear;
+    let mut dirty = true;
+    // Consecutive polls that found the lock free: hand over only after two, so a worker that
+    // briefly releases and re-takes it (to pick up a late event) is not mistaken for gone.
+    let mut released_polls = 0u8;
+
+    loop {
+        sync_terminal_indicators(&state, &mut last_title, &mut last_osc);
+        if dirty {
+            terminal.draw(|f| render::draw(f, &mut state))?;
+            dirty = false;
+        }
+        if state.should_quit {
+            return Ok(ObserveExit::Quit);
+        }
+        tokio::select! {
+            _ = poll.tick() => {
+                for ev in reader.read_new() {
+                    apply_headless_event(&mut state, ev);
+                    dirty = true;
+                }
+                // Between turns too: Enter must keep queueing while the worker owns the session.
+                state.streaming = true;
+                match crate::inbox::probe_headless(workdir) {
+                    Some(meta) => {
+                        released_polls = 0;
+                        if state.observing_headless.as_ref() != Some(&meta) {
+                            state.observing_headless = Some(meta);
+                            dirty = true;
+                        }
+                    }
+                    None => {
+                        released_polls += 1;
+                        if released_polls >= 2 {
+                            // Anything written between the last poll and the worker's exit is
+                            // in the session the interactive TUI resumes; drain for completeness.
+                            let _ = reader.read_new();
+                            drop(terminal);
+                            drop(guard);
+                            return Ok(ObserveExit::Handover {
+                                queued_prompts: std::mem::take(&mut state.queued_prompts),
+                                draft_input: std::mem::take(&mut state.input),
+                            });
+                        }
+                    }
+                }
+            }
+            maybe_ev = term_events.next() => {
+                let ev = match maybe_ev {
+                    Some(Ok(ev)) => ev,
+                    Some(Err(_)) => continue,
+                    None => return Ok(ObserveExit::Quit),
+                };
+                if let Event::Key(key) = &ev
+                    && key.kind != KeyEventKind::Release
+                {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                        return Ok(ObserveExit::Quit);
+                    }
+                    if key.code == KeyCode::Esc
+                        && state.focus == FocusMode::Input
+                        && matches!(state.overlay, Overlay::None)
+                    {
+                        stop_headless_worker(&mut state);
+                        dirty = true;
+                        continue;
+                    }
+                }
+                dirty |= handle_term_event(&mut state, ev, &cmd_tx, &cancel_tx, &mut all_expanded);
+                // Shell jobs, inbox commands, and subprocess scans need a live worker.
+                state.pending_shell_cmd = None;
+                state.pending_bg_shell_cmd = None;
+                state.pending_inbox_cmd = None;
+                state.procs_rescan = false;
+                // The worker owns the session until it exits: keep Enter queueing prompts.
+                state.streaming = true;
+            }
+            _ = title_spinner.tick() => {
+                state.tick_title_spinner();
+                dirty = true;
+            }
+        }
+    }
+}
+
+/// Events of the headless turn still running at the end of `backlog` (from its `Prompt`), or
+/// nothing when every turn has finished (and so is already in the session).
+fn in_flight_turn(backlog: &[crate::inbox::HeadlessStreamEvent]) -> &[crate::inbox::HeadlessStreamEvent] {
+    use crate::inbox::HeadlessStreamEvent as Hs;
+    match backlog.iter().rposition(|e| matches!(e, Hs::Prompt { .. })) {
+        Some(i) if !backlog[i..].iter().any(|e| matches!(e, Hs::TurnDone | Hs::TurnError { .. })) => {
+            &backlog[i..]
+        }
+        _ => &[],
+    }
+}
+
+/// Drop the in-flight turn (its last prompt and everything after) from a session timeline, so
+/// replaying the turn from the stream does not show it twice.
+fn cut_timeline_at_prompt(timeline: &mut Vec<TimelineEntry>, prompt: &str) {
+    let is_prompt = |e: &TimelineEntry| {
+        matches!(e, TimelineEntry::Message { message, .. }
+            if message.role == crate::session::Role::User
+                && message.text_summary().trim() == prompt.trim())
+    };
+    if let Some(i) = timeline.iter().rposition(is_prompt) {
+        timeline.truncate(i);
+    }
+}
+
+/// Render one headless stream event like the matching live agent event.
+fn apply_headless_event(state: &mut AppState, ev: crate::inbox::HeadlessStreamEvent) {
+    use crate::inbox::HeadlessStreamEvent as Hs;
+    match ev {
+        Hs::Prompt { text } => state.push_user_turn(text),
+        Hs::ThinkingDelta { text } => state.apply_agent_event(AgentEvent::ThinkingDelta(text)),
+        Hs::TextDelta { text } => state.apply_agent_event(AgentEvent::TextDelta(text)),
+        Hs::ToolStart { id, name, summary, input } => {
+            let input = serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input));
+            state.apply_agent_event(AgentEvent::ToolStart { id, name, summary, input });
+        }
+        Hs::ToolEnd { id, name, output, is_error } => state.apply_agent_event(AgentEvent::ToolDone {
+            id,
+            name,
+            is_error,
+            output,
+            snapshot_step: None,
+            diff_summary: None,
+        }),
+        Hs::Notice { text, is_error } => state.push_notice(text, is_error),
+        Hs::TurnDone => state.stop_streaming(),
+        Hs::TurnError { message } => {
+            state.fail_streaming();
+            state.push_notice(format!("[error] {message}"), true);
+        }
+    }
+}
+
+/// Esc in Observe Mode: ask the headless worker to stop (SIGTERM cancels its turn gracefully).
+fn stop_headless_worker(state: &mut AppState) {
+    let pid = state.observing_headless.as_ref().map_or(0, |m| m.pid);
+    if pid == 0 || pid == std::process::id() {
+        state.set_status_notice("headless hook PID unknown; cannot stop it from here");
+        return;
+    }
+    // SAFETY: `kill` with a plain PID read from the worker's lock metadata.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+        state.cancelling = true;
+        state.set_status_notice(format!("stopping headless hook (PID {pid})…"));
+    } else {
+        state.set_status_notice(format!(
+            "failed to stop headless hook (PID {pid}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+}
+
 fn queue_streaming_input(state: &mut AppState) {
     let raw = state.take_input();
     let trimmed = raw.trim();
@@ -4044,6 +4300,69 @@ fn request_modal_diff(modal: &RewindModal, cmd_tx: &mpsc::UnboundedSender<Worker
 mod tests {
     use super::{Keepwarm, KeepwarmState, Usage, format_inbox_listing, slash_arg};
     use std::path::PathBuf;
+
+    #[test]
+    fn observe_replays_only_the_in_flight_turn() {
+        use crate::inbox::HeadlessStreamEvent as Hs;
+        use crate::session::{Message, TimelineEntry};
+        let prompt = |t: &str| Hs::Prompt { text: t.into() };
+        let text = |t: &str| Hs::TextDelta { text: t.into() };
+
+        // Every turn finished: the session already has them all.
+        let done = [prompt("a"), text("x"), Hs::TurnDone];
+        assert!(super::in_flight_turn(&done).is_empty());
+        let failed = [prompt("a"), Hs::TurnError { message: "e".into() }];
+        assert!(super::in_flight_turn(&failed).is_empty());
+        assert!(super::in_flight_turn(&[]).is_empty());
+        // Only the unfinished last turn is replayed.
+        let live = [prompt("a"), Hs::TurnDone, prompt("b"), text("y")];
+        assert_eq!(super::in_flight_turn(&live), &live[2..]);
+
+        // The persisted half of that turn is cut from the timeline so it is not shown twice.
+        let mut timeline: Vec<TimelineEntry> = vec![
+            Message::user_text("b").into(),
+            Message::user_text("a").into(),
+            Message::user_text("b").into(),
+            Message::user_text("tail").into(),
+        ];
+        super::cut_timeline_at_prompt(&mut timeline, "b");
+        assert_eq!(timeline.len(), 2);
+        super::cut_timeline_at_prompt(&mut timeline, "missing");
+        assert_eq!(timeline.len(), 2);
+    }
+
+    #[test]
+    fn observe_applies_stream_events_and_stays_queueing() {
+        use crate::inbox::HeadlessStreamEvent as Hs;
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &[]);
+        super::apply_headless_event(&mut st, Hs::Prompt { text: "go".into() });
+        assert!(st.streaming);
+        super::apply_headless_event(
+            &mut st,
+            Hs::ToolStart {
+                id: "t1".into(),
+                name: "Bash".into(),
+                summary: "ls".into(),
+                input: "{\"command\":\"ls\"}".into(),
+            },
+        );
+        super::apply_headless_event(
+            &mut st,
+            Hs::ToolEnd { id: "t1".into(), name: "Bash".into(), output: "ok".into(), is_error: false },
+        );
+        assert!(st.blocks.iter().any(|b| matches!(
+            b,
+            super::state::Block::Tool { done: true, output, .. } if output == "ok"
+        )));
+        super::apply_headless_event(&mut st, Hs::TurnDone);
+        assert!(!st.streaming);
+
+        // Typing + Enter while observing queues the prompt instead of running it.
+        st.streaming = true;
+        st.set_input("next");
+        super::queue_streaming_input(&mut st);
+        assert_eq!(st.queued_prompts.iter().collect::<Vec<_>>(), ["next"]);
+    }
 
     #[test]
     fn keepwarm_pauses_on_cold_cache_and_after_two_errors() {
