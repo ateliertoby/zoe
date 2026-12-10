@@ -151,6 +151,8 @@ impl BinaryWatch {
 
 enum WorkerCmd {
     SendTurn(String),
+    /// Terminal focus changed; scales the idle hibernation timeout (see `effective_idle_timeout`).
+    SetFocused(bool),
     LoadTimeline,
     LoadDiff {
         from: usize,
@@ -270,9 +272,9 @@ enum WorkerEvent {
     ContextEstimate(u64),
     /// `/clear` (manual or automatic) rolled the log over into a new chained session file.
     SessionChanged { session_id: String },
-    /// The worker hit its idle deadline (`[procs].agent_idle_mins`): release idle-only TUI
-    /// caches without redrawing (a redraw would rebuild them at once).
-    IdleTrim,
+    /// The worker hit its idle deadline (`[procs].agent_idle_mins`): show the header `☾ idle`
+    /// badge once, then release idle-only TUI caches. Never adds a conversation notice.
+    Hibernated { subprocess_killed: bool },
 }
 
 impl WorkerEvent {
@@ -393,6 +395,24 @@ fn spawn_quota_refresh(
 
 /// Pause keepwarm after this many consecutive ping failures.
 const KEEPWARM_MAX_ERRORS: u32 = 2;
+
+/// Headroom factor applied to `[procs].agent_idle_mins` while the terminal tab is focused.
+const FOCUSED_IDLE_MULTIPLIER: u64 = 6;
+
+/// Effective idle hibernation timeout: unfocused background tabs sleep after
+/// `agent_idle_mins`, while a focused human tab gets 6x headroom (e.g. 60m vs 10m)
+/// so stepping away for lunch does not trigger a cold respawn. `0` disables sleep.
+fn effective_idle_timeout(agent_idle_mins: u64, terminal_focused: bool) -> Option<Duration> {
+    if agent_idle_mins == 0 {
+        return None;
+    }
+    let mins = if terminal_focused {
+        agent_idle_mins.saturating_mul(FOCUSED_IDLE_MULTIPLIER)
+    } else {
+        agent_idle_mins
+    };
+    Some(Duration::from_secs(mins.saturating_mul(60)))
+}
 
 /// Idle prompt-cache keepwarm bookkeeping owned by the TUI worker.
 ///
@@ -1651,14 +1671,16 @@ pub async fn run_tui(
         // Set once a command is received; the idle clock restarts when it has been handled
         // (including early `continue`s), so a long turn never counts as idle time.
         let mut restart_idle_clock = false;
+        let mut terminal_focused = true;
         loop {
             if std::mem::take(&mut restart_idle_clock) {
                 last_activity = Instant::now();
                 hibernated = false;
             }
-            let hibernate_deadline = (agent_idle_mins > 0 && !hibernated)
-                .then(|| last_activity.checked_add(Duration::from_secs(agent_idle_mins.saturating_mul(60))))
-                .flatten();
+            let hibernate_deadline = (!hibernated)
+                .then(|| effective_idle_timeout(agent_idle_mins, terminal_focused))
+                .flatten()
+                .and_then(|timeout| last_activity.checked_add(timeout));
             // Only a live `agy` subprocess needs background account polling; otherwise the
             // pre-turn reconcile covers it and this tick never wakes the worker.
             let watch_account = agent.should_poll_acp_account();
@@ -1672,16 +1694,10 @@ pub async fn run_tui(
                 _ = tokio::time::sleep_until(hibernate_deadline.unwrap_or(last_activity)),
                     if hibernate_deadline.is_some() => {
                     hibernated = true;
-                    if let Some(kind) = agent.hibernate_idle_subprocess() {
-                        let _ = ev_tx.send(WorkerEvent::Notice {
-                            text: format!(
-                                "hibernated idle {kind} subprocess after {agent_idle_mins}m (will resume on next prompt)"
-                            ),
-                            is_error: false,
-                        });
-                    }
+                    // Silent: the header badge is the only trace (no conversation notice).
                     // Every backend (LLM ones included) frees idle TUI caches.
-                    let _ = ev_tx.send(WorkerEvent::IdleTrim);
+                    let subprocess_killed = agent.hibernate_idle_subprocess().is_some();
+                    let _ = ev_tx.send(WorkerEvent::Hibernated { subprocess_killed });
                     continue;
                 }
                 _ = account_poll.tick(), if watch_account => {
@@ -1727,9 +1743,20 @@ pub async fn run_tui(
                     continue;
                 }
             };
+            // Focus changes only rescale the idle timeout: they must not count as activity
+            // that wakes a hibernated session, nor touch keepwarm.
+            if let WorkerCmd::SetFocused(focused) = cmd {
+                terminal_focused = focused;
+                if focused && !hibernated {
+                    // Returning to a warm tab grants a fresh grace window.
+                    last_activity = Instant::now();
+                }
+                continue;
+            }
             restart_idle_clock = true;
             let mut keepwarm_change: Option<KeepwarmState> = None;
             match cmd {
+                WorkerCmd::SetFocused(_) => unreachable!("handled above"),
                 WorkerCmd::SendTurn(prompt) => {
                     let (atx, mut arx) = mpsc::unbounded_channel::<AgentEvent>();
                     let ev_fwd = ev_tx.clone();
@@ -2350,27 +2377,35 @@ pub async fn run_tui(
                     continue;
                 };
                 // Drain the queue so a burst of deltas costs one frame, not one per delta.
-                // `IdleTrim` alone must not redraw: that would rebuild the cache it just freed.
+                // `Hibernated` redraws only to reveal the header badge (first time); otherwise it
+                // must not redraw, since that would rebuild the cache it just freed.
                 let mut urgent = false;
                 let mut visible = false;
-                let mut idle_trim = false;
+                let mut hibernated_now = false;
+                let mut killed = false;
                 let mut next = Some(wev);
                 while let Some(wev) = next {
-                    let trim = matches!(wev, WorkerEvent::IdleTrim);
-                    idle_trim |= trim;
-                    visible |= !trim;
-                    urgent |= !trim && !wev.is_stream_delta();
+                    if let WorkerEvent::Hibernated { subprocess_killed } = wev {
+                        hibernated_now = true;
+                        killed |= subprocess_killed;
+                        if !state.hibernated {
+                            visible = true;
+                            urgent = true;
+                        }
+                    } else {
+                        visible = true;
+                        urgent |= !wev.is_stream_delta();
+                    }
                     handle_worker_event(&mut state, wev, &cmd_tx);
                     next = ev_rx.try_recv().ok();
                 }
-                // A just-hibernated agent subprocess should vanish from the list promptly.
-                if idle_trim {
-                    if !state.subprocesses.is_empty() {
+                if hibernated_now {
+                    // A just-hibernated agent subprocess should vanish from the list promptly.
+                    if killed && !state.subprocesses.is_empty() {
                         next_proc_poll = Some(Instant::now());
                     }
-                    // If this batch (e.g. hibernation notice) or a follow-up scan will redraw,
-                    // re-trim once the idle screen has settled.
-                    if visible || !state.subprocesses.is_empty() {
+                    // Re-trim once the badge frame and any follow-up scan have settled.
+                    if visible || next_proc_poll.is_some() {
                         trim_after_idle_draw = true;
                     }
                 }
@@ -2721,7 +2756,10 @@ fn handle_worker_event(
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
 ) {
     match ev {
-        WorkerEvent::Agent(aev) => state.apply_agent_event(aev),
+        WorkerEvent::Agent(aev) => {
+            state.hibernated = false;
+            state.apply_agent_event(aev);
+        }
         WorkerEvent::TurnCancelled => state.turn_cancelled(),
         WorkerEvent::TurnError(err) => {
             state.fail_streaming();
@@ -2841,7 +2879,10 @@ fn handle_worker_event(
         WorkerEvent::AutoCleared(handoff) => state.push_auto_clear(handoff),
         WorkerEvent::ContextEstimate(est) => state.estimated_input_tokens = est,
         WorkerEvent::SessionChanged { session_id } => state.session_rolled_over(session_id),
-        WorkerEvent::IdleTrim => state.trim_idle_caches(),
+        WorkerEvent::Hibernated { .. } => {
+            state.hibernated = true;
+            state.trim_idle_caches();
+        }
         WorkerEvent::Brief(res) => {
             if res.is_err() {
                 state.fail_streaming();
@@ -2967,10 +3008,12 @@ fn handle_term_event(
         Event::Mouse(m) if m.kind == MouseEventKind::Moved => return false,
         Event::FocusGained => {
             state.mark_seen();
+            let _ = cmd_tx.send(WorkerCmd::SetFocused(true));
             return false;
         }
         Event::FocusLost => {
             state.tab_focused = false;
+            let _ = cmd_tx.send(WorkerCmd::SetFocused(false));
             return false;
         }
         _ => {
@@ -4025,18 +4068,35 @@ mod tests {
     }
 
     #[test]
-    fn idle_trim_releases_the_render_cache_without_a_redraw() {
+    fn hibernation_releases_the_render_cache_without_a_notice() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         st.push_notice("hello", false);
+        let blocks_before = st.blocks.len();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| super::render::draw(f, &mut st)).unwrap();
         assert!(st.render_cache.entries_capacity() > 0, "draw populated the cache");
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        super::handle_worker_event(&mut st, super::WorkerEvent::IdleTrim, &cmd_tx);
+        let ev = super::WorkerEvent::Hibernated { subprocess_killed: true };
+        super::handle_worker_event(&mut st, ev, &cmd_tx);
+        assert!(st.hibernated, "header badge state set");
+        assert_eq!(st.blocks.len(), blocks_before, "no conversation notice");
         assert_eq!(st.render_cache.entries_capacity(), 0, "heap released");
         term.draw(|f| super::render::draw(f, &mut st)).unwrap();
         assert!(st.render_cache.entries_capacity() > 0, "next draw rebuilds on demand");
+        st.push_user_turn("wake".into());
+        assert!(!st.hibernated, "a new prompt clears the badge");
+    }
+
+    #[test]
+    fn idle_timeout_is_focus_aware() {
+        use super::effective_idle_timeout as t;
+        assert_eq!(t(0, false), None);
+        assert_eq!(t(0, true), None);
+        assert_eq!(t(10, false), Some(std::time::Duration::from_secs(10 * 60)));
+        assert_eq!(t(10, true), Some(std::time::Duration::from_secs(60 * 60)));
+        assert_eq!(t(u64::MAX, true), Some(std::time::Duration::from_secs(u64::MAX)));
+        assert_eq!(t(u64::MAX / 10, false), Some(std::time::Duration::from_secs(u64::MAX)));
     }
 
     #[test]

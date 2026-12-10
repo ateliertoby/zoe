@@ -119,6 +119,9 @@ pub(super) fn build_header_rows(state: &AppState, max_width: usize, max_rows: us
     } else {
         brand.push(Span::raw(format!("  {model}")));
     }
+    if state.hibernated {
+        brand.push(Span::styled(" · ☾ idle", Style::default().fg(Color::DarkGray)));
+    }
 
     let mut items = vec![BarItem::new(brand, "")];
     if state.last_input_tokens > 0 {

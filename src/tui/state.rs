@@ -1041,6 +1041,8 @@ pub struct AppState {
     pub custom_title: Option<String>,
     /// Whether this terminal tab/window currently has focus (via `EnableFocusChange`).
     pub tab_focused: bool,
+    /// The worker hibernated after its idle deadline; shown as a muted header badge only.
+    pub hibernated: bool,
     /// Set when a turn completes while the tab is unfocused; cleared on focus or user input.
     pub unseen_completion: bool,
     /// Set when a turn fails while the tab is unfocused; cleared on focus or user input.
@@ -1173,6 +1175,7 @@ impl AppState {
             overlay: Overlay::None,
             custom_title: None,
             tab_focused: true,
+            hibernated: false,
             unseen_completion: false,
             unseen_error: false,
             subprocesses: Vec::new(),
@@ -1746,6 +1749,7 @@ impl AppState {
     }
 
     pub fn push_user_turn(&mut self, prompt: String) {
+        self.hibernated = false;
         self.record_prompt_history(&prompt);
         let anchor_block = self.blocks.len();
         let sent_at = std::time::SystemTime::now()

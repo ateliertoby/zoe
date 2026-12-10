@@ -239,6 +239,20 @@ mod tests {
     }
 
     #[test]
+    fn header_shows_idle_badge_only_while_hibernated() {
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let text = |st: &AppState| {
+            build_header_rows(st, 200, 2)
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!text(&st).contains("☾ idle"));
+        st.hibernated = true;
+        assert!(text(&st).contains("☾ idle"), "{}", text(&st));
+    }
+
+    #[test]
     fn max_input_rows_scales_with_terminal_height() {
         assert_eq!(max_input_rows(45), 12);
         assert_eq!(max_input_rows(60), 12);
