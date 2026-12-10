@@ -116,7 +116,6 @@ impl PhysicsRuntime {
             .store_dir()
             .join(format!("ca-{}.pem", std::process::id()));
         let proxy = MitmProxy::start_with_tcp(ca_path, allow_hosts, allow_tcp, config_path).await?;
-        proxy.set_workdir(workdir.clone());
 
         Ok(Self {
             workdir,
@@ -188,11 +187,16 @@ impl PhysicsRuntime {
         if let Some(ldir) = crate::procs::ensure_lease_dir() {
             protected_write_paths.push(ldir);
         }
-        // Protect the workspace inbox so a sandboxed agent can only deliver events through
-        // `/__zoe/send` (peer allowlist + operator hop ceiling), never by writing `new/` directly.
+        // Protect the workspace inbox: only host-side `zoe hook` may deliver events, so a
+        // sandboxed agent can never forge, replay, or drop a queued hook by writing it directly.
         let inbox_dir = self.workdir.join(".zoe").join("inbox");
         if cfg!(target_os = "macos") || inbox_dir.exists() {
             protected_write_paths.push(inbox_dir);
+        }
+        // Protect `.zoe/hooks.toml` so an agent cannot rewrite its own trusted hook templates.
+        let hooks_path = self.workdir.join(".zoe").join("hooks.toml");
+        if cfg!(target_os = "macos") || hooks_path.exists() {
+            protected_write_paths.push(hooks_path);
         }
         // Protect `~/.config/zoe/run` so wake sockets cannot be planted, replaced, or removed.
         if let Some(rdir) = crate::inbox::run_dir()

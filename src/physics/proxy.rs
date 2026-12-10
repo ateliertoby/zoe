@@ -359,30 +359,6 @@ pub struct WorkspaceBridgeCall {
     pub reply: oneshot::Sender<Result<WorkspaceBridgeResponse, String>>,
 }
 
-/// Origin-form localhost bridge path letting sandboxed agents deliver an event into an
-/// allowlisted peer workspace's inbox (`zoe send`); see `crate::inbox`.
-pub const SEND_BRIDGE_PATH: &str = "/__zoe/send";
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SendBridgeRequest {
-    pub target: String,
-    pub body: String,
-    pub from: Option<String>,
-    pub reply_to: Option<String>,
-    pub correlation: Option<String>,
-    pub hop: Option<u32>,
-    pub max_hops: Option<u32>,
-    #[serde(default)]
-    pub allow_self: bool,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SendBridgeResponse {
-    pub ok: bool,
-    pub peer: String,
-    pub target: String,
-}
-
 /// How long `/__zoe/*` waits to read a JSON request body.
 const BRIDGE_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -429,8 +405,6 @@ struct ProxyState {
     policy: Arc<GuardPolicy>,
     bridge_token: String,
     workspace_handler: WorkspaceHandler,
-    /// Workspace this proxy serves (sender identity and self-send guard for `/__zoe/send`).
-    workdir: Arc<RwLock<Option<PathBuf>>>,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
@@ -440,7 +414,6 @@ pub struct MitmProxy {
     policy: Arc<GuardPolicy>,
     bridge_token: String,
     workspace_handler: WorkspaceHandler,
-    workdir: Arc<RwLock<Option<PathBuf>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -494,14 +467,12 @@ impl MitmProxy {
         let policy = Arc::new(policy);
         let bridge_token = generate_bridge_token();
         let workspace_handler: WorkspaceHandler = Arc::new(Mutex::new(None));
-        let workdir = Arc::new(RwLock::new(None));
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
             policy: Arc::clone(&policy),
             bridge_token: bridge_token.clone(),
             workspace_handler: Arc::clone(&workspace_handler),
-            workdir: Arc::clone(&workdir),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -539,14 +510,8 @@ impl MitmProxy {
             policy,
             bridge_token,
             workspace_handler,
-            workdir,
             shutdown_tx: Some(shutdown_tx),
         })
-    }
-
-    /// Record the workspace this proxy serves (enables `POST /__zoe/send`).
-    pub fn set_workdir(&self, workdir: PathBuf) {
-        *self.workdir.write().unwrap_or_else(|e| e.into_inner()) = Some(workdir);
     }
 
     /// Attach the interactive session that services `POST /__zoe/workspace` requests.
@@ -674,9 +639,6 @@ async fn handle_proxy_request(
     }
     if req.uri().authority().is_none() && req.uri().path() == WORKSPACE_BRIDGE_PATH {
         return Ok(handle_workspace_bridge(state, req).await);
-    }
-    if req.uri().authority().is_none() && req.uri().path() == SEND_BRIDGE_PATH {
-        return Ok(handle_send_bridge(state, req).await);
     }
 
     // Plain HTTP proxy request: http://host[:port]/path
@@ -816,127 +778,6 @@ async fn handle_workspace_bridge(
         Err(_) => text_response(
             StatusCode::GATEWAY_TIMEOUT,
             "[zoe-workspace] timed out waiting for the interactive zoe session\n",
-        ),
-    }
-}
-
-async fn handle_send_bridge(
-    state: Arc<ProxyState>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
-    let body_bytes = match read_bridge_body(&state, req, "zoe-send").await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let parsed: SendBridgeRequest = match serde_json::from_slice(&body_bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                format!("[zoe-send] invalid JSON body: {e}\n"),
-            );
-        }
-    };
-    let Some(workdir) = state
-        .workdir
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    else {
-        return text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "[zoe-send] this zoe proxy has no workspace attached\n",
-        );
-    };
-    // Re-read config on every call so operator edits to `[events.peers]` apply immediately.
-    let cfg = match crate::config::load_file_config(state.policy.config_path.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            return text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("[zoe-send] failed to load config: {e:#}\n"),
-            );
-        }
-    };
-    // Sandboxed senders may only reach operator-allowlisted peers, never arbitrary paths.
-    let Some((peer, target_dir)) = cfg.events.resolve_peer(&parsed.target) else {
-        return text_response(
-            StatusCode::FORBIDDEN,
-            format!(
-                "[zoe-send] `{}` is not a configured peer. Ask the operator to add it under \
-                 [events.peers] in ~/.config/zoe/config.toml (e.g. `name = \"/path/to/workspace\"`).\n",
-                parsed.target.trim()
-            ),
-        );
-    };
-    let target_dir = match fs::canonicalize(&target_dir) {
-        Ok(p) if p.is_dir() => p,
-        _ => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "[zoe-send] peer `{peer}` directory {} does not exist\n",
-                    target_dir.display()
-                ),
-            );
-        }
-    };
-    let own = fs::canonicalize(&workdir).unwrap_or_else(|_| workdir.clone());
-    if target_dir == own && !parsed.allow_self {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "[zoe-send] refused: target is the current workspace (pass --self to override)\n",
-        );
-    }
-    let from = parsed
-        .from
-        .filter(|f| !f.trim().is_empty())
-        .unwrap_or_else(|| {
-            own.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "zoe".into())
-        });
-    if parsed.hop == Some(0) {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "[zoe-send] refused: hop must be >= 1\n",
-        );
-    }
-    // The operator-owned `[events].default_max_hops` is a hard ceiling for sandboxed callers:
-    // they may tighten the loop guard but never disable (0) or raise it.
-    let ceiling = cfg.events.default_max_hops;
-    let max_hops = if ceiling > 0 {
-        if parsed.max_hops == Some(0) {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                "[zoe-send] refused: max_hops cannot be 0\n",
-            );
-        }
-        parsed.max_hops.map_or(ceiling, |m| m.min(ceiling))
-    } else {
-        parsed.max_hops.unwrap_or(0)
-    };
-    let event = crate::inbox::InboxEvent {
-        from,
-        reply_to: parsed.reply_to.filter(|r| !r.trim().is_empty()),
-        correlation: parsed.correlation.filter(|c| !c.trim().is_empty()),
-        hop: parsed.hop.unwrap_or(1),
-        max_hops,
-        ts_unix_ms: crate::inbox::now_unix_ms(),
-        body: parsed.body,
-    };
-    let dir = target_dir.clone();
-    let res = tokio::task::spawn_blocking(move || crate::inbox::enqueue(&dir, &event)).await;
-    match res {
-        Ok(Ok(_)) => json_response(&SendBridgeResponse {
-            ok: true,
-            peer,
-            target: target_dir.display().to_string(),
-        }),
-        Ok(Err(e)) => text_response(StatusCode::BAD_REQUEST, format!("[zoe-send] {e:#}\n")),
-        Err(e) => text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("[zoe-send] enqueue task failed: {e}\n"),
         ),
     }
 }
@@ -1510,158 +1351,6 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert_eq!(r.text().await.unwrap(), "[zoe-workspace] nope\n");
-    }
-
-    #[tokio::test]
-    async fn send_bridge_enforces_token_allowlist_self_guard_and_loop_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("own");
-        let peer = dir.path().join("peer");
-        let stranger = dir.path().join("stranger");
-        for d in [&own, &peer, &stranger] {
-            fs::create_dir(d).unwrap();
-        }
-        let cfg_path = dir.path().join("config.toml");
-        fs::write(
-            &cfg_path,
-            format!(
-                "[events]\ndefault_max_hops = 2\n[events.peers]\npeer = {:?}\nme = {:?}\n",
-                peer.to_string_lossy(),
-                own.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let proxy = MitmProxy::start(dir.path().join("ca.pem"), &[], Some(cfg_path))
-            .await
-            .unwrap();
-        let url = format!("http://127.0.0.1:{}{SEND_BRIDGE_PATH}", proxy.port());
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let post = |token: &str, body: serde_json::Value| {
-            client
-                .post(&url)
-                .header(BRIDGE_TOKEN_HEADER, token.to_string())
-                .json(&body)
-                .send()
-        };
-        let token = proxy.bridge_token().to_string();
-
-        // Wrong token -> 403.
-        let r = post("wrong-token", serde_json::json!({"target":"peer","body":"hi"})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
-
-        // No workspace attached yet -> 503.
-        let r = post(&token, serde_json::json!({"target":"peer","body":"hi"})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        proxy.set_workdir(own.clone());
-
-        // Unconfigured peer name or path -> 403, nothing delivered.
-        for target in ["nobody", stranger.to_str().unwrap()] {
-            let r = post(&token, serde_json::json!({"target":target,"body":"hi"})).await.unwrap();
-            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{target}");
-            assert!(r.text().await.unwrap().contains("[events.peers]"));
-        }
-        assert_eq!(crate::inbox::pending_count(&stranger), 0);
-
-        // Valid peer -> 200 and the event is on disk with defaults applied.
-        let r = post(
-            &token,
-            serde_json::json!({"target":"peer","body":"fixed","correlation":"gitea:x#1"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        let resp: SendBridgeResponse = r.json().await.unwrap();
-        assert!(resp.ok);
-        assert_eq!(resp.peer, "peer");
-        let pending = crate::inbox::list_pending(&peer);
-        assert_eq!(pending.len(), 1);
-        let ev = &pending[0].1;
-        assert_eq!((ev.from.as_str(), ev.body.as_str()), ("own", "fixed"));
-        assert_eq!((ev.hop, ev.max_hops), (1, 2));
-        assert_eq!(ev.correlation.as_deref(), Some("gitea:x#1"));
-
-        // Self-send (by allowlisted name or path) is refused unless `allow_self`.
-        for target in ["me", own.to_str().unwrap()] {
-            let r = post(&token, serde_json::json!({"target":target,"body":"loop"})).await.unwrap();
-            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{target}");
-            assert!(r.text().await.unwrap().contains("current workspace"));
-        }
-        assert_eq!(crate::inbox::pending_count(&own), 0);
-        let r = post(&token, serde_json::json!({"target":"me","body":"loop","allow_self":true}))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(crate::inbox::pending_count(&own), 1);
-
-        // Loop guard: hop beyond max_hops (configured default 2) -> 400.
-        let r = post(&token, serde_json::json!({"target":"peer","body":"x","hop":3})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(r.text().await.unwrap().contains("loop guard"));
-        assert_eq!(crate::inbox::pending_count(&peer), 1);
-    }
-
-    #[tokio::test]
-    async fn send_bridge_max_hops_is_capped_by_operator_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("own");
-        let peer = dir.path().join("peer");
-        for d in [&own, &peer] {
-            fs::create_dir(d).unwrap();
-        }
-        let cfg_path = dir.path().join("config.toml");
-        fs::write(
-            &cfg_path,
-            format!(
-                "[events]\ndefault_max_hops = 3\n[events.peers]\npeer = {:?}\n",
-                peer.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let proxy = MitmProxy::start(dir.path().join("ca.pem"), &[], Some(cfg_path))
-            .await
-            .unwrap();
-        proxy.set_workdir(own.clone());
-        let url = format!("http://127.0.0.1:{}{SEND_BRIDGE_PATH}", proxy.port());
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let token = proxy.bridge_token().to_string();
-        let post = |body: serde_json::Value| {
-            client
-                .post(&url)
-                .header(BRIDGE_TOKEN_HEADER, token.clone())
-                .json(&body)
-                .send()
-        };
-
-        // A sandboxed caller cannot disable the loop guard.
-        let r = post(serde_json::json!({"target":"peer","body":"x","max_hops":0})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(r.text().await.unwrap().contains("max_hops cannot be 0"));
-
-        // hop 0 is refused.
-        let r = post(serde_json::json!({"target":"peer","body":"x","hop":0})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-
-        // Raising max_hops above the ceiling is clamped to 3, so hop 4 trips the loop guard.
-        let r = post(serde_json::json!({"target":"peer","body":"x","max_hops":99,"hop":4}))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(r.text().await.unwrap().contains("max_hops 3"));
-        assert_eq!(crate::inbox::pending_count(&peer), 0);
-
-        // Within the ceiling: delivered with the clamped value; lower values are kept.
-        let r = post(serde_json::json!({"target":"peer","body":"x","max_hops":99,"hop":3}))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        let r = post(serde_json::json!({"target":"peer","body":"y","max_hops":2})).await.unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        let mut hops: Vec<_> = crate::inbox::list_pending(&peer)
-            .into_iter()
-            .map(|(_, e)| (e.hop, e.max_hops))
-            .collect();
-        hops.sort();
-        assert_eq!(hops, [(1, 2), (3, 3)]);
     }
 
     #[test]

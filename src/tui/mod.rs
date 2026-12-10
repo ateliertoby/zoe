@@ -2334,7 +2334,7 @@ pub async fn run_tui(
     let mut term_open = true;
     let mut ws_bridge_open = true;
     let mut pending_move: Option<PendingWorkspaceMove> = None;
-    // Machine-sent prompts (`zoe send`): woken by a Unix socket, never polled. Binding can fail
+    // Host-delivered hooks (`zoe hook`): woken by a Unix socket, never polled. Binding can fail
     // (e.g. a second zoe in this workspace); queued events are still picked up when idle.
     let inbox_wake = crate::inbox::InboxWakeListener::bind(&live_workdir).ok();
     let mut active_inbox_file: Option<PathBuf> = None;
@@ -2364,7 +2364,11 @@ pub async fn run_tui(
                 Ok(Some((cur_path, ev))) => {
                     active_inbox_file = Some(cur_path);
                     state.inbox_pending = crate::inbox::pending_count(&live_workdir);
-                    let prompt = ev.format_prompt();
+                    // Re-read templates per event so operator edits apply without a restart.
+                    let templates = reload_config().map(|c| c.hooks.templates).unwrap_or_default();
+                    let template =
+                        crate::inbox::resolve_template(&live_workdir, &ev.kind, &templates);
+                    let prompt = ev.format_prompt(template.as_deref());
                     state.push_user_turn(prompt.clone());
                     let _ = cancel_tx.send(false);
                     let _ = cmd_tx.send(WorkerCmd::SendTurn(prompt));
@@ -3936,25 +3940,32 @@ fn run_inbox_command(state: &mut AppState, workdir: &Path, clear: bool) {
     state.push_notice(format_inbox_listing(&pending), false);
 }
 
-fn format_inbox_listing(pending: &[(PathBuf, crate::inbox::InboxEvent)]) -> String {
+fn format_inbox_listing(pending: &[(PathBuf, crate::inbox::HookEvent)]) -> String {
+    use crate::inbox::header_field;
     let mut out = format!("{} queued inbox event(s):", pending.len());
     for (_, ev) in pending {
-        let mut parts = vec![ev.from.clone()];
-        if let Some(c) = ev.correlation.as_deref() {
-            parts.push(c.to_string());
+        let mut header = format!("[{}:{}]", header_field(&ev.source), header_field(&ev.kind));
+        if let Some(r) = ev.r#ref.as_deref().map(header_field).filter(|r| !r.is_empty()) {
+            header.push_str(&format!(" ({r})"));
         }
-        parts.push(format!("hop {}/{}", ev.hop, ev.max_hops));
-        let first = ev.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let first = ev
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| ev.payload.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("");
+        let first: String = first
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let preview: String = if first.chars().count() > 80 {
             first.chars().take(79).chain(['…']).collect()
         } else {
-            first.to_string()
+            first
         };
-        let header: String = parts
-            .join(" · ")
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
         out.push_str(&format!("\n  {header}: {preview}"));
     }
     out
@@ -4020,19 +4031,23 @@ mod tests {
     }
 
     #[test]
-    fn inbox_listing_previews_first_line() {
-        let ev = crate::inbox::InboxEvent {
-            from: "scope".into(),
-            reply_to: None,
-            correlation: Some("gitea:scope#42".into()),
-            hop: 1,
-            max_hops: 3,
+    fn inbox_listing_previews_title_or_first_payload_line() {
+        let ev = crate::inbox::HookEvent {
+            protocol: crate::inbox::HOOK_PROTOCOL_VERSION,
+            source: "gitea".into(),
+            kind: "issue.needs_verify".into(),
+            r#ref: Some("scope#42".into()),
+            title: None,
             ts_unix_ms: 1,
-            body: "\nFixed in abc1234\nmore".into(),
+            payload: "\nFixed in abc1234\nmore".into(),
         };
+        let mut titled = ev.clone();
+        titled.r#ref = None;
+        titled.title = Some("Login\tbroken".into());
         assert_eq!(
-            format_inbox_listing(&[(PathBuf::new(), ev)]),
-            "1 queued inbox event(s):\n  scope · gitea:scope#42 · hop 1/3: Fixed in abc1234"
+            format_inbox_listing(&[(PathBuf::new(), ev), (PathBuf::new(), titled)]),
+            "2 queued inbox event(s):\n  [gitea:issue.needs_verify] (scope#42): Fixed in abc1234\n  \
+             [gitea:issue.needs_verify]: Login broken"
         );
     }
 
