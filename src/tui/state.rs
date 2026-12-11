@@ -1142,6 +1142,11 @@ pub struct AppState {
     pub reload_exit: Option<super::TuiExit>,
     /// True while a `/mv`, `/cd`, or bridge workspace move is executing in the worker.
     pub workspace_move_in_flight: bool,
+    /// Rebuilt-binary watch consulted when a human prompt is submitted (`auto_reload`).
+    pub binary_watch: Option<super::BinaryWatch>,
+    /// True while a submitted prompt waits for its auto-reload preflight. Further input stays
+    /// in the prompt box: anything queued now would be lost with this process image.
+    pub auto_reload_in_flight: bool,
     /// True between sending `LoadRewindView` and the worker's answer; holds inbox dispatch.
     pub pending_rewind: bool,
     pub should_quit: bool,
@@ -1269,6 +1274,8 @@ impl AppState {
             new_build_available: false,
             reload_exit: None,
             workspace_move_in_flight: false,
+            binary_watch: None,
+            auto_reload_in_flight: false,
             pending_rewind: false,
             should_quit: false,
             inbox_pending: 0,

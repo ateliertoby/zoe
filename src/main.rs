@@ -100,7 +100,7 @@ struct AgentFlags {
     /// Disable OS process sandbox (for debugging / nested sandboxes)
     #[arg(long)]
     no_sandbox: bool,
-    /// Internal: prompt auto-submitted as the first turn after a workspace-move reload
+    /// Internal: prompt auto-submitted as the first turn after a reload
     #[arg(long, hide = true)]
     continue_prompt: Option<String>,
     /// Internal: directory the operator originally launched zoe from (before any workspace move)
@@ -847,8 +847,8 @@ fn build_reload_args(
         args.push("--show-thinking".into());
     }
     if let Some(p) = continue_prompt {
-        args.push("--continue-prompt".into());
-        args.push(p.into());
+        // One `--flag=value` argument: a typed prompt may start with `-`.
+        args.push(format!("--continue-prompt={p}").into());
     }
     if let Some(orig) = initial_workdir {
         args.push("--initial-workdir".into());
@@ -2116,6 +2116,8 @@ fn read_secret_no_echo(prompt: &str) -> Result<String> {
 }
 
 async fn run_live_verify() -> Result<()> {
+    // Captured before the probes: a rebuild that lands mid-run was not what they verified.
+    let watch = zoe::tui::BinaryWatch::capture_current();
     let base = std::env::temp_dir().join(format!("zoe-verify-{}", std::process::id()));
     let work = base.join("work");
     let store = base.join("store");
@@ -2126,10 +2128,25 @@ async fn run_live_verify() -> Result<()> {
 
     let res = verify_inner(&work, &store, &secrets_tmp).await;
     let _ = std::fs::remove_dir_all(&base);
-    res
+    if res? && let Some(watch) = watch {
+        let exe = watch.path();
+        if watch.has_changed() {
+            println!("  [stamp] skipped: {} was rebuilt during verification", exe.display());
+        } else {
+            match zoe::tui::write_verified_stamp_for(exe) {
+                Ok(()) => println!(
+                    "  [stamp] marked {} verified for auto_reload = \"verified\"",
+                    exe.display()
+                ),
+                Err(e) => println!("  [stamp] could not mark {} verified: {e:#}", exe.display()),
+            }
+        }
+    }
+    Ok(())
 }
 
-async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<()> {
+/// Run every live probe; `Ok(false)` if they had to be skipped (nested sandbox).
+async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<bool> {
     println!("=== zoe Live Physics Verification ===\n");
 
     // --- Law 1: Disk (APFS CoW snapshot + byte diff + rewind) ---
@@ -2175,7 +2192,7 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
         if stderr.contains("sandbox_apply: Operation not permitted") {
             println!("[INFO] Law 2 (Process): Nested macOS Seatbelt cannot run inside an already-sandboxed process.");
             println!("       Run `./target/debug/zoe verify` in a normal macOS terminal to test live Seatbelt enforcement.");
-            return Ok(());
+            return Ok(false);
         }
         anyhow::bail!("Sandbox probe ({backend:?}) failed: {stderr}");
     }
@@ -2292,7 +2309,7 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
     println!("[PASS] Law 3 E2E: Sandboxed `curl GET https://example.com/` transparently allowed -> 200");
 
     println!("\nAll 3 physics laws verified live!");
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2465,6 +2482,16 @@ model = "gpt-6.2-sol"
     }
 
     #[test]
+    fn continue_prompt_round_trips_verbatim_through_the_cli() {
+        for prompt in ["- fix the list\n- then test", "--help", "--", "a=b", "plain"] {
+            let flags = AgentFlags::default();
+            let args = build_reload_args(Path::new("/w"), None, &flags, "s", Some(prompt), None);
+            let cli = Cli::try_parse_from(std::iter::once("zoe".into()).chain(args)).unwrap();
+            assert_eq!(cli.flags.continue_prompt.as_deref(), Some(prompt));
+        }
+    }
+
+    #[test]
     fn build_reload_args_forwards_continue_prompt_and_initial_workdir() {
         let args: Vec<String> = build_reload_args(
             Path::new("/tmp/new"),
@@ -2484,8 +2511,7 @@ model = "gpt-6.2-sol"
                 "/tmp/new",
                 "--resume",
                 "sess-9",
-                "--continue-prompt",
-                "[harness] Workspace switched to /tmp/new. Continue.",
+                "--continue-prompt=[harness] Workspace switched to /tmp/new. Continue.",
                 "--initial-workdir",
                 "/tmp/orig",
             ]

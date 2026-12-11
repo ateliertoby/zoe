@@ -209,6 +209,13 @@ impl PhysicsRuntime {
         {
             protected_write_paths.push(cfg_path);
         }
+        // Protect the `zoe verify` stamp so an agent cannot mark its own build as verified and
+        // have `auto_reload = "verified"` run it unsandboxed.
+        if let Some(stamp_path) = crate::config::verified_binary_stamp_path()
+            && (cfg!(target_os = "macos") || stamp_path.exists())
+        {
+            protected_write_paths.push(stamp_path);
+        }
         // Protect `~/.config/zoe/leases` from sandbox writes so an agent cannot forge a dead
         // orphan lease to make the next zoe launch signal host processes (Red Line 1).
         if let Some(ldir) = crate::procs::ensure_lease_dir() {
@@ -381,6 +388,10 @@ mod tests {
 
         let cfg = rt.sandbox_config();
         let count = |p: &Path| cfg.protected_write_paths.iter().filter(|q| *q == p).count();
+        if let Some(stamp) = crate::config::verified_binary_stamp_path() {
+            let want = cfg!(target_os = "macos") || stamp.exists();
+            assert_eq!(count(&stamp), usize::from(want), "verified-binary stamp");
+        }
         assert_eq!(count(&store_dir), 1, "built-in paths are not repeated");
         let profile = sandbox::macos_seatbelt_profile(&cfg);
         let has = |p: &Path| profile.contains(&format!("(subpath \"{}\")", p.display()));

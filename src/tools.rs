@@ -286,6 +286,9 @@ fn exec_edit(input: &Value, workdir: &Path, physics: &mut PhysicsRuntime) -> Too
              (ask the operator to run `/allow <host>` or edit it directly)",
         );
     }
+    if is_verified_stamp_file(&path) {
+        return err_exec("refused: only `zoe verify` may write the verified-binary stamp");
+    }
 
     // Protect zoe's own snapshot store from accidental Edit tool writes too.
     if let (Ok(store), Some(parent)) = (
@@ -428,9 +431,15 @@ fn detect_image_mime(data: &[u8]) -> Option<&'static str> {
 }
 
 fn is_protected_config_file(path: &Path) -> bool {
-    let Some(cfg) = crate::config::default_config_path() else {
-        return false;
-    };
+    crate::config::default_config_path().is_some_and(|cfg| is_same_file_path(path, &cfg))
+}
+
+fn is_verified_stamp_file(path: &Path) -> bool {
+    crate::config::verified_binary_stamp_path().is_some_and(|stamp| is_same_file_path(path, &stamp))
+}
+
+/// Whether both paths name the same file after resolving symlinks (either may not exist yet).
+fn is_same_file_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| -> PathBuf {
         fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
             (Some(parent), Some(name)) => fs::canonicalize(parent)
@@ -439,7 +448,7 @@ fn is_protected_config_file(path: &Path) -> bool {
             _ => p.to_path_buf(),
         })
     };
-    norm(path) == norm(&cfg)
+    norm(a) == norm(b)
 }
 
 fn resolve_path(workdir: &Path, raw: &str) -> PathBuf {
@@ -515,6 +524,16 @@ fn err_exec(msg: impl Into<String>) -> ToolExecution {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn verified_stamp_is_protected_from_edit() {
+        let stamp = crate::config::verified_binary_stamp_path().unwrap();
+        assert!(super::is_verified_stamp_file(&stamp));
+        assert!(super::is_verified_stamp_file(&stamp.with_file_name("./verified-binary.stamp")));
+        assert!(!super::is_verified_stamp_file(&stamp.with_file_name("other")));
+        let cfg = crate::config::default_config_path().unwrap();
+        assert!(super::is_protected_config_file(&cfg) && !super::is_protected_config_file(&stamp));
+    }
 
     #[test]
     fn read_and_view_work_cleanly() {

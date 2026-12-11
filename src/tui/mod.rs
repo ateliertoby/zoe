@@ -9,7 +9,7 @@ pub mod tool_view;
 use crate::agent::{Agent, AgentEvent, RewindScope, run_review};
 use crate::brief;
 use crate::config::{
-    BriefConfig, FileConfig, ProviderKind, ResolvedModel, available_profile_names,
+    AutoReloadMode, BriefConfig, FileConfig, ProviderKind, ResolvedModel, available_profile_names,
     default_config_path, effective_efforts, load_file_config, overrides_for_profile,
     provider_group_label, resolve_model, resolve_model_target,
 };
@@ -18,7 +18,7 @@ use crate::session::{BoundaryKind, TimelineEntry};
 use crate::physics::proxy::{WakeBridgeCall, WorkspaceBridgeCall, WorkspaceBridgeResponse};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use crate::workspace::{self, WorkspaceAction};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
@@ -26,6 +26,7 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
+use serde::{Deserialize, Serialize};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
@@ -37,6 +38,7 @@ use state::{
     AppState, FocusMode, KeepwarmState, ModelPickerEntry, ModelPickerModal, OscProgressState,
     Overlay, ProcsModal, RewindModal, SlashModelOption,
 };
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -110,6 +112,82 @@ impl BinaryStamp {
     }
 }
 
+/// On-disk fingerprint of a binary that passed `zoe verify`. Unlike [`BinaryStamp`] it includes
+/// ctime, which (unlike size, mtime and inode) cannot be restored after an in-place overwrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl StoredStamp {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifiedEntry {
+    stamp: StoredStamp,
+    verified_unix_ms: u64,
+}
+
+/// Canonical executable path -> its last verified fingerprint.
+type VerifiedStamps = BTreeMap<String, VerifiedEntry>;
+
+/// Most recently verified binaries remembered in the stamp file.
+const MAX_VERIFIED_STAMPS: usize = 8;
+
+/// Missing or unreadable stamp files simply mean "nothing is verified".
+fn read_verified_stamps(stamp_file: &Path) -> VerifiedStamps {
+    std::fs::read(stamp_file)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn stamp_key(exe: &Path) -> String {
+    std::fs::canonicalize(exe)
+        .unwrap_or_else(|_| exe.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Record that the binary at `path` passed `zoe verify` (see `auto_reload = "verified"`).
+pub fn write_verified_stamp_for(path: &Path) -> Result<()> {
+    let stamp_file = crate::config::verified_binary_stamp_path()
+        .context("cannot determine zoe config directory")?;
+    write_verified_stamp_at(&stamp_file, path)
+}
+
+fn write_verified_stamp_at(stamp_file: &Path, exe: &Path) -> Result<()> {
+    let stamp = StoredStamp::read(exe)
+        .with_context(|| format!("read binary metadata of {}", exe.display()))?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let key = stamp_key(exe);
+    let mut stamps = read_verified_stamps(stamp_file);
+    stamps.remove(&key);
+    while stamps.len() >= MAX_VERIFIED_STAMPS {
+        let oldest = stamps.iter().min_by_key(|(_, e)| e.verified_unix_ms).map(|(k, _)| k.clone());
+        stamps.remove(&oldest.expect("non-empty"));
+    }
+    stamps.insert(key, VerifiedEntry { stamp, verified_unix_ms: now });
+    crate::secrets::write_private_file(stamp_file, &serde_json::to_vec_pretty(&stamps)?)
+}
+
 /// Tracks the executable path and on-disk fingerprint captured at startup so the TUI can
 /// notice fresh builds and safely preflight `/reload` even after Cargo replaces the binary.
 #[derive(Debug, Clone)]
@@ -142,6 +220,20 @@ impl BinaryWatch {
             return false;
         };
         now != init
+    }
+
+    /// True if the binary now on disk is exactly the one `zoe verify` last stamped.
+    pub fn is_verified(&self) -> bool {
+        crate::config::verified_binary_stamp_path().is_some_and(|p| self.is_verified_at(&p))
+    }
+
+    pub fn is_verified_at(&self, stamp_file: &Path) -> bool {
+        let Some(now) = StoredStamp::read(&self.path) else {
+            return false;
+        };
+        read_verified_stamps(stamp_file)
+            .get(&stamp_key(&self.path))
+            .is_some_and(|e| e.stamp == now)
     }
 
     /// Verify the target binary is present and runnable before tearing down the live process.
@@ -208,7 +300,11 @@ enum WorkerCmd {
         tcp: bool,
         session_only: bool,
     },
-    Reload,
+    /// Preflight the on-disk binary, then reload into it. `continue_prompt` is a human prompt
+    /// held back by `auto_reload`: sent after the reload, or by this process if it fails.
+    Reload {
+        continue_prompt: Option<String>,
+    },
     /// Persist an operator shell notice in the session log (UI-only, never sent to the model).
     RecordNotice {
         text: String,
@@ -286,7 +382,11 @@ enum WorkerEvent {
         session_id: String,
         continue_prompt: Option<String>,
     },
-    ReloadFailed(String),
+    ReloadFailed {
+        err: String,
+        /// The auto-reload's human prompt, still to be sent by this process.
+        fallback_prompt: Option<String>,
+    },
     /// A `/mv` / `/cd` / bridge workspace move failed; the session keeps running in place.
     WorkspaceFailed(String),
     /// Local estimate of the baseline context the next turn would send.
@@ -543,6 +643,31 @@ fn slash_model_options(entries: &[ModelPickerEntry]) -> Vec<SlashModelOption> {
 
 fn reload_config() -> Result<FileConfig> {
     load_file_config(default_config_path().as_deref())
+}
+
+/// Longest prompt handed to the new image. It travels as one `exec` argument, and an oversized
+/// one (Linux caps each at 128 KiB) would fail only after the TUI is already torn down.
+const MAX_AUTO_RELOAD_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Whether submitting `prompt` on the idle TUI should first reload into a rebuilt binary.
+/// Refuses whenever the reload would lose something: running `! <cmd>` jobs, an armed
+/// self-wake, or prompts still queued. `is_verified` is consulted only in `Verified` mode.
+fn should_auto_reload(
+    mode: AutoReloadMode,
+    state: &AppState,
+    prompt: &str,
+    is_verified: impl FnOnce(&BinaryWatch) -> bool,
+) -> bool {
+    let Some(watch) = state.binary_watch.as_ref() else {
+        return false;
+    };
+    mode != AutoReloadMode::Off
+        && !state.shell_jobs.iter().any(|j| j.is_running())
+        && state.pending_wake.is_none()
+        && state.queued_prompts.is_empty()
+        && prompt.len() <= MAX_AUTO_RELOAD_PROMPT_BYTES
+        && watch.has_changed()
+        && (mode != AutoReloadMode::Verified || is_verified(watch))
 }
 
 fn effort_label(model: &str, effort: Option<&str>) -> String {
@@ -2224,19 +2349,25 @@ pub async fn run_tui(
                         });
                     }
                 }
-                WorkerCmd::Reload => {
+                WorkerCmd::Reload { continue_prompt } => {
                     let Some(watch) = worker_binary_watch.as_ref() else {
-                        let _ = ev_tx.send(WorkerEvent::ReloadFailed(
-                            "cannot determine executable path for reload".into(),
-                        ));
+                        let _ = ev_tx.send(WorkerEvent::ReloadFailed {
+                            err: "cannot determine executable path for reload".into(),
+                            fallback_prompt: continue_prompt,
+                        });
                         continue;
                     };
-                    match watch.preflight().await {
+                    let mut preflight = watch.preflight().await;
+                    // Esc during an auto-reload takes the prompt back, so stay in this process.
+                    if continue_prompt.is_some() && *cancel_rx.borrow() {
+                        preflight = Err(anyhow::anyhow!("cancelled"));
+                    }
+                    match preflight {
                         Ok(()) => {
                             let _ = ev_tx.send(WorkerEvent::ReloadReady {
                                 workdir: agent.workdir().to_path_buf(),
                                 session_id: agent.session().id().to_string(),
-                                continue_prompt: None,
+                                continue_prompt,
                             });
                             // Shell jobs may still finish (or be stopped) while the TUI exits.
                             while let Some(cmd) = cmd_rx.recv().await {
@@ -2247,7 +2378,10 @@ pub async fn run_tui(
                             break;
                         }
                         Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::ReloadFailed(format!("{e:#}")));
+                            let _ = ev_tx.send(WorkerEvent::ReloadFailed {
+                                err: format!("{e:#}"),
+                                fallback_prompt: continue_prompt,
+                            });
                         }
                     }
                 }
@@ -2366,6 +2500,7 @@ pub async fn run_tui(
     let mut active_inbox_file: Option<PathBuf> = None;
     state.inbox_pending = crate::inbox::pending_count(&live_workdir);
 
+    state.binary_watch = binary_watch.clone();
     if let Some(notice) = startup_notice {
         state.push_notice(notice, false);
     }
@@ -3153,6 +3288,10 @@ fn stop_headless_worker(state: &mut AppState) {
 }
 
 fn queue_streaming_input(state: &mut AppState) {
+    if state.auto_reload_in_flight && !matches!(state.input.trim(), "/quit" | "/exit") {
+        state.set_status_notice("reloading into the new build...");
+        return;
+    }
     let raw = state.take_input();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3409,9 +3548,21 @@ fn handle_worker_event(
             state.fail_streaming();
             state.push_notice(format!("[workspace error] {err}"), true);
         }
-        WorkerEvent::ReloadFailed(err) => {
+        WorkerEvent::ReloadFailed { err, fallback_prompt: None } => {
             state.fail_streaming();
             state.push_notice(format!("[reload error] {err}"), true);
+        }
+        WorkerEvent::ReloadFailed { err, fallback_prompt: Some(prompt) } => {
+            state.auto_reload_in_flight = false;
+            if state.cancelling {
+                // The event loop hands the front of the queue back to the input after a cancel.
+                state.queued_prompts.push_front(prompt);
+                state.turn_cancelled();
+            } else {
+                state.push_notice(format!("[auto-reload skipped: {err}]"), true);
+                state.push_human_turn(prompt.clone());
+                let _ = cmd_tx.send(WorkerCmd::SendTurn(prompt));
+            }
         }
     }
 }
@@ -4069,7 +4220,7 @@ fn handle_key(
                     "/reload" | "/restart" => {
                         state.streaming = true;
                         state.set_status_notice("checking binary for in-place reload...");
-                        let _ = cmd_tx.send(WorkerCmd::Reload);
+                        let _ = cmd_tx.send(WorkerCmd::Reload { continue_prompt: None });
                     }
                     _ if slash_arg(trimmed, "/clear").is_some() => {
                         match slash_arg(trimmed, "/clear").flatten() {
@@ -4229,9 +4380,14 @@ fn handle_key(
                         let _ = cmd_tx.send(WorkerCmd::Review(name));
                     }
                     _ => {
-                        state.push_human_turn(trimmed.to_string());
                         let _ = cancel_tx.send(false);
                         state.cancelling = false;
+                        let mode = reload_config().map(|c| c.auto_reload).unwrap_or_default();
+                        if should_auto_reload(mode, state, trimmed, BinaryWatch::is_verified) {
+                            start_auto_reload(state, trimmed.to_string(), cmd_tx);
+                            return;
+                        }
+                        state.push_human_turn(trimmed.to_string());
                         let _ = cmd_tx.send(WorkerCmd::SendTurn(trimmed.to_string()));
                     }
                 }
@@ -4288,6 +4444,15 @@ fn handle_key(
             _ => {}
         },
     }
+}
+
+/// Hold a human prompt back while the worker preflights the rebuilt binary; the new image (or
+/// this one, if the preflight fails) sends it.
+fn start_auto_reload(state: &mut AppState, prompt: String, cmd_tx: &mpsc::UnboundedSender<WorkerCmd>) {
+    state.streaming = true;
+    state.auto_reload_in_flight = true;
+    state.set_status_notice("new build: reloading before sending your prompt...");
+    let _ = cmd_tx.send(WorkerCmd::Reload { continue_prompt: Some(prompt) });
 }
 
 /// `/wake` (show the armed self-wake) or `/wake clear|cancel` (drop it).
@@ -4551,6 +4716,160 @@ mod tests {
         assert!(watch.has_changed(), "replaced binary should trigger");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replace `bin` the way Cargo does: a new file renamed over the old one.
+    fn rebuild(bin: &std::path::Path, bytes: &[u8]) {
+        let tmp = bin.with_extension("new");
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::rename(&tmp, bin).unwrap();
+    }
+
+    #[test]
+    fn verified_stamp_matches_only_the_exact_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, stamp) = (dir.path().join("zoe"), dir.path().join("cfg/verified.stamp"));
+        std::fs::write(&bin, b"v1").unwrap();
+        let watch = super::BinaryWatch::from_path(bin.clone());
+        assert!(!watch.is_verified_at(&stamp), "no stamp file");
+
+        super::write_verified_stamp_at(&stamp, &bin).unwrap();
+        assert!(watch.is_verified_at(&stamp));
+        assert_eq!(std::fs::metadata(&stamp).unwrap().permissions().mode() & 0o777, 0o600);
+        // A symlinked install resolves to the same entry.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        assert!(super::BinaryWatch::from_path(link).is_verified_at(&stamp));
+
+        rebuild(&bin, b"v2");
+        assert!(!watch.is_verified_at(&stamp), "replaced");
+        super::write_verified_stamp_at(&stamp, &bin).unwrap();
+        assert!(watch.is_verified_at(&stamp));
+
+        // Same inode, size, and (restored) mtime: still not the verified binary.
+        let mtime = std::fs::metadata(&bin).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&bin, b"v3").unwrap();
+        std::fs::File::options().write(true).open(&bin).unwrap().set_modified(mtime).unwrap();
+        assert!(!watch.is_verified_at(&stamp), "overwritten in place with a forged mtime");
+
+        std::fs::write(&stamp, b"not json").unwrap();
+        assert!(!watch.is_verified_at(&stamp), "corrupt stamp file");
+        assert!(super::write_verified_stamp_at(&stamp, &dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn verified_stamps_keep_only_the_most_recent_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("verified.stamp");
+        let bins: Vec<PathBuf> = (0..=super::MAX_VERIFIED_STAMPS)
+            .map(|i| dir.path().join(format!("zoe-{i}")))
+            .collect();
+        for bin in &bins {
+            std::fs::write(bin, b"v1").unwrap();
+            super::write_verified_stamp_at(&stamp, bin).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(super::read_verified_stamps(&stamp).len(), super::MAX_VERIFIED_STAMPS);
+        let verified = |b: &PathBuf| super::BinaryWatch::from_path(b.clone()).is_verified_at(&stamp);
+        assert!(!verified(&bins[0]), "oldest entry is evicted");
+        assert!(bins[1..].iter().all(verified));
+    }
+
+    #[test]
+    fn should_auto_reload_gating() {
+        use super::AutoReloadMode::{Off, OnPrompt, Verified};
+        use crate::physics::proxy::WakeBridgeRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, stamp) = (dir.path().join("zoe"), dir.path().join("verified.stamp"));
+        std::fs::write(&bin, b"v1").unwrap();
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let check = |st: &super::AppState, mode| {
+            super::should_auto_reload(mode, st, "hi", |w| w.is_verified_at(&stamp))
+        };
+        assert!(!check(&st, OnPrompt), "no binary watch");
+        st.binary_watch = Some(super::BinaryWatch::from_path(bin.clone()));
+        assert!(!check(&st, OnPrompt), "unchanged binary");
+
+        rebuild(&bin, b"v2-rebuilt");
+        assert!(!check(&st, Off));
+        assert!(check(&st, OnPrompt));
+        assert!(!check(&st, Verified), "not stamped yet");
+        super::write_verified_stamp_at(&stamp, &bin).unwrap();
+        assert!(check(&st, Verified));
+
+        let huge = "x".repeat(super::MAX_AUTO_RELOAD_PROMPT_BYTES + 1);
+        assert!(!super::should_auto_reload(OnPrompt, &st, &huge, |_| true));
+
+        let job = st.start_shell_job("sleep 9".into(), None);
+        assert!(!check(&st, OnPrompt) && !check(&st, Verified), "running shell job");
+        st.finish_shell_job(job, "exit 0".into(), true, "n".into());
+        assert!(check(&st, OnPrompt), "a finished job does not block");
+
+        st.enqueue_prompt("later".into());
+        assert!(!check(&st, OnPrompt), "queued prompt");
+        st.queued_prompts.clear();
+
+        let req = WakeBridgeRequest::Set { delay_secs: 60, prompt: "check CI".into() };
+        st.pending_wake = st.prepare_wake_request(req).unwrap().0;
+        assert!(st.pending_wake.is_some());
+        assert!(!check(&st, OnPrompt) && !check(&st, Verified), "armed wake");
+    }
+
+    #[test]
+    fn failed_auto_reload_never_loses_the_prompt() {
+        use super::{WorkerCmd, WorkerEvent};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let failed = |p: &str| WorkerEvent::ReloadFailed {
+            err: "bad build".into(),
+            fallback_prompt: Some(p.into()),
+        };
+
+        super::start_auto_reload(&mut st, "hi".into(), &cmd_tx);
+        assert!(st.streaming);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCmd::Reload { continue_prompt: Some(p) }) if p == "hi"
+        ));
+        // Enter during the preflight neither queues nor clears a follow-up.
+        st.set_input("next");
+        super::queue_streaming_input(&mut st);
+        assert_eq!((st.input.as_str(), st.queued_prompts.len()), ("next", 0));
+
+        super::handle_worker_event(&mut st, failed("hi"), &cmd_tx);
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::SendTurn(p)) if p == "hi"));
+        assert!(st.streaming && !st.auto_reload_in_flight);
+        assert!(st.blocks.iter().any(|b| matches!(
+            b,
+            super::state::Block::Notice { text, is_error: true }
+                if text == "[auto-reload skipped: bad build]"
+        )));
+
+        // Cancelled meanwhile: the prompt goes back to the operator instead of being sent.
+        st.stop_streaming();
+        st.set_input("");
+        super::start_auto_reload(&mut st, "again".into(), &cmd_tx);
+        let _ = cmd_rx.try_recv();
+        assert!(st.begin_cancel());
+        super::handle_worker_event(&mut st, failed("again"), &cmd_tx);
+        assert!(!st.streaming && cmd_rx.try_recv().is_err());
+        st.restore_queued_on_cancel();
+        assert_eq!(st.input, "again");
+
+        // A successful preflight hands the prompt to the new image.
+        let ready = WorkerEvent::ReloadReady {
+            workdir: "/w".into(),
+            session_id: "s1".into(),
+            continue_prompt: Some("hi".into()),
+        };
+        super::handle_worker_event(&mut st, ready, &cmd_tx);
+        assert!(st.should_quit);
+        assert!(matches!(
+            st.reload_exit,
+            Some(super::TuiExit::Reload { continue_prompt: Some(p), .. }) if p == "hi"
+        ));
     }
 
     #[tokio::test]

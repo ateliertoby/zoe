@@ -60,6 +60,7 @@ The read-only `Web` tool (search via Brave/Tavily/Gemini grounding, or read a UR
 ```toml
 default_model = "agy"
 max_tool_rounds = 100          # API tool-loop cap per turn (0 = unlimited); warns before stopping
+auto_reload = "off"            # rebuilt binary: "off" | "on_prompt" | "verified" (after `zoe verify`)
 
 [guard]
 # Outbound HTTPS hosts allowed to receive mutating requests from inside the sandbox.

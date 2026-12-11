@@ -268,12 +268,27 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 100;
 
+/// When a running TUI should automatically reload into a rebuilt `zoe` binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoReloadMode {
+    /// Never auto-reload; show `↑ /reload` badge and wait for manual `/reload` (default).
+    #[default]
+    Off,
+    /// Auto-reload on the next human prompt whenever the binary changed and passes `--version` preflight.
+    OnPrompt,
+    /// Auto-reload on the next human prompt only after `zoe verify` has stamped the new binary.
+    Verified,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     pub default_model: Option<String>,
     /// Max API tool-call rounds per user turn (default 100; 0 disables the cap).
     pub max_tool_rounds: usize,
+    /// Opt-in reload into a rebuilt binary on the next human prompt (default `"off"`).
+    pub auto_reload: AutoReloadMode,
     pub guard: GuardConfig,
     pub context: ContextConfig,
     pub cache: CacheConfig,
@@ -291,6 +306,7 @@ impl Default for FileConfig {
         Self {
             default_model: None,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            auto_reload: AutoReloadMode::Off,
             guard: GuardConfig::default(),
             context: ContextConfig::default(),
             cache: CacheConfig::default(),
@@ -398,6 +414,12 @@ pub struct ModelOverrides {
 
 pub fn default_config_path() -> Option<PathBuf> {
     secrets::config_dir().map(|d| d.join("config.toml"))
+}
+
+/// Fingerprints of binaries that passed `zoe verify` (`auto_reload = "verified"`), next to
+/// `config.toml`. Write-protected from the agent like the config itself.
+pub fn verified_binary_stamp_path() -> Option<PathBuf> {
+    secrets::config_dir().map(|d| d.join("verified-binary.stamp"))
 }
 
 pub fn load_file_config(path: Option<&Path>) -> Result<FileConfig> {
@@ -1185,6 +1207,30 @@ mod tests {
         assert_eq!(cfg.snapshots.max_steps, 0, "0 disables compaction");
         let cfg: FileConfig = toml::from_str("[snapshots]\nmax_steps = 1000\n").unwrap();
         assert_eq!(cfg.snapshots.max_steps, 1000);
+    }
+
+    #[test]
+    fn auto_reload_defaults_to_off_and_parses() {
+        assert_eq!(FileConfig::default().auto_reload, AutoReloadMode::Off);
+        let cfg: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.auto_reload, AutoReloadMode::Off);
+        for (raw, want) in [
+            ("off", AutoReloadMode::Off),
+            ("on_prompt", AutoReloadMode::OnPrompt),
+            ("verified", AutoReloadMode::Verified),
+        ] {
+            let cfg: FileConfig = toml::from_str(&format!("auto_reload = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.auto_reload, want, "{raw}");
+        }
+        assert!(toml::from_str::<FileConfig>("auto_reload = \"always\"\n").is_err());
+    }
+
+    #[test]
+    fn verified_stamp_lives_next_to_config() {
+        assert_eq!(
+            verified_binary_stamp_path(),
+            default_config_path().map(|p| p.with_file_name("verified-binary.stamp"))
+        );
     }
 
     #[test]
