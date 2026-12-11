@@ -664,6 +664,20 @@ fn render_math_block(body: &str, tail: &str, width: usize, out: &mut Vec<Markdow
 
     let inner_w = width.saturating_sub(2).max(1);
     let style = Style::default().fg(MATH_COLOR);
+    if let Some(rows) = math::render_math_display(&format!("{body}{tail}"), style, inner_w) {
+        for spans in rows {
+            let mut row = vec![Span::styled("│ ", border)];
+            row.extend(spans);
+            out.push(MarkdownLine {
+                line: Line::from(row),
+                meta: RowCopyMeta {
+                    gutter_cols: 2,
+                    ..RowCopyMeta::default()
+                },
+            });
+        }
+        return;
+    }
     let mut spans = math::render_math_spans(body, style);
     spans.push(Span::styled(tail.to_string(), style));
     for (wrapped, wrap_join) in wrap_spans_by(&spans, inner_w, inner_w, math::is_math_break) {
@@ -2236,6 +2250,23 @@ let x = 1;
         assert_eq!(md("$$x^2$$."), ["┌─ math  [copy]", "│ x²."]);
         assert_eq!(md("$$a$$ and $$b$$ here"), ["a and b here"]);
         assert_eq!(md(r"- \[E = mc^2\]"), ["• E = mc²"]);
+    }
+
+    #[test]
+    fn display_math_lays_out_in_2d_or_falls_back_to_wrapping() {
+        let body = r"A = \begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}";
+        let src = format!("$${body}$$.");
+        let lines = render_markdown_with_meta(&src, 40);
+        let text: Vec<String> = lines.iter().map(|l| l.line.to_string()).collect();
+        assert_eq!(text, ["┌─ math  [copy]", "│     ⎡ 1  2 ⎤", "│ A = ⎣ 3  4 ⎦."]);
+        assert_eq!(lines[0].meta.copy_payload.as_deref(), Some(body));
+        for l in &lines[1..] {
+            assert_eq!((l.meta.gutter_cols, l.meta.wrap_join), (2, WrapJoin::Newline));
+        }
+
+        let narrow: Vec<String> =
+            render_markdown_with_meta(&src, 12).iter().map(|l| l.line.to_string()).collect();
+        assert_eq!(narrow, ["┌─ math  [copy]", "│ A = [1  2", "│ 3  4]."]);
     }
 
     #[test]

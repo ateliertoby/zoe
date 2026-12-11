@@ -4,9 +4,14 @@
 //! (`\frac{a+b}{2}` -> `(a+b)/2`, `x_{i+1}^2` -> `xᵢ₊₁²`). Never fails: malformed or unknown
 //! input degrades to readable literal text, and nesting is capped so it cannot overflow the
 //! stack.
+//!
+//! Display math additionally lays out matrices, fractions, operator limits, and aligned rows
+//! in two dimensions ([`render_math_display`]). Both modes share one parser: a 2D construct
+//! occupies a single placeholder cell in the output buffer until the buffer is laid out.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
+use unicode_width::UnicodeWidthChar;
 
 /// Cap on nested groups and arguments; deeper input is emitted literally.
 const MAX_DEPTH: usize = 32;
@@ -16,20 +21,53 @@ type Cell = (char, Style);
 /// Translate a LaTeX math expression (without delimiters) into styled spans. `\\` line breaks
 /// become `'\n'` characters inside the spans.
 pub fn render_math_spans(expr: &str, base: Style) -> Vec<Span<'static>> {
-    let mut parser = Parser {
-        src: expr.trim().chars().collect(),
-        pos: 0,
-        depth: 0,
-        envs: Vec::new(),
-    };
+    let mut parser = Parser::new(expr, true);
     let mut out = Out::default();
     parser.seq(&mut out, base, false, None);
     out.trim_end();
+    coalesce(out.cells, base)
+}
 
+/// Lay out a display-math expression in two dimensions, one `Vec<Span>` per terminal row.
+/// Returns `None` when it has no 2D construct or is wider than `max_width`; the caller then
+/// falls back to [`render_math_spans`], which can wrap.
+pub fn render_math_display(
+    expr: &str,
+    base: Style,
+    max_width: usize,
+) -> Option<Vec<Vec<Span<'static>>>> {
+    let mut parser = Parser::new(expr, false);
+    let rows = parser.grid_rows(base, true);
+    if !parser.found_2d {
+        return None;
+    }
+    let layout = grid(rows, GridKind::Align);
+    if layout.width == 0 || layout.width > max_width {
+        return None;
+    }
+    let rows = layout.rows.into_iter().map(|mut row| {
+        while row.last().is_some_and(|c| c.0 == ' ') {
+            row.pop();
+        }
+        // Blanks join the preceding run so padding never splits a span.
+        let mut style = base;
+        for cell in &mut row {
+            if cell.0 == ' ' {
+                cell.1 = style;
+            }
+            style = cell.1;
+        }
+        coalesce(row, base)
+    });
+    Some(rows.collect())
+}
+
+/// Merge adjacent cells of equal style into spans.
+fn coalesce(cells: Vec<Cell>, base: Style) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut text = String::new();
     let mut style = base;
-    for (c, st) in out.cells {
+    for (c, st) in cells {
         if st != style && !text.is_empty() {
             spans.push(Span::styled(std::mem::take(&mut text), style));
         }
@@ -73,10 +111,245 @@ fn is_spaced_operator(c: char) -> bool {
     "×·⊙⊗⊕∘±∓÷⋆∗≤≥≠≈≡∼≃≅∝≪≫∈∉∋⊂⊆⊃⊇∪∩∖∧∨→←↔⇒⇐⇔↦⊥∥≜≺≻⊢⊨".contains(c)
 }
 
+fn cells_width(cells: &[Cell]) -> usize {
+    cells.iter().map(|c| c.0.width().unwrap_or(0)).sum()
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A rectangle of styled text. Rows may be shorter than `width`; the rest is blank.
+#[derive(Debug)]
+struct MathBox {
+    rows: Vec<Vec<Cell>>,
+    /// Display width.
+    width: usize,
+    /// Index of the row on the math axis, shared by horizontal neighbours.
+    baseline: usize,
+}
+
+impl MathBox {
+    /// One blank row of zero width.
+    fn empty() -> Self {
+        Self::from_cells(Vec::new())
+    }
+
+    fn from_cells(cells: Vec<Cell>) -> Self {
+        Self { width: cells_width(&cells), rows: vec![cells], baseline: 0 }
+    }
+
+    /// Place boxes side by side with their baselines on one row.
+    fn hcat(boxes: Vec<Self>) -> Self {
+        let ascent = boxes.iter().map(|b| b.baseline).max().unwrap_or(0);
+        let descent = boxes.iter().map(|b| b.rows.len() - b.baseline).max().unwrap_or(1);
+        let mut rows: Vec<Vec<Cell>> = vec![Vec::new(); ascent + descent];
+        let mut widths = vec![0; rows.len()];
+        let mut x = 0;
+        for b in boxes {
+            let top = ascent - b.baseline;
+            for (y, cells) in (top..).zip(b.rows) {
+                if !cells.is_empty() {
+                    let blank = (' ', Style::default());
+                    rows[y].extend(std::iter::repeat_n(blank, x - widths[y]));
+                    widths[y] = x + cells_width(&cells);
+                    rows[y].extend(cells);
+                }
+            }
+            x += b.width;
+        }
+        Self { rows, width: x, baseline: ascent }
+    }
+
+    /// Stack boxes left-aligned, with `gap` blank rows between neighbours when either is
+    /// taller than one row. A lone box keeps its baseline; a stack is centered on the axis.
+    fn vcat(mut boxes: Vec<Self>, gap: usize) -> Self {
+        if boxes.len() == 1 {
+            return boxes.remove(0);
+        }
+        let width = boxes.iter().map(|b| b.width).max().unwrap_or(0);
+        let mut rows = Vec::new();
+        let mut above = 1;
+        for b in boxes {
+            let height = b.rows.len();
+            if !rows.is_empty() && above.max(height) > 1 {
+                rows.extend(std::iter::repeat_n(Vec::new(), gap));
+            }
+            above = height;
+            rows.extend(b.rows);
+        }
+        Self { baseline: rows.len() / 2, rows, width }
+    }
+
+    /// Widen to `width` columns, positioning the content by `align`.
+    fn widen(self, width: usize, align: Align) -> Self {
+        let free = width.saturating_sub(self.width);
+        let left = match align {
+            Align::Left => 0,
+            Align::Center => free / 2,
+            Align::Right => free,
+        };
+        let mut pad = Self::empty();
+        pad.width = left;
+        let mut widened = Self::hcat(vec![pad, self]);
+        widened.width += free - left;
+        widened
+    }
+
+    /// Stack boxes centered over each other, with the axis on row `baseline`.
+    fn stack_centered(boxes: Vec<Self>, baseline: usize) -> Self {
+        let width = boxes.iter().map(|b| b.width).max().unwrap_or(0);
+        let boxes = boxes.into_iter().map(|b| b.widen(width, Align::Center)).collect();
+        Self { baseline, ..Self::vcat(boxes, 0) }
+    }
+
+    /// Enclose in delimiters stretched to the full height.
+    fn fenced(self, open: Option<char>, close: Option<char>, style: Style) -> Self {
+        let (height, baseline) = (self.rows.len(), self.baseline);
+        let side = |c: Option<char>| c.map(|c| tall_delimiter(c, height, baseline, style));
+        let (open, close) = (side(open), side(close));
+        Self::hcat(open.into_iter().chain([self]).chain(close).collect())
+    }
+
+    fn is_number(&self) -> bool {
+        let is_digit = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '−' | '+' | '%');
+        self.rows.len() == 1 && self.rows[0].iter().all(|c| is_digit(c.0))
+    }
+}
+
+/// `c` drawn over `height` rows. One without a stretched form stays on the baseline.
+fn tall_delimiter(c: char, height: usize, baseline: usize, style: Style) -> MathBox {
+    let (top, middle, bottom) = match c {
+        _ if height == 1 => (c, c, c),
+        '(' => ('⎛', '⎜', '⎝'),
+        ')' => ('⎞', '⎟', '⎠'),
+        '[' => ('⎡', '⎢', '⎣'),
+        ']' => ('⎤', '⎥', '⎦'),
+        '{' => ('⎧', '⎪', '⎩'),
+        '}' => ('⎫', '⎪', '⎭'),
+        '⌈' => ('⎡', '⎢', '⎢'),
+        '⌉' => ('⎤', '⎥', '⎥'),
+        '⌊' => ('⎢', '⎢', '⎣'),
+        '⌋' => ('⎥', '⎥', '⎦'),
+        '|' => ('│', '│', '│'),
+        '‖' => ('║', '║', '║'),
+        _ => {
+            let mut rows = vec![Vec::new(); height];
+            rows[baseline].push((c, style));
+            return MathBox { rows, width: c.width().unwrap_or(0), baseline };
+        }
+    };
+    let glyph = |y: usize| match c {
+        _ if y == 0 => top,
+        _ if y + 1 == height => bottom,
+        '{' if y == height / 2 => '⎨',
+        '}' if y == height / 2 => '⎬',
+        _ => middle,
+    };
+    let rows = (0..height).map(|y| vec![(glyph(y), style)]).collect();
+    MathBox { rows, width: 1, baseline }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GridKind {
+    Matrix,
+    Cases,
+    /// Alternating right- and left-aligned columns, meeting at each `&`.
+    Align,
+    /// Rows centered on each other.
+    Gather,
+}
+
+impl GridKind {
+    /// Layout and delimiters of a supported environment.
+    fn of_env(name: &str) -> Option<(Self, Option<char>, Option<char>)> {
+        Some(match name {
+            "pmatrix" => (Self::Matrix, Some('('), Some(')')),
+            "bmatrix" => (Self::Matrix, Some('['), Some(']')),
+            "Bmatrix" => (Self::Matrix, Some('{'), Some('}')),
+            "vmatrix" => (Self::Matrix, Some('|'), Some('|')),
+            "Vmatrix" => (Self::Matrix, Some('‖'), Some('‖')),
+            "matrix" | "smallmatrix" | "array" | "tabular" => (Self::Matrix, None, None),
+            "cases" | "dcases" => (Self::Cases, Some('{'), None),
+            "align" | "aligned" | "alignat" | "alignedat" | "split" | "multline" => {
+                (Self::Align, None, None)
+            }
+            "gather" | "gathered" => (Self::Gather, None, None),
+            _ => return None,
+        })
+    }
+}
+
+/// Lay out rows of cells, aligning columns horizontally and each row on its baseline.
+fn grid(rows: Vec<Vec<MathBox>>, kind: GridKind) -> MathBox {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut columns = Vec::with_capacity(cols);
+    let mut filled = false;
+    let mut gap = 0;
+    for c in 0..cols {
+        let cells = || rows.iter().filter_map(|row| row.get(c));
+        let width = cells().map(|b| b.width).max().unwrap_or(0);
+        let align = match kind {
+            GridKind::Matrix if cells().all(MathBox::is_number) => Align::Right,
+            GridKind::Matrix | GridKind::Gather => Align::Center,
+            GridKind::Align if cols > 1 && c % 2 == 0 => Align::Right,
+            GridKind::Align | GridKind::Cases => Align::Left,
+        };
+        // An all-blank column takes no space, so a leading `&` does not indent.
+        gap = gap.max(if kind == GridKind::Align && c % 2 == 1 { 1 } else { 2 });
+        let before = if filled && width > 0 { gap } else { 0 };
+        if width > 0 {
+            filled = true;
+            gap = 0;
+        }
+        columns.push((before, width, align));
+    }
+    let rows = rows.into_iter().map(|row| {
+        let cells = row.into_iter().zip(&columns).map(|(cell, &(before, width, align))| {
+            let cell = cell.widen(width, align);
+            let full = before + width;
+            cell.widen(full, Align::Right)
+        });
+        MathBox::hcat(cells.collect())
+    });
+    MathBox::vcat(rows.collect(), 1)
+}
+
+/// A 2D box standing at cell `at` of an [`Out`].
+struct Placed {
+    at: usize,
+    body: MathBox,
+    /// Width before any scripts were attached.
+    script_x: usize,
+    /// A big operator, whose limits may overhang it.
+    operator: bool,
+}
+
+impl Placed {
+    /// Whether limits wider than the operator already leave a blank to its right.
+    fn overhangs(&self) -> bool {
+        self.operator && cells_width(&self.body.rows[self.body.baseline]) < self.body.width
+    }
+}
+
+/// Operators spaced on both sides when next to a 2D box, even if the source has no spaces.
+fn is_box_operator(c: char) -> bool {
+    matches!(c, '=' | '+' | '-' | '<' | '>') || is_spaced_operator(c)
+}
+
+fn is_opener(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '|' | '‖' | '⟨' | '⌊' | '⌈')
+}
+
 /// Styled output buffer.
 #[derive(Default)]
 struct Out {
     cells: Vec<Cell>,
+    /// 2D boxes in order of position; always empty in 1D mode.
+    boxes: Vec<Placed>,
     /// The last item needs a separating space before a following letter or digit
     /// (`\sin\theta` -> `sin θ`, `\frac{1}{2}m` -> `1/2 m`).
     glue: bool,
@@ -87,11 +360,87 @@ impl Out {
         self.cells.last().map(|c| c.0)
     }
 
+    /// The 2D box in the last cell, if it holds one.
+    fn last_box(&mut self) -> Option<&mut Placed> {
+        let at = self.cells.len().checked_sub(1)?;
+        self.boxes.last_mut().filter(|b| b.at == at)
+    }
+
+    /// Resolve pending `glue` before appending `c`.
+    fn unglue(&mut self, c: char, style: Style) {
+        if !std::mem::take(&mut self.glue) {
+            return;
+        }
+        let Some(last) = self.last_box() else {
+            if c.is_alphanumeric() {
+                self.cells.push((' ', style));
+            }
+            return;
+        };
+        // Anything but a closer or punctuation would run into a fraction bar or bracket.
+        let hugs = matches!(
+            c,
+            ' ' | ')' | ']' | '}' | ',' | '.' | ';' | ':' | '|' | '‖' | '⟩' | '⌋' | '⌉' | '!'
+                | '，' | '。' | '；' | '：'
+        );
+        if !last.overhangs() && !hugs {
+            self.cells.push((' ', style));
+            self.glue = is_box_operator(c);
+        }
+    }
+
     fn push(&mut self, c: char, style: Style) {
-        if std::mem::take(&mut self.glue) && c.is_alphanumeric() {
+        self.unglue(c, style);
+        self.cells.push((c, style));
+    }
+
+    fn push_box(&mut self, body: MathBox, operator: bool, style: Style) {
+        self.glue = false;
+        let is_edge = |c: char| matches!(c, ' ' | '\n') || is_opener(c);
+        if let Some(last) = self.last().filter(|&c| !is_edge(c)) {
+            // `P=\frac{a}{b}`: space both sides of a binary operator.
+            let op = self.cells.len() - 1;
+            if is_box_operator(last) && op > 0 && !is_edge(self.cells[op - 1].0) {
+                self.cells.insert(op, (' ', style));
+            }
             self.cells.push((' ', style));
         }
-        self.cells.push((c, style));
+        self.boxes.push(Placed { at: self.cells.len(), script_x: body.width, body, operator });
+        self.cells.push(('\u{FFFC}', style));
+        self.glue = true;
+    }
+
+    /// Append another buffer.
+    fn append(&mut self, other: Out) {
+        let Some(&(first, style)) = other.cells.first() else { return };
+        self.unglue(first, style);
+        let offset = self.cells.len();
+        self.cells.extend(other.cells);
+        self.boxes.extend(other.boxes.into_iter().map(|b| Placed { at: b.at + offset, ..b }));
+        self.glue = other.glue;
+    }
+
+    /// Resolve the buffer into one box, stacking its lines.
+    fn layout(mut self) -> MathBox {
+        self.trim_end();
+        let mut boxes = self.boxes.into_iter().peekable();
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        let mut run = Vec::new();
+        for (i, cell) in self.cells.into_iter().enumerate() {
+            if let Some(placed) = boxes.next_if(|b| b.at == i) {
+                line.push(MathBox::from_cells(std::mem::take(&mut run)));
+                line.push(placed.body);
+            } else if cell.0 == '\n' {
+                line.push(MathBox::from_cells(std::mem::take(&mut run)));
+                lines.push(MathBox::hcat(std::mem::take(&mut line)));
+            } else {
+                run.push(cell);
+            }
+        }
+        line.push(MathBox::from_cells(run));
+        lines.push(MathBox::hcat(line));
+        MathBox::vcat(lines, 1)
     }
 
     fn push_str(&mut self, s: &str, style: Style) {
@@ -108,7 +457,8 @@ impl Out {
     /// Collapsing space: ignored after another space or at a line start.
     fn space(&mut self, style: Style) {
         self.glue = false;
-        if !matches!(self.last(), None | Some(' ' | '\n')) {
+        let overhangs = self.last_box().is_some_and(|b| b.overhangs());
+        if !overhangs && !matches!(self.last(), None | Some(' ' | '\n')) {
             self.cells.push((' ', style));
         }
     }
@@ -123,6 +473,12 @@ impl Out {
     /// Separate a following multi-char item from a preceding operand.
     fn separate(&mut self, style: Style) {
         self.glue = false;
+        if let Some(last) = self.last_box() {
+            if !last.overhangs() {
+                self.cells.push((' ', style));
+            }
+            return;
+        }
         if self
             .last()
             .is_some_and(|c| c.is_alphanumeric() || is_combining(c) || matches!(c, ')' | ']'))
@@ -158,14 +514,38 @@ struct Env {
     close: &'static str,
 }
 
+/// What ended a grid cell.
+#[derive(PartialEq)]
+enum CellEnd {
+    Column,
+    Row,
+    Grid,
+}
+
 struct Parser {
     src: Vec<char>,
     pos: usize,
     depth: usize,
+    /// Open environments rendered in 1D.
     envs: Vec<Env>,
+    /// Render everything in 1D: inline math, and scripts or radicands of display math.
+    flat: bool,
+    /// Whether any 2D construct was laid out.
+    found_2d: bool,
 }
 
 impl Parser {
+    fn new(expr: &str, flat: bool) -> Self {
+        Self {
+            src: expr.trim().chars().collect(),
+            pos: 0,
+            depth: 0,
+            envs: Vec::new(),
+            flat,
+            found_2d: false,
+        }
+    }
+
     fn peek(&self) -> Option<char> {
         self.src.get(self.pos).copied()
     }
@@ -295,8 +675,224 @@ impl Parser {
     /// Render one argument separately: trimmed and on a single line.
     fn sub(&mut self, style: Style) -> Vec<Cell> {
         let mut out = Out::default();
+        let flat = std::mem::replace(&mut self.flat, true);
         self.arg(&mut out, style, false);
+        self.flat = flat;
         single_line(out)
+    }
+
+    /// Render one argument separately in 2D.
+    fn sub_box(&mut self, style: Style) -> MathBox {
+        let mut out = Out::default();
+        self.arg(&mut out, style, false);
+        out.layout()
+    }
+
+    /// Whether the command `\name` comes next.
+    fn at_command(&self, name: &str) -> bool {
+        let rest = &self.src[self.pos.min(self.src.len())..];
+        let len = name.len() + 1;
+        rest.first() == Some(&'\\')
+            && rest.len() >= len
+            && rest[1..len].iter().copied().eq(name.chars())
+            && !rest.get(len).is_some_and(char::is_ascii_alphabetic)
+    }
+
+    /// Whether the current grid cell ends here. `open_envs` is the number of 1D environments
+    /// that were open when the cell began; their `\end` belongs to the cell.
+    fn cell_end(&self, open_envs: usize) -> Option<CellEnd> {
+        match self.peek() {
+            None => Some(CellEnd::Grid),
+            Some('&') => Some(CellEnd::Column),
+            Some('\\') if self.src.get(self.pos + 1) == Some(&'\\') => Some(CellEnd::Row),
+            Some('\\') if self.envs.len() <= open_envs && self.at_command("end") => {
+                Some(CellEnd::Grid)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse `&`- and `\\`-separated cells up to `\end` (left unconsumed) or end of input.
+    /// At `top` level a stray `\end` is skipped instead.
+    fn grid_rows(&mut self, style: Style, top: bool) -> Vec<Vec<MathBox>> {
+        let open_envs = self.envs.len();
+        let mut rows = vec![Vec::new()];
+        let mut row = 0;
+        loop {
+            let mut out = Out::default();
+            let end = loop {
+                match self.cell_end(open_envs) {
+                    Some(CellEnd::Grid) if top && self.peek().is_some() => {}
+                    Some(end) => break end,
+                    None => {}
+                }
+                self.atom(&mut out, style, false);
+            };
+            rows[row].push(out.layout());
+            match end {
+                CellEnd::Grid => break,
+                CellEnd::Column => self.pos += 1,
+                CellEnd::Row => {
+                    self.found_2d = true;
+                    self.pos += 2;
+                    self.eat('*');
+                    self.skip_row_gap();
+                    rows.push(Vec::new());
+                    row += 1;
+                }
+            }
+        }
+        // A trailing `\\` (or `\\ \hline`) does not start another row.
+        if row > 0 && rows[row].iter().all(|b| b.width == 0) {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// Lay out `\name` in 2D, or return `false` with nothing consumed to render it in 1D.
+    fn command_2d(&mut self, out: &mut Out, style: Style, text: bool, name: &str) -> bool {
+        match name {
+            "frac" | "dfrac" | "tfrac" | "cfrac" => {
+                let num = self.sub_box(style);
+                let den = self.sub_box(style);
+                let width = num.width.max(den.width).max(1);
+                let bar = MathBox::from_cells(vec![('─', style); width]);
+                let baseline = num.rows.len();
+                let frac = MathBox::stack_centered(vec![num, bar, den], baseline);
+                out.push_box(frac, false, style);
+            }
+            "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "oint" | "bigcup" | "bigcap"
+            | "bigoplus" | "bigotimes" | "lim" | "max" | "min" | "sup" | "inf" => {
+                let Some([upper, lower]) = self.limits(style) else {
+                    return false;
+                };
+                let op = symbol(name).unwrap_or(name);
+                let op = op.chars().map(|c| (c, style)).collect();
+                let baseline = usize::from(!upper.is_empty());
+                let rows = [upper, op, lower].into_iter().filter(|cells| !cells.is_empty());
+                let rows = rows.map(MathBox::from_cells).collect();
+                out.push_box(MathBox::stack_centered(rows, baseline), true, style);
+            }
+            "begin" if self.depth < MAX_DEPTH => {
+                let start = self.pos;
+                let env = self.env_header();
+                let Some((kind, open, close)) = env.as_deref().and_then(GridKind::of_env) else {
+                    self.pos = start;
+                    return false;
+                };
+                self.depth += 1;
+                let rows = self.grid_rows(style, false);
+                self.depth -= 1;
+                if self.at_command("end") {
+                    self.pos += "\\end".len();
+                    self.raw_group();
+                }
+                let mut body = grid(rows, kind);
+                body.baseline = body.rows.len() / 2;
+                let pad = |side: Option<char>| usize::from(side.is_some());
+                let width = body.width;
+                let body = body
+                    .widen(width + pad(open), Align::Right)
+                    .widen(width + pad(open) + pad(close), Align::Left);
+                out.push_box(body.fenced(open, close, style), false, style);
+            }
+            "left" if self.depth < MAX_DEPTH => {
+                self.left_right(out, style, text);
+                return true;
+            }
+            _ => return false,
+        }
+        self.found_2d = true;
+        true
+    }
+
+    /// Upper and lower limits following a big operator; `None`, consuming nothing, if neither
+    /// is present.
+    fn limits(&mut self, style: Style) -> Option<[Vec<Cell>; 2]> {
+        let start = self.pos;
+        let mut limits = [Vec::new(), Vec::new()];
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            if self.at_command("limits") {
+                self.pos += "\\limits".len();
+                continue;
+            }
+            let slot = match self.peek() {
+                Some('^') => 0,
+                Some('_') => 1,
+                _ => 2,
+            };
+            let dangling = matches!(self.src.get(self.pos + 1), None | Some('}' | '&'));
+            if dangling || !limits.get(slot).is_some_and(Vec::is_empty) {
+                self.pos = save;
+                break;
+            }
+            self.pos += 1;
+            limits[slot] = self.sub(style);
+        }
+        if limits.iter().all(Vec::is_empty) {
+            self.pos = start;
+            return None;
+        }
+        Some(limits)
+    }
+
+    /// `\left( ... \right)`, stretching the delimiters around tall content. Anything else,
+    /// including an unmatched `\left`, comes out exactly as in 1D.
+    fn left_right(&mut self, out: &mut Out, style: Style, text: bool) {
+        let open_envs = self.envs.len();
+        let ended = |p: &Self| p.peek() == Some('}') || p.cell_end(open_envs).is_some();
+        // Counted before the delimiter too: `\left\left...` nests through it.
+        self.depth += 1;
+        let mut body = Out::default();
+        if !self.null_or_angle(&mut body, style) && !ended(self) {
+            self.atom(&mut body, style, text);
+        }
+        let open = body.cells.len();
+        while !ended(self) && !self.at_command("right") {
+            self.atom(&mut body, style, text);
+        }
+        if ended(self) {
+            self.depth -= 1;
+            out.append(body);
+            return;
+        }
+        self.pos += "\\right".len();
+        let mut close = Out::default();
+        if !self.null_or_angle(&mut close, style) && !ended(self) {
+            self.atom(&mut close, style, text);
+        }
+        self.depth -= 1;
+
+        let tall = body.boxes.iter().any(|b| b.body.rows.len() > 1);
+        let malformed = open > 1 || close.cells.len() > 1 || body.boxes.iter().any(|b| b.at < open);
+        if !tall || malformed || !close.boxes.is_empty() {
+            out.append(body);
+            out.append(close);
+            return;
+        }
+        let blanks = body.cells[open..].iter().take_while(|c| c.0 == ' ').count();
+        let opener = body.cells.drain(..open + blanks).next().filter(|_| open == 1);
+        for b in &mut body.boxes {
+            b.at -= open + blanks;
+        }
+        let closer = close.cells.first().map(|c| c.0);
+        let fenced = body.layout().fenced(opener.map(|c| c.0), closer, style);
+        out.push_box(fenced, false, style);
+    }
+
+    /// The delimiters that mean something else outside `\left` and `\right`: `.`, `<`, `>`.
+    fn null_or_angle(&mut self, out: &mut Out, style: Style) -> bool {
+        self.skip_ws();
+        match self.peek() {
+            Some('.') => {}
+            Some('<') => out.push('⟨', style),
+            Some('>') => out.push('⟩', style),
+            _ => return false,
+        }
+        self.pos += 1;
+        true
     }
 
     fn script(&mut self, out: &mut Out, style: Style, mark: char) {
@@ -339,22 +935,13 @@ impl Parser {
             self.pos += 1;
         }
         let name: String = self.src[start..self.pos].iter().collect();
+        if !self.flat && self.command_2d(out, style, text, &name) {
+            return;
+        }
         match name.as_str() {
             "left" | "right" | "middle" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr"
             | "Bigl" | "Bigr" | "biggl" | "biggr" | "Biggl" | "Biggr" | "bigm" | "Bigm" => {
-                self.skip_ws();
-                match self.peek() {
-                    Some('.') => self.pos += 1,
-                    Some('<') => {
-                        self.pos += 1;
-                        out.push('⟨', style);
-                    }
-                    Some('>') => {
-                        self.pos += 1;
-                        out.push('⟩', style);
-                    }
-                    _ => {}
-                }
+                self.null_or_angle(out, style);
             }
             "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
             | "nolimits" | "hline" | "nonumber" | "notag" | "rm" | "bf" | "it" | "centering" => {
@@ -432,7 +1019,9 @@ impl Parser {
                     self.pos += 1;
                     self.depth += 1;
                     let mut idx = Out::default();
+                    let flat = std::mem::replace(&mut self.flat, true);
                     self.seq(&mut idx, style, false, Some(']'));
+                    self.flat = flat;
                     self.eat(']');
                     self.depth -= 1;
                     let idx = single_line(idx);
@@ -581,11 +1170,9 @@ impl Parser {
         }
     }
 
-    fn begin_env(&mut self, out: &mut Out, style: Style) {
-        let Some(raw) = self.raw_group() else {
-            out.push_str("\\begin", style);
-            return;
-        };
+    /// Name of the environment after `\begin`, without any `*`, skipping its arguments.
+    fn env_header(&mut self) -> Option<String> {
+        let raw = self.raw_group()?;
         let name = raw.trim().trim_end_matches('*');
         if matches!(name, "array" | "tabular") && self.peek() == Some('[') {
             while self.peek().is_some_and(|c| c != ']') {
@@ -593,10 +1180,26 @@ impl Parser {
             }
             self.eat(']');
         }
+        // `\begin{pmatrix*}[r]`, `\begin{aligned}[t]`
+        let positioned = matches!(name, "aligned" | "gathered") || raw.trim().ends_with("matrix*");
+        if !self.flat
+            && positioned
+            && matches!(self.src[self.pos..], ['[', 'l' | 'c' | 'r' | 't' | 'b', ']', ..])
+        {
+            self.pos += 3;
+        }
         if matches!(name, "array" | "tabular" | "alignat" | "alignedat") {
             self.raw_group();
         }
-        let (tabular, open, close) = match name {
+        Some(name.to_string())
+    }
+
+    fn begin_env(&mut self, out: &mut Out, style: Style) {
+        let Some(name) = self.env_header() else {
+            out.push_str("\\begin", style);
+            return;
+        };
+        let (tabular, open, close) = match name.as_str() {
             "pmatrix" => (true, "(", ")"),
             "bmatrix" => (true, "[", "]"),
             "Bmatrix" => (true, "{", "}"),
@@ -688,6 +1291,23 @@ fn push_script(out: &mut Out, cells: Vec<Cell>, style: Style, mark: char) {
         out.trim_spaces();
     }
     let sup = mark == '^';
+    if let Some(tall) = out.last_box().filter(|b| b.body.rows.len() > 1) {
+        // Position alone marks a script at the corner of a tall box.
+        let st = cells[0].1;
+        let cells = match to_script(&cells, sup) {
+            Some(s) => s.chars().map(|c| (c, st)).collect(),
+            None => cells,
+        };
+        let body = &mut tall.body;
+        let y = if sup { 0 } else { body.rows.len() - 1 };
+        let row = &mut body.rows[y];
+        let pad = tall.script_x.saturating_sub(cells_width(row));
+        row.extend(std::iter::repeat_n((' ', style), pad));
+        row.extend(cells);
+        body.width = body.width.max(cells_width(row));
+        out.glue = true;
+        return;
+    }
     if let Some(s) = to_script(&cells, sup) {
         let st = cells[0].1;
         // Keeps any pending glue so `\sin^2\theta` still separates `θ`.
@@ -909,6 +1529,7 @@ fn symbol(name: &str) -> Option<&'static str> {
         // Big operators and calculus
         "sum" => "∑",
         "prod" => "∏",
+        "coprod" => "∐",
         "int" => "∫",
         "iint" => "∬",
         "iiint" => "∭",
@@ -1096,5 +1717,214 @@ mod tests {
         }
         let deep = format!("{}x{}", "{".repeat(5000), "}".repeat(5000));
         assert!(plain(&deep).contains('x'));
+    }
+
+    fn display(expr: &str, width: usize) -> Option<Vec<String>> {
+        let rows = render_math_display(expr, Style::default(), width)?;
+        let text = |row: Vec<Span>| row.iter().map(|s| s.content.as_ref()).collect();
+        Some(rows.into_iter().map(text).collect())
+    }
+
+    #[track_caller]
+    fn check_display(expr: &str, want: &[&str]) {
+        let got = display(expr, 80).unwrap_or_else(|| panic!("no 2D layout: {expr}"));
+        assert_eq!(got, want, "source: {expr}\n{}", got.join("\n"));
+    }
+
+    const SCREENSHOT_MATRIX: &str = r"M(y) \approx \begin{pmatrix} 0 & 0 & 0.05 \\ 0 & 0 & 0.12 \\ 0 & 0 & 1.00 \end{pmatrix}, \quad \det(M(y)) = 0";
+
+    #[test]
+    fn display_matrix_is_centered_on_its_row() {
+        check_display(
+            SCREENSHOT_MATRIX,
+            &[
+                "       ⎛ 0  0  0.05 ⎞",
+                "M(y) ≈ ⎜ 0  0  0.12 ⎟,  det(M(y)) = 0",
+                "       ⎝ 0  0  1.00 ⎠",
+            ],
+        );
+    }
+
+    #[test]
+    fn display_matrix_delimiters() {
+        let env = |name: &str, body: &str| format!(r"\begin{{{name}}} {body} \end{{{name}}}");
+        let two = r"1 & -2 \\ 10 & 4 \\";
+        for (name, want) in [
+            ("pmatrix", ["⎛  1  -2 ⎞", "⎝ 10   4 ⎠"]),
+            ("bmatrix", ["⎡  1  -2 ⎤", "⎣ 10   4 ⎦"]),
+            ("bmatrix*", ["⎡  1  -2 ⎤", "⎣ 10   4 ⎦"]),
+            ("Bmatrix", ["⎧  1  -2 ⎫", "⎩ 10   4 ⎭"]),
+            ("vmatrix", ["│  1  -2 │", "│ 10   4 │"]),
+            ("Vmatrix", ["║  1  -2 ║", "║ 10   4 ║"]),
+            ("matrix", [" 1  -2", "10   4"]),
+        ] {
+            check_display(&env(name, two), &want);
+        }
+        for (name, want) in [
+            ("pmatrix", "( a  b )"),
+            ("bmatrix", "[ a  b ]"),
+            ("Bmatrix", "{ a  b }"),
+            ("vmatrix", "| a  b |"),
+            ("Vmatrix", "‖ a  b ‖"),
+        ] {
+            check_display(&env(name, "a & b"), &[want]);
+        }
+        check_display(
+            &env("Bmatrix", r"a \\ b \\ c \\ d"),
+            &["⎧ a ⎫", "⎪ b ⎪", "⎨ c ⎬", "⎩ d ⎭"],
+        );
+        check_display(
+            r"\begin{array}[t]{c|c} a & bcd \\[4pt] \hline efg & h \end{array}",
+            &[" a   bcd", "efg   h"],
+        );
+        check_display(
+            r"\begin{pmatrix*}[r] 1 \\ 2 \end{pmatrix*}^T_k x",
+            &["⎛ 1 ⎞ᵀ", "⎝ 2 ⎠ₖ x"],
+        );
+    }
+
+    #[test]
+    fn display_cases() {
+        check_display(
+            r"|x| = \begin{cases} x & \text{if } x \ge 0 \\ -x & \text{otherwise} \end{cases}",
+            &["      ⎧ x   if x ≥ 0", "|x| = ⎩ -x  otherwise"],
+        );
+        check_display(
+            r"f = \begin{cases} 1 & a \\ 0 & b \\ -1 & c \end{cases}",
+            &["    ⎧ 1   a", "f = ⎨ 0   b", "    ⎩ -1  c"],
+        );
+    }
+
+    #[test]
+    fn display_columns_count_wide_chars() {
+        check_display(
+            r"\begin{cases} \text{速度} & v \\ ab & w \end{cases}",
+            &["⎧ 速度  v", "⎩ ab    w"],
+        );
+        check_display(
+            r"\begin{bmatrix} \text{小時} & \hat{x} \\ ab & y \end{bmatrix}",
+            &["⎡ 小時  x\u{302} ⎤", "⎣  ab   y ⎦"],
+        );
+    }
+
+    #[test]
+    fn display_fractions() {
+        check_display(r"x = \frac{a + b}{c}", &["    a + b", "x = ─────", "      c"]);
+        check_display(
+            r"-\frac{1}{2}m\frac{a}{b}=c",
+            &["  1   a", "- ─ m ─ = c", "  2   b"],
+        );
+        check_display(
+            r"\frac{1}{1 + \frac{a}{b}}",
+            &["  1", "─────", "    a", "1 + ─", "    b"],
+        );
+        check_display(
+            r"\begin{pmatrix} \frac{1}{2} & 0 \\ 0 & x \end{pmatrix}",
+            &["⎛ 1    ⎞", "⎜ ─  0 ⎟", "⎜ 2    ⎟", "⎜      ⎟", "⎝ 0  x ⎠"],
+        );
+        check_display(r"P(A)=\frac{a}{b}.", &["       a", "P(A) = ─.", "       b"]);
+        // Scripts and radicands stay compact.
+        check_display(
+            r"e^{\frac{1}{2}} \frac{\sqrt{\frac{a}{b}}}{2}",
+            &["        √(a/b)", "e^(1/2) ──────", "          2"],
+        );
+    }
+
+    #[test]
+    fn display_stretches_left_right() {
+        check_display(
+            r"\left( \frac{a}{b} \right)^2 + \left(c\right)",
+            &["⎛a⎞²", "⎜─⎟  + (c)", "⎝b⎠"],
+        );
+        check_display(
+            r"\left. \frac{df}{dx} \right|_{x=0}",
+            &["df│", "──│", "dx│ₓ₌₀"],
+        );
+        // Unmatched or short: same as 1D.
+        check_display(r"\frac{a}{b} \left[ c", &["a", "─ [ c", "b"]);
+    }
+
+    #[test]
+    fn display_operator_limits() {
+        let want = [" n", " ∑ xᵢ²", "i=1"];
+        check_display(r"\sum_{i=1}^{n} x_i^2", &want);
+        check_display(r"\sum\limits^n_{i=1}x_i^2", &want);
+        check_display(r"\int_0^\infty f", &["∞", "∫ f", "0"]);
+        check_display(r"\lim_{x \to 0} f(x)", &[" lim f(x)", "x → 0"]);
+        check_display(
+            r"\sum_{i=1}^n \frac{a}{b}",
+            &[" n  a", " ∑  ─", "i=1 b"],
+        );
+        check_display(r"\coprod_i \max_j x", &["∐ max x", "i  j"]);
+    }
+
+    #[test]
+    fn display_aligned_rows() {
+        check_display(
+            r"\begin{align*} f(x) &= a + b \\[2pt] &= c && \text{by (1)} \end{align*}",
+            &["f(x) = a + b", "     = c      by (1)"],
+        );
+        check_display(
+            r"\begin{aligned} x &= \frac{a}{b} \\ yy &= 1 \\ z &= 2 \end{aligned}",
+            &["     a", " x = ─", "     b", "", "yy = 1", " z = 2"],
+        );
+        check_display(r"\begin{gather} abc \\ d \end{gather}", &["abc", " d"]);
+        check_display(r"a = b \\ cc = d", &["a = b", "cc = d"]);
+        check_display(r"a &= b \\ cc &= d", &[" a = b", "cc = d"]);
+        check_display(
+            r"\begin{equation} a \\ b \end{equation}",
+            &["a", "b"],
+        );
+    }
+
+    #[test]
+    fn display_keeps_styles_and_merges_spans() {
+        let rows = render_math_display(
+            r"\mathbf{A} = \begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}",
+            Style::default(),
+            80,
+        )
+        .unwrap();
+        assert_eq!(rows[0].len(), 1);
+        let texts: Vec<&str> = rows[1].iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(texts, ["A ", "= ⎣ 3  4 ⎦"]);
+        assert!(rows[1][0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn display_falls_back_when_narrow_or_one_dimensional() {
+        let full = display(SCREENSHOT_MATRIX, 80).unwrap();
+        let width = full[1].chars().count();
+        assert_eq!(display(SCREENSHOT_MATRIX, width), Some(full));
+        assert_eq!(display(SCREENSHOT_MATRIX, width - 1), None);
+        for src in [
+            "",
+            r"\\",
+            "E = mc^2",
+            SCREENSHOT,
+            r"\sum x_i",
+            r"\max(a, b)",
+            r"x^{\frac{1}{2}}",
+            r"\left( a \right)",
+            r"\begin{equation} a = b \end{equation}",
+        ] {
+            assert_eq!(display(src, 80), None, "source: {src}");
+        }
+    }
+
+    #[test]
+    fn malformed_display_math_never_panics() {
+        let nested = r"\left\{ \begin{cases} \frac{\sum_{i}^{n} x}{\begin{bmatrix} a & b \\ c \end{bmatrix}^T} & x \\ \left( y \right. \end{cases} \right\} \\ z";
+        for (i, _) in nested.char_indices() {
+            display(&nested[..i], 200);
+            display(&nested[i..], 200);
+        }
+        for unit in [
+            "{", "\\frac", "\\frac{", "\\frac{a}{b}", "\\sum_", "\\sum_{", "\\left", "\\left(", "\\left(\\frac{a}{b}",
+            "\\right", "\\begin{a}", "\\begin{pmatrix}", "\\end{pmatrix}", "\\begin{", "&", "\\\\", "}", "^T",
+        ] {
+            display(&unit.repeat(5_000), usize::MAX);
+        }
+        check_display(r"\frac{a}{b} } c", &["a", "─ } c", "b"]);
     }
 }
