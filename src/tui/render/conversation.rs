@@ -36,6 +36,96 @@ struct BlockCacheKey {
     aux: Option<usize>,
     /// Pan and selection state of an `Assistant` block's code blocks.
     code_sig: u64,
+    /// Fingerprint of a collapsed hook prompt's [`HookSummary`].
+    hook_sig: u64,
+}
+
+/// What a `Block::User` row shows beyond the block itself.
+#[derive(Clone, Copy, Default)]
+struct TurnCtx<'a> {
+    /// Absolute turn number.
+    turn: usize,
+    has_reply: bool,
+    /// Highlighted by the rewind mode, as opposed to selected in Browse mode.
+    is_rewind: bool,
+    /// Set for a collapsed hook prompt.
+    hook: Option<HookSummary<'a>>,
+}
+
+/// One-line digest of the output hidden by a collapsed hook turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HookSummary<'a> {
+    tool_count: usize,
+    is_running: bool,
+    /// First line of the last reply, else of the last notice.
+    reply_preview: Option<&'a str>,
+}
+
+impl<'a> HookSummary<'a> {
+    /// Digest of the turn started by the hook prompt `blocks[idx]`.
+    fn new(blocks: &'a [Block], idx: usize, streaming: bool) -> Self {
+        let rest = &blocks[idx + 1..];
+        let len = rest.iter().position(Block::is_turn_boundary).unwrap_or(rest.len());
+        let output = &rest[..len];
+        let first_line = |text: &'a str| text.lines().map(str::trim).find(|l| !l.is_empty());
+        let reply = output.iter().rev().find_map(|b| match b {
+            Block::Assistant { text } => first_line(text),
+            _ => None,
+        });
+        Self {
+            tool_count: output.iter().filter(|b| matches!(b, Block::Tool { .. })).count(),
+            is_running: streaming && len == rest.len(),
+            reply_preview: reply,
+        }
+    }
+
+    fn signature(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+
+    /// `  └ ...` row text, or `None` for a finished turn without any output.
+    fn row(&self, width: usize) -> Option<String> {
+        let tools = self.tool_count;
+        let tool_label = if tools == 1 { "1 tool".to_string() } else { format!("{tools} tools") };
+        let text = match (self.is_running, self.reply_preview) {
+            (true, _) if tools > 0 => format!("running… ({tool_label})"),
+            (true, _) => "running…".to_string(),
+            (false, Some(reply)) if tools > 0 => format!("{tool_label} · {reply}"),
+            (false, Some(reply)) => reply.to_string(),
+            (false, None) if tools > 0 => tool_label,
+            (false, None) => return None,
+        };
+        Some(fit_one_line(&format!("  └ {text}"), width))
+    }
+}
+
+/// `s` as one printable row of at most `width` columns, cut with `…`.
+fn fit_one_line(s: &str, width: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if flat.width() > width { truncate_with_ellipsis(&flat, width) } else { flat }
+}
+
+/// Clickable toggle row of a hook prompt: `▸ ⚡ <label> — <preview>`, or `▾ ⚡ <label>`.
+fn hook_header_line(text: &str, expanded: bool, is_selected: bool, width: usize) -> CachedLine {
+    let (label, preview) = crate::inbox::parse_hook_prompt(text)
+        .map_or(("hook".to_string(), None), |h| (h.label, h.preview));
+    let arrow = if expanded { "▾" } else { "▸" };
+    let head = fit_one_line(&format!("{arrow} ⚡ {label}"), width);
+    let room = width.saturating_sub(head.width());
+    let (head_style, preview_style) = if is_selected {
+        let style =
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
+        (style, style)
+    } else {
+        (Style::default().fg(Color::Cyan), Style::default().fg(Color::DarkGray))
+    };
+    let mut spans = vec![Span::styled(head, head_style)];
+    if let Some(p) = preview.filter(|_| !expanded && room > 0) {
+        spans.push(Span::styled(fit_one_line(&format!(" — {p}"), room), preview_style));
+    }
+    CachedLine { line: Line::from(spans), clickable: true, meta: RowCopyMeta::default() }
 }
 
 struct CachedBlock {
@@ -146,7 +236,7 @@ fn len_of(s: &Option<String>) -> usize {
     s.as_ref().map_or(usize::MAX, String::len)
 }
 
-fn block_key(blk: &Block, is_selected: bool, turn: usize, has_reply: bool) -> BlockCacheKey {
+fn block_key(blk: &Block, is_selected: bool, ctx: TurnCtx<'_>) -> BlockCacheKey {
     let mut key = BlockCacheKey {
         variant: 0,
         expanded: blk.is_expanded(),
@@ -155,11 +245,13 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize, has_reply: bool) -> Bl
         lens: [0; 5],
         aux: None,
         code_sig: 0,
+        hook_sig: ctx.hook.map_or(0, |h| h.signature()),
     };
     match blk {
-        Block::User { text, sent_at, node_id, branch } => {
+        // `hook_expanded` is covered by `expanded`: whether it is `Some` follows from the text.
+        Block::User { text, sent_at, node_id, branch, hook_expanded: _ } => {
             key.variant = 1;
-            key.flags = u8::from(has_reply);
+            key.flags = u8::from(ctx.has_reply) | (u8::from(ctx.is_rewind) << 1);
             let (index, total) = branch.unwrap_or_default();
             key.lens = [
                 text.len(),
@@ -169,7 +261,7 @@ fn block_key(blk: &Block, is_selected: bool, turn: usize, has_reply: bool) -> Bl
                 total,
             ];
             // Turn numbers shift when `LoadEarlier` prepends older turns.
-            key.aux = Some(turn);
+            key.aux = Some(ctx.turn);
         }
         Block::Thinking {
             text, text_chars, ..
@@ -374,8 +466,7 @@ fn render_block(
     blk: &Block,
     is_selected: bool,
     width: usize,
-    turn: usize,
-    has_reply: bool,
+    ctx: TurnCtx<'_>,
     code: CodeView<'_>,
     key: BlockCacheKey,
 ) -> CachedBlock {
@@ -384,20 +475,34 @@ fn render_block(
     let mut margin = LEFT + INDENT;
     let mut badge = None;
     match blk {
-        Block::User { text, sent_at, node_id, branch } => {
+        Block::User { text, sent_at, node_id, branch, hook_expanded } => {
             margin = 0;
             let (rule, b) =
-                turn_rule_line(turn, *sent_at, *node_id, *branch, is_selected, width);
+                turn_rule_line(ctx.turn, *sent_at, *node_id, *branch, ctx.is_rewind, width);
             badge = b;
             lines.push(rule);
-            for (i, (wrapped, join)) in user_prompt_rows(text, out_width).into_iter().enumerate() {
-                lines.push(user_prompt_line(i == 0, wrapped, join));
+            if let Some(expanded) = *hook_expanded {
+                lines.push(hook_header_line(text, expanded, is_selected, out_width));
             }
-            if has_reply {
-                lines.push(deco_line(Line::from(Span::styled(
-                    dashed_stub(),
-                    Style::default().fg(Color::DarkGray),
-                ))));
+            if *hook_expanded == Some(false) {
+                if let Some(row) = ctx.hook.and_then(|h| h.row(out_width)) {
+                    lines.push(CachedLine {
+                        line: Line::from(Span::styled(row, Style::default().fg(Color::DarkGray))),
+                        clickable: true,
+                        meta: RowCopyMeta::default(),
+                    });
+                }
+            } else {
+                let rows = user_prompt_rows(text, out_width);
+                for (i, (wrapped, join)) in rows.into_iter().enumerate() {
+                    lines.push(user_prompt_line(i == 0, wrapped, join));
+                }
+                if ctx.has_reply {
+                    lines.push(deco_line(Line::from(Span::styled(
+                        dashed_stub(),
+                        Style::default().fg(Color::DarkGray),
+                    ))));
+                }
             }
         }
         Block::Thinking {
@@ -650,11 +755,13 @@ fn render_block(
     CachedBlock { key, badge, lines }
 }
 
-/// Blank rows between two adjacent blocks (leka-style vertical rhythm).
+/// Blank rows between two adjacent visible blocks (leka-style vertical rhythm).
 fn block_gap(prev: Option<&Block>, cur: &Block) -> usize {
     let Some(prev) = prev else { return 0 };
     match (prev, cur) {
         (_, Block::User { .. }) | (_, Block::Divider { .. }) => 1,
+        // A collapsed hook turn has no stub.
+        (Block::User { hook_expanded: Some(false), .. }, _) => 1,
         // The dashed stub already separates the prompt from its output.
         (Block::User { .. }, _) => 0,
         (Block::Assistant { .. }, _) | (_, Block::Assistant { .. }) => 1,
@@ -697,15 +804,21 @@ fn compute_held_prompt(
     let user_idx = (0..=cover)
         .rev()
         .find(|&i| matches!(state.blocks[i], Block::User { .. }))?;
-    let Block::User { text, sent_at, node_id, branch } = &state.blocks[user_idx] else {
+    let Block::User { text, sent_at, node_id, branch, hook_expanded } = &state.blocks[user_idx]
+    else {
         return None;
     };
+    // A collapsed hook turn is only a few rows itself.
+    if *hook_expanded == Some(false) {
+        return None;
+    }
     let include_turn_rule = viewport_height >= 12;
     let turn_rule_row = starts[user_idx] + gaps[user_idx];
     let trigger_row = if include_turn_rule {
         turn_rule_row
     } else {
-        turn_rule_row + 1
+        // First prompt row, below an expanded hook's toggle row.
+        turn_rule_row + 1 + usize::from(hook_expanded.is_some())
     };
     if scroll_top <= trigger_row {
         return None;
@@ -800,7 +913,18 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
     let mut gaps: Vec<usize> = Vec::with_capacity(state.blocks.len());
     let mut total_lines = 0usize;
     let mut turn = turn_offset;
+    let mut in_collapsed_hook = false;
+    let mut prev_visible: Option<&Block> = None;
     for (idx, blk) in state.blocks.iter().enumerate() {
+        if blk.is_turn_boundary() {
+            in_collapsed_hook = blk.is_collapsed_hook();
+        } else if in_collapsed_hook {
+            // Hidden: no rows, but still indexed 1:1 with `state.blocks`.
+            cache.entries[idx] = None;
+            block_start_lines.push(total_lines);
+            gaps.push(0);
+            continue;
+        }
         if matches!(blk, Block::User { .. }) {
             turn += 1;
         }
@@ -808,9 +932,16 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
             Some(b) => b == idx,
             None => browse && selected == Some(idx),
         };
-        let has_reply = idx + 1 < state.blocks.len();
+        let ctx = TurnCtx {
+            turn,
+            has_reply: idx + 1 < state.blocks.len(),
+            is_rewind: rewind_block == Some(idx),
+            hook: blk
+                .is_collapsed_hook()
+                .then(|| HookSummary::new(&state.blocks, idx, state.streaming)),
+        };
         let code = CodeView { block_idx: idx, pan_x: &state.code_pan_x, selected: selected_code };
-        let mut key = block_key(blk, is_selected, turn, has_reply);
+        let mut key = block_key(blk, is_selected, ctx);
         if matches!(blk, Block::Assistant { .. }) {
             key.code_sig = code_sig(code);
         }
@@ -818,12 +949,13 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
         match entry {
             Some(c) if c.key == key => cache.hits += 1,
             _ => {
-                *entry = Some(render_block(blk, is_selected, width, turn, has_reply, code, key));
+                *entry = Some(render_block(blk, is_selected, width, ctx, code, key));
                 cache.misses += 1;
             }
         }
         let c = entry.as_ref().expect("cache entry just filled");
-        let gap = block_gap(idx.checked_sub(1).map(|p| &state.blocks[p]), blk);
+        let gap = block_gap(prev_visible, blk);
+        prev_visible = Some(blk);
         block_start_lines.push(total_lines);
         gaps.push(gap);
         total_lines += gap + c.lines.len();
@@ -989,13 +1121,142 @@ mod tests {
         {
             let blk = &st.blocks[idx];
             let code = CodeView { block_idx: idx, pan_x: &st.code_pan_x, selected: None };
-            let key = block_key(blk, selected, 0, true);
-            let cb = render_block(blk, selected, 80, 0, true, code, key);
+            let ctx = TurnCtx::default();
+            let key = block_key(blk, selected, ctx);
+            let cb = render_block(blk, selected, 80, ctx, code, key);
             assert_eq!(cb.lines.len(), 1);
             assert!(cb.lines[0].clickable);
             let spans = &cb.lines[0].line.spans; // margin, arrow, command, gap, status
             assert_eq!((spans[1].style.fg, spans[4].style.fg), (Some(color), Some(color)));
             assert_eq!(spans[2].style.add_modifier.contains(Modifier::BOLD), selected);
         }
+    }
+
+    const HOOK: &str = "⚡ [hook · ci:build.failed · r#1]\nFix it.\n\
+        <untrusted_hook_data source=\"ci\">\nTitle: Build\tbroke\n</untrusted_hook_data>";
+
+    fn tool(st: &mut AppState, id: &str) {
+        st.apply_agent_event(crate::agent::AgentEvent::ToolStart {
+            id: id.into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+            input: serde_json::json!({"command": "ls"}),
+        });
+    }
+
+    /// Non-blank conversation rows, as `(text, clickable block)`.
+    fn rows(st: &mut AppState, w: u16) -> Vec<(String, Option<usize>)> {
+        draw_once(st, w, 40);
+        let end = st.last_total_lines;
+        // The conversation starts at the first turn rule.
+        let first = st.visible_row_texts.iter().position(|r| r.contains(" turn 1")).unwrap();
+        (first..first + end)
+            .map(|r| (st.visible_row_texts[r].trim_end().to_string(), st.visible_row_blocks[r]))
+            .filter(|(t, _)| !t.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn collapsed_hook_turn_renders_a_live_preview_and_toggles() {
+        use crate::agent::AgentEvent;
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn(HOOK.into());
+        let header = ("▸ ⚡ ci:build.failed · r#1 — Build broke".to_string(), Some(0));
+        let summary = |s: &str| (format!("  └ {s}"), Some(0));
+
+        // The summary follows the turn although only hidden blocks change.
+        assert_eq!(rows(&mut st, 80)[1..], [header.clone(), summary("running…")]);
+        st.apply_agent_event(AgentEvent::ThinkingDelta("hmm".into()));
+        tool(&mut st, "t1");
+        assert_eq!(rows(&mut st, 80)[1..], [header.clone(), summary("running… (1 tool)")]);
+        tool(&mut st, "t2");
+        assert_eq!(rows(&mut st, 80)[1..], [header.clone(), summary("running… (2 tools)")]);
+        st.stop_streaming();
+        assert_eq!(rows(&mut st, 80)[1..], [header.clone(), summary("2 tools")]);
+        st.apply_agent_event(AgentEvent::TextDelta("\n Fixed it. \nmore".into()));
+        let collapsed = rows(&mut st, 80);
+        assert_eq!(collapsed[1..], [header.clone(), summary("2 tools · Fixed it.")]);
+        let misses = st.render_cache.misses;
+        assert_eq!(rows(&mut st, 80), collapsed);
+        assert_eq!(st.render_cache.misses, misses, "unchanged summary is cached");
+        assert_eq!(st.render_cache.block_starts.len(), st.blocks.len());
+
+        // Notices (e.g. /help, /inbox, errors) after a collapsed hook stay visible.
+        st.push_notice("note", false);
+        let collapsed = rows(&mut st, 80);
+        assert_eq!(
+            collapsed[1..],
+            [header.clone(), summary("2 tools · Fixed it."), ("  note".to_string(), None)]
+        );
+
+        // Expanded: toggle row, whole prompt, stub, and every block of the turn.
+        assert!(st.toggle_block_at(0));
+        let open = rows(&mut st, 80);
+        assert_eq!(open[1], ("▾ ⚡ ci:build.failed · r#1".to_string(), Some(0)));
+        assert_eq!(open[2], ("❯ ⚡ [hook · ci:build.failed · r#1]".to_string(), None));
+        for want in ["Fix it.", "╌╌", "▸ Thinking", "▸ Bash", "note", "more"] {
+            assert!(open.iter().any(|(t, _)| t.contains(want)), "{want}: {open:#?}");
+        }
+        assert!(!open.iter().any(|(t, _)| t.contains('└')), "{open:#?}");
+
+        assert!(st.toggle_block_at(0));
+        assert_eq!(rows(&mut st, 80), collapsed);
+    }
+
+    #[test]
+    fn collapsed_hook_turn_fits_narrow_panes_and_keeps_later_blocks_clickable() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn(HOOK.into());
+        st.blocks.push(Block::Assistant { text: "回复".repeat(40) });
+        st.start_shell_job("make".into(), None);
+        st.push_user_turn("next".into());
+        st.stop_streaming();
+        for w in [20u16, 33, 34, 60] {
+            let got = rows(&mut st, w);
+            let out_width = output_width(w as usize);
+            assert!(got[1].0.starts_with("▸ ⚡ ci:") && got[2].0.starts_with("  └ 回"), "{got:#?}");
+            for (t, _) in &got[1..3] {
+                assert!(t.width() <= out_width, "{w}: {t:?}");
+            }
+            assert!(got[2].0.ends_with('…'));
+            // Rows after the hidden block map to the right blocks.
+            assert!(got[3].0.contains("▸ $ ") && got[3].1 == Some(2), "{got:#?}");
+            assert!(got[4].0.contains(" turn 2"), "{got:#?}");
+        }
+        assert!(rows(&mut st, 20)[1].0.ends_with('…'));
+    }
+
+    #[test]
+    fn hook_header_highlights_the_browse_selection() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn(HOOK.into());
+        st.toggle_browse();
+        for _ in 0..2 {
+            draw_once(&mut st, 80, 20);
+            let lines = &st.render_cache.entries[0].as_ref().unwrap().lines;
+            assert_eq!(lines[1].line.spans[0].style.bg, Some(Color::Cyan));
+            let rule: String = lines[0].line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(!rule.contains('▶'), "the rewind marker is not a Browse highlight");
+            st.toggle_selected();
+        }
+    }
+
+    #[test]
+    fn only_expanded_hook_turns_hold_their_prompt() {
+        let mut st = AppState::new("m".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        st.push_user_turn(HOOK.into());
+        st.blocks.push(Block::Assistant { text: "line\n\n".repeat(60) });
+        // Shell jobs are not part of the hook turn and stay visible below it.
+        for _ in 0..60 {
+            st.start_shell_job("make".into(), None);
+        }
+        st.scroll_mode = crate::tui::state::ScrollMode::Manual;
+        st.scroll_top = 20;
+        draw_once(&mut st, 80, 24);
+        assert_eq!(st.scroll_top, 20);
+        assert!(st.visible_seam.is_none());
+        st.toggle_block_at(0);
+        draw_once(&mut st, 80, 24);
+        assert!(st.visible_seam.is_some_and(|(_, idx)| idx == 0));
     }
 }

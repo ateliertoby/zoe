@@ -24,6 +24,9 @@ pub enum Block {
         node_id: Option<u64>,
         /// 1-based `(index, total)` among sibling branches when this prompt is at a fork.
         branch: Option<(usize, usize)>,
+        /// `None` for normal prompts. For hook prompts (`⚡ [hook · ...]`), whether the prompt
+        /// and the rest of its turn are shown; collapsed by default.
+        hook_expanded: Option<bool>,
     },
     Thinking {
         /// Empty while cold (externalized to `.blobs` and not expanded); see `text_blob`.
@@ -77,6 +80,29 @@ pub enum Block {
 }
 
 impl Block {
+    /// A prompt; one sent by a hook starts collapsed.
+    pub fn user(text: String, sent_at: Option<u64>) -> Self {
+        let hook_expanded = crate::inbox::parse_hook_prompt(&text).map(|_| false);
+        Block::User { text, sent_at, node_id: None, branch: None, hook_expanded }
+    }
+
+    /// Hook prompt whose turn is collapsed.
+    pub fn is_collapsed_hook(&self) -> bool {
+        matches!(self, Block::User { hook_expanded: Some(false), .. })
+    }
+
+    /// Blocks that end the preceding turn's output, and so are never hidden with it.
+    pub fn is_turn_boundary(&self) -> bool {
+        matches!(
+            self,
+            Block::User { .. }
+                | Block::Divider { .. }
+                | Block::LoadEarlier { .. }
+                | Block::ShellJob { .. }
+                | Block::Notice { .. }
+        )
+    }
+
     pub fn divider(kind: BoundaryKind, summary: Option<String>) -> Self {
         let chars = |s: &Option<String>| s.as_deref().map_or(0, |s| s.chars().count());
         let label = match (kind, &summary) {
@@ -115,7 +141,10 @@ impl Block {
     pub fn is_collapsible(&self) -> bool {
         matches!(
             self,
-            Block::Thinking { .. } | Block::Tool { .. } | Block::Divider { summary: Some(_), .. }
+            Block::Thinking { .. }
+                | Block::Tool { .. }
+                | Block::Divider { summary: Some(_), .. }
+                | Block::User { hook_expanded: Some(_), .. }
         )
     }
 
@@ -130,7 +159,8 @@ impl Block {
         match self {
             Block::Thinking { expanded, .. }
             | Block::Tool { expanded, .. }
-            | Block::Divider { expanded, .. } => *expanded,
+            | Block::Divider { expanded, .. }
+            | Block::User { hook_expanded: Some(expanded), .. } => *expanded,
             _ => false,
         }
     }
@@ -139,7 +169,8 @@ impl Block {
         match self {
             Block::Thinking { expanded, .. }
             | Block::Tool { expanded, .. }
-            | Block::Divider { summary: Some(_), expanded, .. } => {
+            | Block::Divider { summary: Some(_), expanded, .. }
+            | Block::User { hook_expanded: Some(expanded), .. } => {
                 *expanded = value;
             }
             _ => {}
@@ -1315,6 +1346,37 @@ impl AppState {
         if let ScrollMode::AnchorTurn { anchor_block } = &mut self.scroll_mode {
             *anchor_block = map(*anchor_block).unwrap_or(0);
         }
+
+        // The new front may end with the collapsed hook prompt that owns the old first blocks.
+        if let Some((b, _)) = self.scroll_pin
+            && let Some(hook) = self.collapsed_hook_owner(b)
+        {
+            self.scroll_pin = Some((hook, 0));
+        }
+        self.unhide_selection();
+    }
+
+    /// The collapsed hook prompt whose turn hides block `idx`, if any.
+    fn collapsed_hook_owner(&self, idx: usize) -> Option<usize> {
+        if self.blocks.get(idx)?.is_turn_boundary() {
+            return None;
+        }
+        let owner = self.blocks[..idx].iter().rposition(Block::is_turn_boundary)?;
+        self.blocks[owner].is_collapsed_hook().then_some(owner)
+    }
+
+    /// Whether block `idx` is output of a collapsed hook turn, and so not on screen.
+    pub fn is_hidden_by_collapsed_hook(&self, idx: usize) -> bool {
+        self.collapsed_hook_owner(idx).is_some()
+    }
+
+    /// Move a selection hidden by a collapsed hook turn to that turn's prompt.
+    fn unhide_selection(&mut self) {
+        if let Some(target) = self.browse_target()
+            && let Some(hook) = self.collapsed_hook_owner(target.block_idx())
+        {
+            (self.selected_block, self.selected_code) = (Some(hook), None);
+        }
     }
 
     /// Ensure `blocks[0]` is a `LoadEarlier` banner iff older history remains.
@@ -1467,6 +1529,7 @@ impl AppState {
         {
             self.render_cache.invalidate(idx);
         }
+        self.unhide_selection();
     }
 
     /// Click / Enter on a block: toggle it, load earlier history for the banner, or open a
@@ -1835,12 +1898,7 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|d| d.as_secs());
-        self.blocks.push(Block::User {
-            text: prompt,
-            sent_at,
-            node_id: None,
-            branch: None,
-        });
+        self.blocks.push(Block::user(prompt, sent_at));
         self.streaming = true;
         self.unseen_completion = false;
         self.unseen_error = false;
@@ -2161,7 +2219,10 @@ impl AppState {
     }
 
     pub fn toggle_latest_collapsible(&mut self) {
-        if let Some(idx) = self.blocks.iter().rposition(Block::is_collapsible) {
+        let latest = (0..self.blocks.len())
+            .rev()
+            .find(|&i| self.blocks[i].is_collapsible() && !self.is_hidden_by_collapsed_hook(i));
+        if let Some(idx) = latest {
             self.toggle_block_at(idx);
         }
     }
@@ -2182,7 +2243,14 @@ impl AppState {
     /// Everything Browse mode can select, in visual order.
     pub fn browse_targets(&self) -> Vec<BrowseTarget> {
         let mut out = Vec::new();
+        // Running form of `is_hidden_by_collapsed_hook`.
+        let mut in_collapsed_hook = false;
         for (idx, b) in self.blocks.iter().enumerate() {
+            if b.is_turn_boundary() {
+                in_collapsed_hook = b.is_collapsed_hook();
+            } else if in_collapsed_hook {
+                continue;
+            }
             if b.is_selectable() {
                 out.push(BrowseTarget::Block(idx));
             } else if matches!(b, Block::Assistant { .. }) {
@@ -3139,12 +3207,8 @@ fn hydrate_message(msg: &Message, ts_unix_ms: Option<u64>, blocks: &mut Vec<Bloc
             for b in &msg.content {
                 match b {
                     ContentBlock::Text { text } if !text.is_empty() => {
-                        blocks.push(Block::User {
-                            text: text.clone(),
-                            sent_at: ts_unix_ms.filter(|&ms| ms > 0).map(|ms| ms / 1000),
-                            node_id: None,
-                            branch: None,
-                        });
+                        let sent_at = ts_unix_ms.filter(|&ms| ms > 0).map(|ms| ms / 1000);
+                        blocks.push(Block::user(text.clone(), sent_at));
                     }
                     ContentBlock::ToolResult {
                         tool_use_id,
@@ -3803,7 +3867,7 @@ mod tests {
     fn reading_first_scroll_never_yanks_past_turn_start() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
         // Previous turn takes 50 lines (block 0 at line 0, block 1 at line 3)
-        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None, hook_expanded: None });
         st.blocks.push(Block::Assistant { text: "old reply".into() });
         // New turn starts at block 2 (visual line 50)
         st.push_user_turn("new question".into());
@@ -3821,7 +3885,7 @@ mod tests {
     #[test]
     fn sticky_bottom_keeps_last_line_visible_when_input_grows() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "q".into(), sent_at: None, node_id: None, branch: None });
+        st.blocks.push(Block::User { text: "q".into(), sent_at: None, node_id: None, branch: None, hook_expanded: None });
         st.blocks.push(Block::Assistant { text: "a".into() });
         let starts = vec![0, 2];
 
@@ -3855,7 +3919,7 @@ mod tests {
     #[test]
     fn finished_anchor_turn_at_bottom_stays_pinned_when_viewport_shrinks() {
         let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
-        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None });
+        st.blocks.push(Block::User { text: "old".into(), sent_at: None, node_id: None, branch: None, hook_expanded: None });
         st.push_user_turn("q".into());
         st.apply_agent_event(AgentEvent::TextDelta("ans".into()));
         st.apply_agent_event(AgentEvent::TurnFinished);
@@ -3891,6 +3955,129 @@ mod tests {
 
         st.set_all_expanded(true);
         assert!(matches!(st.blocks[0], Block::Thinking { expanded: true, .. }));
+    }
+
+    const HOOK: &str = "⚡ [hook · ci:build.failed · r#1]\nFix it.\n\
+        <untrusted_hook_data source=\"ci\">\nTitle: Build broke\n</untrusted_hook_data>";
+
+    /// `q` / thinking, then a hook turn with thinking, tool and reply (blocks 2..=5).
+    fn hook_state() -> AppState {
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        st.push_user_turn("q".into());
+        st.apply_agent_event(AgentEvent::ThinkingDelta("first".into()));
+        st.push_user_turn(HOOK.into());
+        st.apply_agent_event(AgentEvent::ThinkingDelta("second".into()));
+        st.apply_agent_event(AgentEvent::ToolStart {
+            id: "t1".into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+            input: serde_json::json!({"command": "ls"}),
+        });
+        st.apply_agent_event(AgentEvent::TextDelta("done".into()));
+        st
+    }
+
+    #[test]
+    fn hook_turns_start_collapsed_and_hide_their_output() {
+        let mut st = hook_state();
+        assert!(matches!(st.blocks[0], Block::User { hook_expanded: None, .. }));
+        assert!(!st.blocks[0].is_selectable() && !st.toggle_block_at(0));
+        assert!(matches!(st.blocks[2], Block::User { hook_expanded: Some(false), .. }));
+        assert!(st.blocks[2].is_selectable());
+
+        let hidden = |st: &AppState| {
+            (0..st.blocks.len()).filter(|&i| st.is_hidden_by_collapsed_hook(i)).collect::<Vec<_>>()
+        };
+        assert_eq!(hidden(&st), [3, 4, 5]);
+        // A notice, a shell job, a divider, or the next prompt ends the hidden run so
+        // operator slash-command output (/help, /inbox, errors) is never swallowed.
+        st.push_notice("late", false);
+        st.start_shell_job("make".into(), None);
+        st.push_notice("after job", false);
+        st.push_user_turn("next".into());
+        st.push_notice("after prompt", false);
+        assert_eq!(hidden(&st), [3, 4, 5]);
+        assert!(!st.is_hidden_by_collapsed_hook(99));
+
+        assert!(st.toggle_block_at(2));
+        assert!(st.blocks[2].is_expanded() && hidden(&st).is_empty());
+        assert!(st.toggle_block_at(2));
+        assert_eq!(hidden(&st), [3, 4, 5]);
+    }
+
+    #[test]
+    fn browse_skips_output_of_collapsed_hook_turns() {
+        use BrowseTarget::Block as B;
+        let mut st = hook_state();
+        assert_eq!(st.browse_targets(), [B(1), B(2)]);
+        st.toggle_browse();
+        assert_eq!(st.selected_block, Some(2));
+        st.select_next_target(false);
+        assert_eq!(st.selected_block, Some(2), "nothing visible below");
+        st.select_next_target(true);
+        assert_eq!(st.selected_block, Some(1));
+        st.select_next_target(false);
+
+        assert!(st.toggle_selected());
+        assert_eq!(st.browse_targets(), [B(1), B(2), B(3), B(4)]);
+        // Collapsing moves a selection inside the turn to its prompt, and leaves others alone.
+        st.selected_block = Some(4);
+        st.toggle_block_at(2);
+        assert_eq!(st.selected_block, Some(2));
+        st.toggle_block_at(2);
+        (st.selected_block, st.selected_code) = (None, Some((5, 0)));
+        st.set_all_expanded(false);
+        assert_eq!((st.selected_block, st.selected_code), (Some(2), None));
+        st.toggle_block_at(2);
+        st.selected_block = Some(1);
+        st.toggle_block_at(2);
+        assert_eq!(st.selected_block, Some(1));
+
+        // Ctrl+O opens the hook turn first, not a block hidden in it.
+        st.toggle_latest_collapsible();
+        assert!(st.blocks[2].is_expanded() && !st.blocks[4].is_expanded());
+    }
+
+    #[test]
+    fn resumed_hook_turns_are_collapsed() {
+        let tl = [
+            TimelineEntry::from(Message::user_text("q")),
+            assistant(vec![ContentBlock::Text { text: "a".into() }]),
+            TimelineEntry::from(Message::user_text(HOOK)),
+            assistant(vec![ContentBlock::Text { text: "b".into() }]),
+        ];
+        let st = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &tl);
+        assert!(matches!(st.blocks[0], Block::User { hook_expanded: None, .. }));
+        assert!(st.blocks[2].is_collapsed_hook());
+        assert!(st.is_hidden_by_collapsed_hook(3) && !st.is_hidden_by_collapsed_hook(1));
+    }
+
+    #[test]
+    fn loading_the_hook_prompt_of_a_split_turn_rehomes_selection_and_scroll() {
+        // The hydration window starts inside a long hook turn.
+        let mut tl = vec![TimelineEntry::from(Message::user_text(HOOK))];
+        for i in 0..INITIAL_HYDRATE_ENTRIES + 5 {
+            tl.push(assistant(vec![ContentBlock::Thinking {
+                text: format!("t{i}"),
+                signature: None,
+                text_blob: None,
+                text_chars: None,
+            }]));
+        }
+        let mut st = AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &tl);
+        assert!(matches!(st.blocks[0], Block::LoadEarlier { .. }));
+        assert!(!st.is_hidden_by_collapsed_hook(3), "owner not loaded yet");
+        st.selected_block = Some(3);
+        st.scroll_mode = ScrollMode::Manual;
+        st.scroll_top = 8;
+        draw_rows(&mut st, 60, 12);
+
+        st.load_earlier_history();
+        assert!(st.blocks[0].is_collapsed_hook());
+        assert_eq!(st.selected_block, Some(0));
+        assert_eq!(st.scroll_pin, Some((0, 0)));
+        let rows = draw_rows(&mut st, 60, 12);
+        assert!(rows.iter().any(|r| r.starts_with("▸ ⚡ ci:build.failed")), "{rows:#?}");
     }
 
     #[test]

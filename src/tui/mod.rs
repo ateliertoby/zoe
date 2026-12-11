@@ -3046,7 +3046,13 @@ fn cut_timeline_at_prompt(timeline: &mut Vec<TimelineEntry>, prompt: &str) {
 fn apply_headless_event(state: &mut AppState, ev: crate::inbox::HeadlessStreamEvent) {
     use crate::inbox::HeadlessStreamEvent as Hs;
     match ev {
-        Hs::Prompt { text } => state.push_user_turn(text),
+        Hs::Prompt { text } => {
+            state.push_user_turn(text);
+            // The operator is here to watch this turn: show a hook's output as it streams.
+            if let Some(prompt) = state.blocks.last_mut() {
+                prompt.set_expanded(true);
+            }
+        }
         Hs::ThinkingDelta { text } => state.apply_agent_event(AgentEvent::ThinkingDelta(text)),
         Hs::TextDelta { text } => state.apply_agent_event(AgentEvent::TextDelta(text)),
         Hs::ToolStart { id, name, summary, input } => {
@@ -4362,6 +4368,26 @@ mod tests {
         st.set_input("next");
         super::queue_streaming_input(&mut st);
         assert_eq!(st.queued_prompts.iter().collect::<Vec<_>>(), ["next"]);
+    }
+
+    #[test]
+    fn observe_expands_live_hook_turns_but_not_history() {
+        use crate::inbox::HeadlessStreamEvent as Hs;
+        use super::state::Block;
+        let hook = "⚡ [hook · ci:build.failed]\nFix it.";
+        let history = [crate::session::Message::user_text(hook).into()];
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 0, true, &history);
+        super::apply_headless_event(&mut st, Hs::Prompt { text: hook.into() });
+        super::apply_headless_event(&mut st, Hs::Prompt { text: "plain".into() });
+        let expanded: Vec<_> = st
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::User { hook_expanded, .. } => *hook_expanded,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(expanded, [Some(false), Some(true), None]);
     }
 
     #[test]

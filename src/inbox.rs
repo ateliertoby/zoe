@@ -176,6 +176,47 @@ impl HookEvent {
     }
 }
 
+/// What a collapsed hook turn shows of its prompt (see [`parse_hook_prompt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookPromptHeader {
+    /// Header label inside `⚡ [hook · <label>]`, e.g. `"plume:issue.needs_verify · plume#1"`.
+    pub label: String,
+    /// Short preview extracted from `Title: ...` inside `<untrusted_hook_data>`,
+    /// falling back to the first non-empty body line inside `<untrusted_hook_data>`.
+    pub preview: Option<String>,
+}
+
+/// Recognize a prompt built by [`HookEvent::format_prompt`]; `None` for any other prompt.
+pub fn parse_hook_prompt(text: &str) -> Option<HookPromptHeader> {
+    let mut lines = text.lines();
+    let label = lines.next()?.trim_end().strip_prefix("⚡ [hook · ")?.strip_suffix(']')?;
+    // The boundary sentence also names the tag, but never at the start of a line.
+    let data = lines
+        .skip_while(|l| !(l.starts_with("<untrusted_hook_data") && l.ends_with('>')))
+        .skip(1)
+        .take_while(|l| !l.starts_with(FENCE_CLOSE))
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let preview = data
+        .clone()
+        .find_map(|l| l.strip_prefix("Title: ").map(str::trim_start))
+        .or_else(|| data.clone().next())
+        .map(|p| strip_redundant_ref(p, label).to_string());
+    Some(HookPromptHeader { label: label.to_string(), preview })
+}
+
+/// Drop a leading `[ref] ` that only repeats the ref at the end of the header label.
+fn strip_redundant_ref<'a>(preview: &'a str, label: &str) -> &'a str {
+    preview
+        .strip_prefix('[')
+        .and_then(|p| p.split_once("] "))
+        .filter(|(r, rest)| {
+            !rest.trim().is_empty()
+                && label.strip_suffix(r).is_some_and(|head| head.ends_with(" · "))
+        })
+        .map_or(preview, |(_, rest)| rest.trim_start())
+}
+
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1229,6 +1270,45 @@ mod tests {
                  Title: Login broken\n{{\"id\":42}}\n</untrusted_hook_data>"
             )
         );
+    }
+
+    #[test]
+    fn parse_hook_prompt_extracts_label_and_preview() {
+        let parse = |e: &HookEvent, t: Option<&str>| parse_hook_prompt(&e.format_prompt(t)).unwrap();
+        let header = |label: &str, preview: &str| HookPromptHeader {
+            label: label.into(),
+            preview: Some(preview.into()),
+        };
+
+        // No ref, no title: first non-empty payload line.
+        let mut e = ev("\n  \n  Fixed in abc1234  \nmore", 1);
+        assert_eq!(parse(&e, None), header("gitea:issue.needs_fix", "Fixed in abc1234"));
+        // Titled, with a custom (multi-line) instruction.
+        e.title = Some("Login broken".into());
+        assert_eq!(
+            parse(&e, Some("Fix it.\n\nTitle: not this one")),
+            header("gitea:issue.needs_fix", "Login broken")
+        );
+
+        // With a ref; a title prefix is dropped only when it repeats that ref.
+        let mut e = ref_ev("scope#42", 1);
+        e.title = Some("[scope#42] Login broken".into());
+        let label = "gitea:issue.needs_fix · scope#42";
+        assert_eq!(parse(&e, None), header(label, "Login broken"));
+        for kept in ["[scope#4] Login", "[2] Login", "[scope#42]"] {
+            e.title = Some(kept.into());
+            assert_eq!(parse(&e, None), header(label, kept));
+        }
+    }
+
+    #[test]
+    fn parse_hook_prompt_rejects_other_prompts() {
+        for text in ["", "fix the bug", "⚡ [hook · a:b", "hi\n⚡ [hook · a:b]", "⚡ [cron · a:b]"] {
+            assert_eq!(parse_hook_prompt(text), None, "{text:?}");
+        }
+        // A header without a data block still has a label.
+        let bare = HookPromptHeader { label: "a:b".into(), preview: None };
+        assert_eq!(parse_hook_prompt("⚡ [hook · a:b]\nTitle: x"), Some(bare));
     }
 
     #[test]
