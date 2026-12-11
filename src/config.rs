@@ -226,6 +226,15 @@ impl Default for SnapshotsConfig {
     }
 }
 
+/// User-configured Law 2 sandbox overrides (`[sandbox]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxFileConfig {
+    /// Extra paths (files or directories; leading `~/` expanded) denied for writes
+    /// inside the Law 2 sandbox (e.g. `["~/Library/LaunchAgents", "~/.local/bin"]`).
+    pub protected_write_paths: Vec<String>,
+}
+
 /// Host-only structured hook delivery (`[hooks]`, see `crate::inbox` and `zoe hook`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -272,6 +281,7 @@ pub struct FileConfig {
     pub web: WebConfig,
     pub procs: ProcsConfig,
     pub snapshots: SnapshotsConfig,
+    pub sandbox: SandboxFileConfig,
     pub hooks: HooksConfig,
     pub models: BTreeMap<String, ModelProfile>,
 }
@@ -288,6 +298,7 @@ impl Default for FileConfig {
             web: WebConfig::default(),
             procs: ProcsConfig::default(),
             snapshots: SnapshotsConfig::default(),
+            sandbox: SandboxFileConfig::default(),
             hooks: HooksConfig::default(),
             models: BTreeMap::new(),
         }
@@ -1174,6 +1185,23 @@ mod tests {
         assert_eq!(cfg.snapshots.max_steps, 0, "0 disables compaction");
         let cfg: FileConfig = toml::from_str("[snapshots]\nmax_steps = 1000\n").unwrap();
         assert_eq!(cfg.snapshots.max_steps, 1000);
+    }
+
+    #[test]
+    fn sandbox_config_defaults_and_parses() {
+        assert!(FileConfig::default().sandbox.protected_write_paths.is_empty());
+        for toml_str in ["", "[sandbox]\n"] {
+            let cfg: FileConfig = toml::from_str(toml_str).unwrap();
+            assert!(cfg.sandbox.protected_write_paths.is_empty());
+        }
+        let cfg: FileConfig = toml::from_str(
+            "[sandbox]\nprotected_write_paths = [\"~/Library/LaunchAgents\", \"~/.local/bin\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.sandbox.protected_write_paths,
+            ["~/Library/LaunchAgents", "~/.local/bin"]
+        );
     }
 
     #[test]

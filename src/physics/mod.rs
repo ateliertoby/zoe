@@ -87,6 +87,8 @@ pub struct PhysicsRuntime {
     snapshots: SnapshotEngine,
     proxy: MitmProxy,
     sandbox_enabled: bool,
+    /// Operator-configured `[sandbox].protected_write_paths`, resolved to absolute paths.
+    extra_protected_write_paths: Vec<PathBuf>,
 }
 
 impl PhysicsRuntime {
@@ -122,11 +124,31 @@ impl PhysicsRuntime {
             snapshots,
             proxy,
             sandbox_enabled,
+            extra_protected_write_paths: Vec::new(),
         })
     }
 
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    /// Replace the operator-configured write-protected paths (`[sandbox].protected_write_paths`).
+    /// Leading `~/` is expanded and relative entries resolve against the workdir.
+    pub fn set_extra_protected_write_paths(&mut self, paths: &[String]) {
+        let mut resolved: Vec<PathBuf> = Vec::new();
+        for raw in paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+            // Re-collecting drops `.` segments and trailing slashes: Seatbelt matches literal
+            // path strings, and paths that do not exist yet are never canonicalized.
+            let path: PathBuf = self
+                .workdir
+                .join(crate::config::expand_tilde(raw))
+                .components()
+                .collect();
+            if !resolved.contains(&path) {
+                resolved.push(path);
+            }
+        }
+        self.extra_protected_write_paths = resolved;
     }
 
     pub fn snapshots(&self) -> &SnapshotEngine {
@@ -203,6 +225,11 @@ impl PhysicsRuntime {
             && (cfg!(target_os = "macos") || rdir.exists())
         {
             protected_write_paths.push(rdir);
+        }
+        for p in &self.extra_protected_write_paths {
+            if (cfg!(target_os = "macos") || p.exists()) && !protected_write_paths.contains(p) {
+                protected_write_paths.push(p.clone());
+            }
         }
         let mut protected_secret_paths = Vec::new();
         if let Some(sdir) = crate::secrets::secrets_dir() {
@@ -320,6 +347,41 @@ mod tests {
         let pids = read_pids(&pid_file);
         assert_eq!(pids.len(), 2, "command started");
         assert_all_exit(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn extra_protected_write_paths_reach_seatbelt_profile() {
+        let work = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut rt = PhysicsRuntime::start(work.path(), store.path(), false).await.unwrap();
+        let locked = rt.workdir().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let missing = "zoe-test-missing/bin";
+        let home_path = crate::config::expand_tilde(&format!("~/{missing}"));
+        let store_dir = rt.snapshots().store_dir().to_path_buf();
+
+        rt.set_extra_protected_write_paths(&[
+            format!(" ~/{missing}/ "),
+            "locked".into(),
+            "./locked/".into(),
+            locked.to_string_lossy().into_owned(),
+            String::new(),
+            "   ".into(),
+            store_dir.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            rt.extra_protected_write_paths,
+            [home_path.clone(), locked.clone(), store_dir.clone()]
+        );
+
+        let cfg = rt.sandbox_config();
+        let count = |p: &Path| cfg.protected_write_paths.iter().filter(|q| *q == p).count();
+        assert_eq!(count(&store_dir), 1, "built-in paths are not repeated");
+        let profile = sandbox::macos_seatbelt_profile(&cfg);
+        let has = |p: &Path| profile.contains(&format!("(subpath \"{}\")", p.display()));
+        assert!(has(&locked), "{profile}");
+        // Only Seatbelt can protect paths that do not exist yet.
+        assert_eq!(has(&home_path), cfg!(target_os = "macos"), "{profile}");
     }
 
     #[tokio::test]

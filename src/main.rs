@@ -504,6 +504,7 @@ async fn init_agent(
     )
     .await?;
     apply_snapshot_retention(&mut physics, file_cfg.snapshots.max_steps);
+    physics.set_extra_protected_write_paths(&file_cfg.sandbox.protected_write_paths);
 
     let mut agent = Agent::new_from_resolved(workdir.to_path_buf(), &resolved, session, physics)?;
     agent.set_context_limits(
@@ -1201,6 +1202,7 @@ async fn main() -> Result<()> {
             )
             .await?;
             apply_snapshot_retention(&mut rt, file_cfg.snapshots.max_steps);
+            rt.set_extra_protected_write_paths(&file_cfg.sandbox.protected_write_paths);
             clean_up_on_fatal_signals(true);
             let out = rt.run_command(&cmd).await?;
             if !out.stdout.is_empty() {
