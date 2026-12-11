@@ -812,25 +812,30 @@ fn compute_held_prompt(
     if *hook_expanded == Some(false) {
         return None;
     }
+    let is_hook = hook_expanded.is_some();
     let include_turn_rule = viewport_height >= 12;
     let turn_rule_row = starts[user_idx] + gaps[user_idx];
     let trigger_row = if include_turn_rule {
         turn_rule_row
     } else {
-        // First prompt row, below an expanded hook's toggle row.
-        turn_rule_row + 1 + usize::from(hook_expanded.is_some())
+        // First visible row below the turn rule (`▾ ⚡ ...` for expanded hooks, `❯ ...` otherwise).
+        turn_rule_row + 1
     };
     if scroll_top <= trigger_row {
         return None;
     }
 
+    let max_prompt_rows = if is_hook { 1 } else { 2 };
     let mut wrapped = user_prompt_rows(text, out_width);
-    if wrapped.len() > 2 {
-        wrapped.truncate(2);
-        let (second, _) = &mut wrapped[1];
-        *second = truncate_with_ellipsis(second, out_width);
+    if wrapped.len() > max_prompt_rows {
+        wrapped.truncate(max_prompt_rows);
+        if let Some((last, _)) = wrapped.last_mut() {
+            *last = truncate_with_ellipsis(last, out_width);
+        }
     }
-    let mut rows: Vec<CachedLine> = Vec::with_capacity(wrapped.len() + usize::from(include_turn_rule));
+    let mut rows: Vec<CachedLine> = Vec::with_capacity(
+        wrapped.len() + usize::from(include_turn_rule) + usize::from(is_hook),
+    );
     let mut badge = None;
     if include_turn_rule {
         let user_turn = turn_offset
@@ -843,6 +848,12 @@ fn compute_held_prompt(
             turn_rule_line(user_turn, *sent_at, *node_id, *branch, selected, width);
         badge = b;
         rows.push(rule);
+    }
+    if is_hook {
+        let header_selected = state.rewind_block().is_none()
+            && state.focus == FocusMode::Browse
+            && state.selected_block == Some(user_idx);
+        rows.push(hook_header_line(text, true, header_selected, out_width));
     }
     for (i, (t, j)) in wrapped.into_iter().enumerate() {
         rows.push(user_prompt_line(i == 0, t, j));
@@ -1017,7 +1028,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, state: &mut AppSt
     if let Some(h) = &held {
         state.visible_badges.extend(h.badge.map(|b| (area.y as usize, b)));
         for cl in &h.rows {
-            rows.push((cl.line.clone(), None, cl.meta.clone()));
+            rows.push((cl.line.clone(), cl.clickable.then_some(h.user_idx), cl.meta.clone()));
         }
         // Rows of this turn hidden between the end of the prompt (incl. stub) and the body.
         let user_lines = state.render_cache.entries[h.user_idx]
@@ -1258,5 +1269,15 @@ mod tests {
         st.toggle_block_at(0);
         draw_once(&mut st, 80, 24);
         assert!(st.visible_seam.is_some_and(|(_, idx)| idx == 0));
+        // The sticky held prompt keeps the clickable `▾ ⚡ ...` toggle row so the operator can
+        // collapse the hook turn without scrolling back to the top.
+        let toggle_y =
+            st.visible_row_texts.iter().position(|r| r.contains(" turn 1")).unwrap() + 1;
+        assert_eq!(st.visible_row_texts[toggle_y].trim_end(), "▾ ⚡ ci:build.failed · r#1");
+        assert_eq!(st.visible_row_blocks[toggle_y], Some(0));
+        assert!(st.toggle_block_at(st.visible_row_blocks[toggle_y].unwrap()));
+        draw_once(&mut st, 80, 24);
+        assert!(!st.blocks[0].is_expanded());
+        assert!(st.visible_seam.is_none());
     }
 }
