@@ -2,6 +2,38 @@
 
 All notable changes to `zoe` are documented in this file.
 
+## [0.8.0] - 2026-12-11
+
+### Added
+- **Host-only structured hooks, Maildir inbox, & TUI Observe Mode (`src/inbox.rs`)**:
+  - Replaces free-form messaging with the explicit `zoe hook` protocol (`<source>:<kind>` wrapped in `<untrusted_hook_data>`) backed by an event-driven Maildir inbox (`/inbox`, zero idle polling).
+  - Adds `zoe hook --run` headless worker mode and TUI Observe Mode (`zoe -r` attaches read-only to a live headless hook run).
+  - Hook turns collapse by default into a clickable 2-line preview (`▸ ⚡ <source>:<kind> · <ref>`) and keep the clickable toggle row pinned in the sticky held prompt when expanded.
+  - Self-contained integration setup guide available via `zoe hook --help`.
+- **Session-scoped self-monitoring timer (`zoe wake` / `/wake`)**:
+  - Agents can schedule a single delayed wake-up (`zoe wake --in <duration> <prompt>`, `15s`–`24h`) via the authenticated local bridge (`/__zoe/wake`) without blocking the turn or spawning a persistent cron daemon.
+  - Enforces hard guardrails (1 pending wake per session, max 3 consecutive autonomous wakes before requiring human input, cleared automatically on `/clear` or exit), zero idle timers when unset, and a static `⏰ HH:MM` footer badge.
+- **2D Unicode `MathBox` display math layout (`src/tui/math.rs`)**:
+  - Upgrades display math (`$$ ... $$`) from 1D line breaks to zero-dependency 2D Unicode layout supporting matrices (`pmatrix`/`bmatrix`/`Bmatrix`/`vmatrix`/`Vmatrix`/`array`), `cases`, stacked `\frac`, `\sum`/`\prod`/`\int`/`\lim` limits, tall `\left ... \right` delimiters, and `align` — gracefully falling back to 1D wrapping on narrow terminals while keeping `[copy]` raw LaTeX.
+- **Opt-in `auto_reload` & verified binary stamping**:
+  - Adds `auto_reload = "off" | "on_prompt" | "verified"` in `config.toml`: automatically prefights (`--version`) and reloads into a rebuilt binary on the next idle human prompt (carrying the prompt via `--continue-prompt`), deferring if background `! <cmd>` jobs or a pending `zoe wake` are active.
+  - Full `zoe verify` runs stamp `~/.config/zoe/verified-binary.stamp` (write-protected by Law 2 and `Edit`) for `auto_reload = "verified"`.
+- **User-configured `[sandbox].protected_write_paths`**:
+  - Allows operators to lock additional host directories (e.g. `~/Library/LaunchAgents`, `~/.local/bin`, with `~/` expansion) into Law 2 write protection while preserving `(allow default)`.
+- **Prompt queueing & `↑`/`↓` prompt history**:
+  - Queue follow-up prompts while a turn is still streaming; navigate past prompts (including rewound branches) directly from the input bar with `↑`/`↓`.
+- **Tabbed live mini-terminal `/ps`**:
+  - Upgrades `/ps` into a tabbed live viewer with macOS scroll keys (`Fn+↑/↓`, `Option+↑/↓`) for inspecting background commands and delegated runs.
+- **Crash-safe CoW snapshot compaction & retention (`src/physics/snapshot.rs`)**:
+  - Compacts and prunes aged snapshot history atomically without risking timeline corruption.
+- **Idle subprocess hibernation & zero-timer idle TUI**:
+  - Hibernates idle agent subprocesses with a focus-scaled header badge, bounds MITM proxy cert caching, adapts process polling, and eliminates idle redraw timers, forks, and stale render-cache retention.
+
+### Fixed
+- **ACP `agy` account switch detection**: Detects active account switches and clears stale remote ACP sessions cleanly.
+- **Inline rewind parking**: Parks inline rewind selection at the current prompt until the first `↑`/`↓` keypress.
+- **Clickable & copyable `more-lines` badge**: Expanded truncated outputs can be toggled by click without `PgDn` and copied cleanly.
+
 ## [0.7.0] - 2026-12-09
 
 ### Added
