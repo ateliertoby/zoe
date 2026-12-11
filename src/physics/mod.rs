@@ -175,6 +175,11 @@ impl PhysicsRuntime {
         self.proxy.set_workspace_handler(tx);
     }
 
+    /// Attach the interactive session that services `zoe wake` bridge calls.
+    pub fn set_wake_handler(&self, tx: tokio::sync::mpsc::Sender<proxy::WakeBridgeCall>) {
+        self.proxy.set_wake_handler(tx);
+    }
+
     /// Allow `host` for the remainder of this process without modifying `config.toml`.
     pub fn allow_host_session(&self, host: &str) -> bool {
         self.proxy.allow_session(host)

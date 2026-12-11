@@ -10,6 +10,7 @@ use super::markdown;
 use super::state::{AppState, Overlay, RowCopyMeta, WrapJoin, compute_input_layout};
 use chrome::{build_header_rows, build_rewind_bar, build_status_rows, draw_bar, draw_input};
 use conversation::draw_conversation;
+pub(super) use conversation::format_local_hhmm;
 use overlays::{
     draw_model_picker_overlay, draw_procs_overlay, draw_rewind_overlay, draw_rewind_pane,
     draw_shell_overlay, draw_slash_menu,
@@ -323,6 +324,31 @@ mod tests {
         st.input = "typing".into();
         assert!(text(&st, 120).contains("✉ 2 queued"), "{}", text(&st, 120));
         assert!(text(&st, 8).contains("✉ 2") && !text(&st, 8).contains("queued"));
+    }
+
+    #[test]
+    fn footer_shows_wake_badge() {
+        use crate::physics::proxy::WakeBridgeRequest;
+        let mut st = AppState::new("test-model".into(), "s1".into(), "/tmp".into(), 0, true, &[]);
+        let text = |st: &AppState, w: usize| {
+            build_status_rows(st, w, 1)
+                .0
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!text(&st, 120).contains('⏰'));
+        let req = WakeBridgeRequest::Set { delay_secs: 300, prompt: "check CI".into() };
+        st.handle_wake_request(req).unwrap();
+        let hhmm = format_local_hhmm(st.pending_wake.as_ref().unwrap().fire_at_unix).unwrap();
+        st.inbox_pending = 2;
+        let t = text(&st, 120);
+        assert!(t.contains(&format!("⏰ {hhmm}")) && t.contains("✉ 2 queued"), "{t}");
+        st.inbox_pending = 0;
+        st.pending_wake.as_mut().unwrap().due = true;
+        let t = text(&st, 120);
+        assert!(t.contains("⏰ wake queued") && !t.contains(&hhmm), "{t}");
+        assert!(text(&st, 8).contains('⏰') && !text(&st, 8).contains("queued"));
     }
 
     #[test]

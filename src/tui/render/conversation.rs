@@ -365,7 +365,7 @@ fn indent_lines(lines: &mut [CachedLine], cols: usize) {
 }
 
 /// Local `HH:MM` for a unix timestamp (via `localtime_r`, no extra crates).
-fn format_local_hhmm(ts: u64) -> Option<String> {
+pub(in crate::tui) fn format_local_hhmm(ts: u64) -> Option<String> {
     let t = libc::time_t::try_from(ts).ok()?;
     // SAFETY: `tm` is a plain C struct; `localtime_r` fills it and is thread-safe.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

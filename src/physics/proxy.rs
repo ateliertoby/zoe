@@ -359,10 +359,47 @@ pub struct WorkspaceBridgeCall {
     pub reply: oneshot::Sender<Result<WorkspaceBridgeResponse, String>>,
 }
 
+/// Origin-form localhost bridge path letting a sandboxed agent arm or cancel the single delayed
+/// wake-up of its own interactive zoe session.
+pub const WAKE_BRIDGE_PATH: &str = "/__zoe/wake";
+/// How long `/__zoe/wake` waits for the interactive session to accept or refuse a wake.
+const WAKE_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Error for `/__zoe/wake` when no interactive TUI can service it (e.g. headless mode).
+const WAKE_NO_SESSION: &str = "zoe wake requires an active interactive zoe TUI session";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WakeBridgeRequest {
+    Set { delay_secs: u64, prompt: String },
+    Cancel,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WakeBridgeResponse {
+    pub ok: bool,
+    pub message: String,
+    pub fires_at_unix: Option<u64>,
+    pub consecutive_auto_wakes: u32,
+    pub max_auto_wakes: u32,
+}
+
+/// JSON body of every refused (but authenticated) `/__zoe/wake` request.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WakeBridgeError {
+    pub error: String,
+}
+
+/// A wake request forwarded to the interactive session; `reply` carries the verdict.
+pub struct WakeBridgeCall {
+    pub req: WakeBridgeRequest,
+    pub reply: oneshot::Sender<Result<WakeBridgeResponse, String>>,
+}
+
 /// How long `/__zoe/*` waits to read a JSON request body.
 const BRIDGE_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 type WorkspaceHandler = Arc<Mutex<Option<mpsc::Sender<WorkspaceBridgeCall>>>>;
+type WakeHandler = Arc<Mutex<Option<mpsc::Sender<WakeBridgeCall>>>>;
 
 #[derive(serde::Deserialize)]
 struct ReviewBridgeRequest {
@@ -405,6 +442,7 @@ struct ProxyState {
     policy: Arc<GuardPolicy>,
     bridge_token: String,
     workspace_handler: WorkspaceHandler,
+    wake_handler: WakeHandler,
 }
 
 /// Running handle for Law 3 (Local MITM HTTP/HTTPS Irreversible Guard).
@@ -414,6 +452,7 @@ pub struct MitmProxy {
     policy: Arc<GuardPolicy>,
     bridge_token: String,
     workspace_handler: WorkspaceHandler,
+    wake_handler: WakeHandler,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -467,12 +506,14 @@ impl MitmProxy {
         let policy = Arc::new(policy);
         let bridge_token = generate_bridge_token();
         let workspace_handler: WorkspaceHandler = Arc::new(Mutex::new(None));
+        let wake_handler: WakeHandler = Arc::new(Mutex::new(None));
         let state = Arc::new(ProxyState {
             ca,
             upstream_tls: Arc::new(upstream_tls),
             policy: Arc::clone(&policy),
             bridge_token: bridge_token.clone(),
             workspace_handler: Arc::clone(&workspace_handler),
+            wake_handler: Arc::clone(&wake_handler),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -510,6 +551,7 @@ impl MitmProxy {
             policy,
             bridge_token,
             workspace_handler,
+            wake_handler,
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -520,6 +562,11 @@ impl MitmProxy {
             .workspace_handler
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// Attach the interactive session that services `POST /__zoe/wake` requests.
+    pub fn set_wake_handler(&self, tx: mpsc::Sender<WakeBridgeCall>) {
+        *self.wake_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     pub fn port(&self) -> u16 {
@@ -640,6 +687,9 @@ async fn handle_proxy_request(
     if req.uri().authority().is_none() && req.uri().path() == WORKSPACE_BRIDGE_PATH {
         return Ok(handle_workspace_bridge(state, req).await);
     }
+    if req.uri().authority().is_none() && req.uri().path() == WAKE_BRIDGE_PATH {
+        return Ok(handle_wake_bridge(state, req).await);
+    }
 
     // Plain HTTP proxy request: http://host[:port]/path
     let uri = req.uri().clone();
@@ -712,10 +762,10 @@ async fn read_bridge_body(
     }
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> Response<Full<Bytes>> {
+fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
     let json = serde_json::to_vec(value).unwrap_or_default();
     Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(json)))
         .unwrap()
@@ -766,7 +816,7 @@ async fn handle_workspace_bridge(
         }
     }
     match tokio::time::timeout(WORKSPACE_BRIDGE_TIMEOUT, reply_rx).await {
-        Ok(Ok(Ok(resp))) => json_response(&resp),
+        Ok(Ok(Ok(resp))) => json_response(StatusCode::OK, &resp),
         Ok(Ok(Err(msg))) => text_response(
             StatusCode::BAD_REQUEST,
             format!("[zoe-workspace] {}\n", msg.trim_end()),
@@ -778,6 +828,51 @@ async fn handle_workspace_bridge(
         Err(_) => text_response(
             StatusCode::GATEWAY_TIMEOUT,
             "[zoe-workspace] timed out waiting for the interactive zoe session\n",
+        ),
+    }
+}
+
+async fn handle_wake_bridge(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let refuse = |status: StatusCode, error: String| json_response(status, &WakeBridgeError { error });
+    let body_bytes = match read_bridge_body(&state, req, "zoe-wake").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let parsed: WakeBridgeRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(r) => r,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+    };
+    let handler = state
+        .wake_handler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(handler) = handler else {
+        return refuse(StatusCode::CONFLICT, WAKE_NO_SESSION.into());
+    };
+    let (reply, reply_rx) = oneshot::channel();
+    match handler.try_send(WakeBridgeCall { req: parsed, reply }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            return refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many wake requests are already queued".into(),
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return refuse(StatusCode::CONFLICT, WAKE_NO_SESSION.into());
+        }
+    }
+    match tokio::time::timeout(WAKE_BRIDGE_TIMEOUT, reply_rx).await {
+        Ok(Ok(Ok(resp))) => json_response(StatusCode::OK, &resp),
+        Ok(Ok(Err(msg))) => refuse(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(_)) => refuse(StatusCode::CONFLICT, WAKE_NO_SESSION.into()),
+        Err(_) => refuse(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timed out waiting for the interactive zoe session".into(),
         ),
     }
 }
@@ -815,7 +910,7 @@ async fn handle_review_bridge(
     .await
     {
         Ok((reviewer, review)) => {
-            json_response(&ReviewBridgeResponse { reviewer, review })
+            json_response(StatusCode::OK, &ReviewBridgeResponse { reviewer, review })
         }
         Err(e) => text_response(StatusCode::BAD_GATEWAY, format!("[zoe-review] {e}\n")),
     }
@@ -1351,6 +1446,71 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert_eq!(r.text().await.unwrap(), "[zoe-workspace] nope\n");
+    }
+
+    #[tokio::test]
+    async fn wake_bridge_enforces_token_and_forwards_to_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = MitmProxy::start(dir.path().join("ca.pem"), &[], None).await.unwrap();
+        let url = format!("http://127.0.0.1:{}{WAKE_BRIDGE_PATH}", proxy.port());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let set = r#"{"action":"set","delay_secs":300,"prompt":"check CI"}"#;
+        let post = |token: Option<&str>, body: &'static str| {
+            let mut r = client.post(&url).body(body);
+            if let Some(t) = token {
+                r = r.header(BRIDGE_TOKEN_HEADER, t);
+            }
+            r.send()
+        };
+        let token = Some(proxy.bridge_token());
+
+        // Wrong method, missing token, wrong token.
+        let r = client.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(post(None, set).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(post(Some("wrong"), set).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Valid token, no interactive session attached.
+        let r = post(token, set).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(r.json::<WakeBridgeError>().await.unwrap().error, WAKE_NO_SESSION);
+
+        // Attached handler: accept a set, refuse a cancel.
+        let (tx, mut rx) = mpsc::channel::<WakeBridgeCall>(4);
+        proxy.set_wake_handler(tx);
+        let session = tokio::spawn(async move {
+            for _ in 0..2 {
+                let call = rx.recv().await.unwrap();
+                let res = match call.req {
+                    WakeBridgeRequest::Set { delay_secs, prompt } => Ok(WakeBridgeResponse {
+                        ok: true,
+                        message: prompt,
+                        fires_at_unix: Some(1000 + delay_secs),
+                        consecutive_auto_wakes: 1,
+                        max_auto_wakes: 3,
+                    }),
+                    WakeBridgeRequest::Cancel => Err("nope".to_string()),
+                };
+                let _ = call.reply.send(res);
+            }
+        });
+        let r = post(token, r#"{"action":"snooze"}"#).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "unknown action never reaches the session");
+
+        let r = post(token, set).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let resp: WakeBridgeResponse = r.json().await.unwrap();
+        assert!(resp.ok);
+        assert_eq!((resp.message.as_str(), resp.fires_at_unix), ("check CI", Some(1300)));
+        assert_eq!((resp.consecutive_auto_wakes, resp.max_auto_wakes), (1, 3));
+
+        let r = post(token, r#"{"action":"cancel"}"#).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.json::<WakeBridgeError>().await.unwrap().error, "nope");
+
+        // The session went away.
+        session.await.unwrap();
+        assert_eq!(post(token, set).await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[test]

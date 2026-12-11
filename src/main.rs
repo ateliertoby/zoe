@@ -241,6 +241,35 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceSubcommand,
     },
+    /// Schedule one delayed wake-up of this interactive zoe session (only works inside zoe)
+    #[command(after_long_help = "\
+DURATION:
+  30s, 5m, 1h30m, 2m15s, or plain integer seconds (90). Allowed range: 15s..=24h.
+
+BEHAVIOR & GUARDRAILS:
+  The command returns at once: end your turn instead of sleeping or polling. When the timer fires
+  and the TUI is idle (empty prompt bar, no modal open), PROMPT starts a new turn in this session.
+  - One pending wake per session; arming another replaces it.
+  - At most 3 consecutive auto-wakes without human input.
+  - Cleared on /clear, and lost when zoe exits or reloads (/reload, workspace moves).
+  The operator can inspect or cancel it with /wake and /wake clear.
+
+  For external or headless scheduling (cron, alarms, CI callbacks) use `zoe hook --run` from the
+  host instead.
+
+EXAMPLES:
+  zoe wake --in 5m \"Check whether CI run 1234 finished; summarize any failures\"
+  zoe wake --cancel")]
+    Wake {
+        /// Delay before waking, e.g. `30s`, `5m`, `1h30m`, or integer seconds
+        #[arg(long = "in", value_name = "DURATION", required_unless_present = "cancel")]
+        delay: Option<String>,
+        /// Cancel the pending wake
+        #[arg(long, conflicts_with_all = ["delay", "prompt"])]
+        cancel: bool,
+        /// What to check on waking, max 4096 bytes (read from stdin when omitted and piped)
+        prompt: Vec<String>,
+    },
     /// Deliver a structured hook event to a workspace's inbox (host-only; refused inside sandbox)
     #[command(after_help = "\
 DELIVERY & SAFETY:
@@ -1266,6 +1295,9 @@ async fn main() -> Result<()> {
         Commands::Workspace { action } => {
             run_workspace_cli(action).await?;
         }
+        Commands::Wake { delay, cancel: _, prompt } => {
+            run_wake_cli(delay.as_deref(), prompt).await?;
+        }
         Commands::Hook {
             workspace,
             source,
@@ -1296,49 +1328,148 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// `(port, token)` of the enclosing zoe's authenticated local bridge, if running inside one.
+fn bridge_env() -> Option<(u16, String)> {
+    let port: u16 = std::env::var("ZOE_PROXY_PORT").ok()?.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let token = std::env::var("ZOE_BRIDGE_TOKEN").ok().filter(|v| !v.is_empty())?;
+    Some((port, token))
+}
+
+/// POST `body` as JSON to a `/__zoe/*` bridge path; returns whether it succeeded and the body.
+async fn post_bridge(
+    (port, token): (u16, String),
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<(bool, String)> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let resp = client
+        .post(&url)
+        .header(zoe::physics::proxy::BRIDGE_TOKEN_HEADER, token)
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let ok = resp.status().is_success();
+    Ok((ok, resp.text().await.unwrap_or_default()))
+}
+
+/// Parse a wake delay into seconds: integer seconds (`90`) or `h`/`m`/`s` parts, largest unit
+/// first (`1h30m`, `2m15s`). Zero, overflow, and anything else are errors.
+fn parse_wake_duration(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let invalid = || {
+        anyhow::anyhow!("invalid duration `{s}` (use e.g. 30s, 5m, 1h30m, or integer seconds)")
+    };
+    let number = |digits: &str| {
+        // `u64::from_str` would also accept a leading `+`.
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        digits.parse::<u64>().map_err(|_| anyhow::anyhow!("duration `{s}` is too large"))
+    };
+    let mut total = 0u64;
+    let mut rest = s;
+    for (unit, secs) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((digits, tail)) = rest.split_once(unit) {
+            total = number(digits)?
+                .checked_mul(secs)
+                .and_then(|v| total.checked_add(v))
+                .with_context(|| format!("duration `{s}` is too large"))?;
+            rest = tail;
+        }
+    }
+    if rest.len() == s.len() {
+        total = number(s)?;
+    } else if !rest.is_empty() {
+        return Err(invalid());
+    }
+    if total == 0 {
+        bail!("duration must be greater than zero");
+    }
+    Ok(total)
+}
+
+/// `zoe wake`: arm (`delay` set) or cancel the enclosing interactive session's delayed wake-up
+/// through the authenticated local bridge. The session itself enforces every limit.
+async fn run_wake_cli(delay: Option<&str>, prompt: Vec<String>) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    use zoe::physics::proxy::{
+        WAKE_BRIDGE_PATH, WakeBridgeError, WakeBridgeRequest, WakeBridgeResponse,
+    };
+    use zoe::tui::state::MAX_WAKE_PROMPT_BYTES;
+
+    let Some(env) = bridge_env() else {
+        bail!(
+            "zoe wake only works inside an active interactive zoe session (ZOE_PROXY_PORT / \
+             ZOE_BRIDGE_TOKEN unset); use `zoe hook --run` for external or headless scheduling"
+        );
+    };
+    let req = match delay {
+        None => WakeBridgeRequest::Cancel,
+        Some(delay) => {
+            let delay_secs = parse_wake_duration(delay)?;
+            let mut prompt = prompt.join(" ");
+            if prompt.trim().is_empty() && !io::stdin().is_terminal() {
+                let mut buf = Vec::new();
+                io::stdin().take(MAX_WAKE_PROMPT_BYTES as u64 + 1).read_to_end(&mut buf)?;
+                if buf.len() > MAX_WAKE_PROMPT_BYTES {
+                    bail!("refused: stdin prompt exceeds {MAX_WAKE_PROMPT_BYTES} bytes");
+                }
+                prompt = String::from_utf8(buf).context("stdin prompt is not valid UTF-8")?;
+            }
+            if prompt.trim().is_empty() {
+                bail!("missing prompt: say what to check on waking");
+            }
+            WakeBridgeRequest::Set { delay_secs, prompt }
+        }
+    };
+    let (ok, text) = post_bridge(env, WAKE_BRIDGE_PATH, &req).await?;
+    if !ok {
+        let error = serde_json::from_str::<WakeBridgeError>(&text).map(|e| e.error).unwrap_or(text);
+        bail!("[zoe-wake] {}", error.trim_end());
+    }
+    let resp: WakeBridgeResponse =
+        serde_json::from_str(&text).context("unexpected reply from the zoe wake bridge")?;
+    println!(
+        "[zoe-wake] {} ({}/{} consecutive auto-wakes used)",
+        resp.message, resp.consecutive_auto_wakes, resp.max_auto_wakes
+    );
+    Ok(())
+}
+
 /// `zoe workspace rename|switch`: ask the attached interactive zoe (via the authenticated local
 /// bridge) to move the workspace; it reloads itself in the new directory once this turn ends.
 async fn run_workspace_cli(action: WorkspaceSubcommand) -> Result<()> {
-    use zoe::physics::proxy::{BRIDGE_TOKEN_HEADER, WORKSPACE_BRIDGE_PATH, WorkspaceBridgeRequest};
+    use zoe::physics::proxy::{WORKSPACE_BRIDGE_PATH, WorkspaceBridgeRequest};
     use zoe::workspace::WorkspaceAction;
 
     let (action, target) = match action {
         WorkspaceSubcommand::Rename { target } => (WorkspaceAction::Rename, target),
         WorkspaceSubcommand::Switch { target } => (WorkspaceAction::Switch, target),
     };
-    let (port, token) = match (
-        std::env::var("ZOE_PROXY_PORT").ok().filter(|v| !v.is_empty()),
-        std::env::var("ZOE_BRIDGE_TOKEN").ok().filter(|v| !v.is_empty()),
-    ) {
-        (Some(p), Some(t)) => (p, t),
-        _ => {
-            let verb = match action {
-                WorkspaceAction::Rename => "/mv",
-                WorkspaceAction::Switch => "/cd",
-            };
-            eprintln!(
-                "[zoe-workspace] not running inside an interactive zoe session (ZOE_PROXY_PORT / \
-                 ZOE_BRIDGE_TOKEN unset). Use `{verb} <target>` inside zoe, or `mv` / `cd` in your \
-                 terminal."
-            );
-            std::process::exit(2);
-        }
+    let Some(env) = bridge_env() else {
+        let verb = match action {
+            WorkspaceAction::Rename => "/mv",
+            WorkspaceAction::Switch => "/cd",
+        };
+        eprintln!(
+            "[zoe-workspace] not running inside an interactive zoe session (ZOE_PROXY_PORT / \
+             ZOE_BRIDGE_TOKEN unset). Use `{verb} <target>` inside zoe, or `mv` / `cd` in your \
+             terminal."
+        );
+        std::process::exit(2);
     };
-    let url = format!("http://127.0.0.1:{port}{WORKSPACE_BRIDGE_PATH}");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let resp = client
-        .post(&url)
-        .header(BRIDGE_TOKEN_HEADER, token)
-        .json(&WorkspaceBridgeRequest { action, target })
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
+    let body = WorkspaceBridgeRequest { action, target };
+    let (ok, text) = post_bridge(env, WORKSPACE_BRIDGE_PATH, &body).await?;
+    if !ok {
         eprintln!("{}", text.trim_end());
         std::process::exit(1);
     }
@@ -2168,6 +2299,7 @@ async fn verify_inner(work: &Path, store: &Path, secrets_tmp: &Path) -> Result<(
 mod tests {
     use super::{
         AgentFlags, Cli, CliProvider, Commands, ScratchReason, build_reload_args, compact_tokens,
+        parse_wake_duration,
         resolve_chat_paths, resolve_delegate_model, sessions_dir, should_auto_scratch,
     };
     use clap::Parser;
@@ -2403,6 +2535,46 @@ model = "gpt-6.2-sol"
         let cli = Cli::try_parse_from(["zoe", "-n", "chat"]).unwrap();
         let Some(Commands::Chat(sub)) = cli.command else { panic!("expected chat") };
         assert!(sub.merge_over(cli.flags).new);
+    }
+
+    #[test]
+    fn parse_wake_duration_accepts_seconds_and_compound_units() {
+        for (s, secs) in [
+            ("90", 90),
+            ("30s", 30),
+            ("5m", 300),
+            ("1h30m", 5400),
+            ("2m15s", 135),
+            ("1h5s", 3605),
+            ("1h2m3s", 3723),
+            (" 24h ", 86_400),
+            ("90m", 5400),
+        ] {
+            assert_eq!(parse_wake_duration(s).unwrap(), secs, "{s:?}");
+        }
+        for s in [
+            "", " ", "0", "0s", "0h0m", "-5", "+5", "+5m", "1.5h", "5 m", "m", "h5m", "1h30",
+            "30m1h", "5m5m", "5d", "5M", "abc", "５m",
+        ] {
+            assert!(parse_wake_duration(s).is_err(), "{s:?}");
+        }
+        for s in ["18446744073709551616", "18446744073709551615h", "5124095576030431h18446744073709551615s"] {
+            assert!(parse_wake_duration(s).unwrap_err().to_string().contains("too large"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn cli_parses_wake_set_and_cancel() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["zoe", "wake"].iter().chain(args));
+        let cli = parse(&["--in", "5m", "check", "CI"]).unwrap_or_else(|e| panic!("{e}"));
+        let Some(Commands::Wake { delay, cancel, prompt }) = cli.command else { panic!("expected wake") };
+        assert_eq!((delay.as_deref(), cancel), (Some("5m"), false));
+        assert_eq!(prompt, ["check", "CI"]);
+        let cli = parse(&["--cancel"]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(cli.command, Some(Commands::Wake { delay: None, cancel: true, .. })));
+        for bad in [&[][..], &["check"], &["--cancel", "--in", "5m"], &["--cancel", "x"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

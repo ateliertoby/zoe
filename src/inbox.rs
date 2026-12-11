@@ -87,6 +87,18 @@ pub fn header_field(raw: &str) -> String {
     }
 }
 
+/// First non-blank line of `text` on one printable line, truncated to 80 chars.
+pub fn preview_line(text: &str) -> String {
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let flat: String = first.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 80 {
+        flat.chars().take(79).chain(['…']).collect()
+    } else {
+        flat
+    }
+}
+
 /// Neutralize every case-insensitive `</untrusted_hook_data` so untrusted text can never close
 /// the fence early (`</…` becomes `<\/…`, original casing kept).
 fn escape_fence(raw: &str) -> String {

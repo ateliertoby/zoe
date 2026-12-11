@@ -1,6 +1,6 @@
 //! Top/bottom chrome: header and status bars, the prompt box and the inline rewind bar.
 
-use super::{INDENT, LEFT, margin_span, spinner_frame, truncate_with_ellipsis};
+use super::{INDENT, LEFT, format_local_hhmm, margin_span, spinner_frame, truncate_with_ellipsis};
 use crate::tui::rewind::RewindIntent;
 use crate::tui::state::{AppState, FocusMode, InputLayout, KeepwarmState, Overlay, RowCopyMeta, WrapJoin};
 use ratatui::Frame;
@@ -246,6 +246,20 @@ pub(super) fn build_status_rows(
         if !push_right(&mut right_items, &mut right_w, label, style, false, right_budget) {
             let short = format!("✉ {}", state.inbox_pending);
             let _ = push_right(&mut right_items, &mut right_w, short, style, false, right_budget);
+        }
+    }
+
+    // Pending `zoe wake`: a fixed wall-clock time, so it never needs a redraw timer.
+    if let Some(w) = &state.pending_wake {
+        let style = Style::default().fg(Color::Cyan);
+        let (label, style) = if w.due {
+            ("⏰ wake queued".to_string(), style)
+        } else {
+            let at = format_local_hhmm(w.fire_at_unix).unwrap_or_else(|| "wake".into());
+            (format!("⏰ {at}"), style.add_modifier(Modifier::DIM))
+        };
+        if !push_right(&mut right_items, &mut right_w, label, style, false, right_budget) {
+            let _ = push_right(&mut right_items, &mut right_w, "⏰".into(), style, false, right_budget);
         }
     }
 

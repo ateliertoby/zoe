@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::provider::{Usage, build_provider};
 use crate::session::{BoundaryKind, TimelineEntry};
-use crate::physics::proxy::{WorkspaceBridgeCall, WorkspaceBridgeResponse};
+use crate::physics::proxy::{WakeBridgeCall, WorkspaceBridgeCall, WorkspaceBridgeResponse};
 use crate::physics::snapshot::{FileDiff, RewindReport, Snapshot};
 use crate::workspace::{self, WorkspaceAction};
 use anyhow::Result;
@@ -1676,6 +1676,9 @@ pub async fn run_tui(
     // Sandboxed `zoe workspace rename|switch` calls arrive here via the proxy's local bridge.
     let (ws_bridge_tx, mut ws_bridge_rx) = mpsc::channel::<WorkspaceBridgeCall>(4);
     agent.physics().set_workspace_handler(ws_bridge_tx);
+    // Sandboxed `zoe wake` calls arrive the same way.
+    let (wake_tx, mut wake_rx) = mpsc::channel::<WakeBridgeCall>(4);
+    agent.physics().set_wake_handler(wake_tx);
     let live_workdir = agent.workdir().to_path_buf();
 
     // Dedicated background worker owns `Agent` so the TUI stays 100% responsive during turns.
@@ -2404,12 +2407,16 @@ pub async fn run_tui(
         if drain_queued && pending_move.is_none() && state.is_ready_for_queued_prompt() {
             drain_queued = false;
             if let Some(next) = state.queued_prompts.pop_front() {
-                state.push_user_turn(next.clone());
+                state.push_human_turn(next.clone());
                 let _ = cancel_tx.send(false);
                 state.cancelling = false;
                 let _ = cmd_tx.send(WorkerCmd::SendTurn(next));
                 dirty = true;
             }
+        }
+        // Wakes go before inbox events: they are capped, so neither can starve the other.
+        if pending_move.is_none() {
+            dirty |= dispatch_due_wake(&mut state, &cmd_tx, &cancel_tx);
         }
         // Dispatch the oldest queued event only when the operator is not using the prompt.
         if state.inbox_pending > 0 && pending_move.is_none() && state.is_ready_for_inbox() {
@@ -2560,6 +2567,22 @@ pub async fn run_tui(
                 let pending = crate::inbox::pending_count(&live_workdir);
                 if pending != state.inbox_pending {
                     state.inbox_pending = pending;
+                    dirty = true;
+                }
+            }
+            Some(call) = wake_rx.recv() => {
+                handle_wake_bridge_call(&mut state, call);
+                dirty = true;
+            }
+            // One-shot timer for the armed wake; nothing is scheduled while unarmed.
+            () = async {
+                match state.pending_wake.as_ref().filter(|w| !w.due) {
+                    Some(w) => tokio::time::sleep_until(Instant::from_std(w.fire_at)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(w) = state.pending_wake.as_mut() {
+                    w.due = true;
                     dirty = true;
                 }
             }
@@ -2779,6 +2802,40 @@ fn sync_terminal_indicators(state: &AppState, last_title: &mut String, last_osc:
     if wrote {
         let _ = io::Write::flush(&mut out);
     }
+}
+
+/// Answer a `zoe wake` bridge call, committing the state change only if delivering the reply
+/// succeeds so a timed-out caller never leaves an unacknowledged wake armed or cancelled.
+fn handle_wake_bridge_call(state: &mut AppState, call: WakeBridgeCall) {
+    if call.reply.is_closed() {
+        return;
+    }
+    match state.prepare_wake_request(call.req) {
+        Ok((next_wake, resp)) => {
+            if call.reply.send(Ok(resp)).is_ok() {
+                state.pending_wake = next_wake;
+            }
+        }
+        Err(err) => {
+            let _ = call.reply.send(Err(err));
+        }
+    }
+}
+
+/// Start the due self-wake's turn if the TUI is ready for it; returns whether it did.
+fn dispatch_due_wake(
+    state: &mut AppState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> bool {
+    let Some(prompt) = state.take_ready_wake() else {
+        return false;
+    };
+    state.push_user_turn(prompt.clone());
+    let _ = cancel_tx.send(false);
+    state.cancelling = false;
+    let _ = cmd_tx.send(WorkerCmd::SendTurn(prompt));
+    true
 }
 
 /// Validate an agent's `zoe workspace rename|switch` request at once and answer the bridge.
@@ -3261,6 +3318,7 @@ fn handle_worker_event(
                     } else {
                         "context cleared"
                     };
+                    state.reset_wake();
                     state.push_clear(brief, blank);
                     state.set_status_notice(note);
                 }
@@ -4068,6 +4126,9 @@ fn handle_key(
                             Some(_) => state.push_notice("usage: /inbox [clear]", true),
                         }
                     }
+                    _ if slash_arg(trimmed, "/wake").is_some() => {
+                        run_wake_command(state, slash_arg(trimmed, "/wake").flatten());
+                    }
                     "/rewind" => {
                         request_rewind_view(state, cmd_tx, None);
                     }
@@ -4168,7 +4229,7 @@ fn handle_key(
                         let _ = cmd_tx.send(WorkerCmd::Review(name));
                     }
                     _ => {
-                        state.push_user_turn(trimmed.to_string());
+                        state.push_human_turn(trimmed.to_string());
                         let _ = cancel_tx.send(false);
                         state.cancelling = false;
                         let _ = cmd_tx.send(WorkerCmd::SendTurn(trimmed.to_string()));
@@ -4229,7 +4290,39 @@ fn handle_key(
     }
 }
 
-/// Parse `/cmd` or `/cmd <arg>`: `None` if not this command, `Some(None)` if no argument.
+/// `/wake` (show the armed self-wake) or `/wake clear|cancel` (drop it).
+fn run_wake_command(state: &mut AppState, arg: Option<&str>) {
+    let (text, is_error) = match arg {
+        None => {
+            let count = format!(
+                "{}/{} consecutive auto-wakes",
+                state.consecutive_auto_wakes,
+                state::MAX_CONSECUTIVE_AUTO_WAKES
+            );
+            let text = match &state.pending_wake {
+                Some(w) => {
+                    let when = if w.due {
+                        "queued until zoe is idle".to_string()
+                    } else {
+                        let at = render::format_local_hhmm(w.fire_at_unix);
+                        format!("armed for {}", at.as_deref().unwrap_or("later"))
+                    };
+                    let preview = crate::inbox::preview_line(&w.prompt);
+                    format!("wake {when}: {preview} ({count})")
+                }
+                None => format!("no wake timer is armed ({count})"),
+            };
+            (text, false)
+        }
+        Some("clear" | "cancel") => match state.pending_wake.take() {
+            Some(_) => ("pending wake cleared".to_string(), false),
+            None => ("no wake timer is armed".to_string(), false),
+        },
+        Some(_) => ("usage: /wake [clear|cancel]".to_string(), true),
+    };
+    state.push_notice(text, is_error);
+}
+
 /// `/inbox` (list queued events) or `/inbox clear` (drop them).
 fn run_inbox_command(state: &mut AppState, workdir: &Path, clear: bool) {
     if clear {
@@ -4261,25 +4354,14 @@ fn format_inbox_listing(pending: &[(PathBuf, crate::inbox::HookEvent)]) -> Strin
             .title
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| ev.payload.lines().find(|l| !l.trim().is_empty()))
-            .unwrap_or("");
-        let first: String = first
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let preview: String = if first.chars().count() > 80 {
-            first.chars().take(79).chain(['…']).collect()
-        } else {
-            first
-        };
+            .unwrap_or(&ev.payload);
+        let preview = crate::inbox::preview_line(first);
         out.push_str(&format!("\n  {header}: {preview}"));
     }
     out
 }
 
+/// Parse `/cmd` or `/cmd <arg>`: `None` if not this command, `Some(None)` if no argument.
 fn slash_arg<'a>(input: &'a str, cmd: &str) -> Option<Option<&'a str>> {
     let rest = input.strip_prefix(cmd)?;
     if rest.is_empty() {
@@ -4469,6 +4551,79 @@ mod tests {
         assert!(watch.has_changed(), "replaced binary should trigger");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wake_is_dispatched_shown_and_cleared() {
+        use crate::physics::proxy::{WakeBridgeCall, WakeBridgeRequest};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut st = super::AppState::new("m".into(), "s".into(), "/w".into(), 8080, true, &[]);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+        let enter = |st: &mut super::AppState, input: &str| {
+            st.set_input(input);
+            let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            super::handle_key(st, key, &cmd_tx, &cancel_tx, &mut false);
+            match st.blocks.last() {
+                Some(super::state::Block::Notice { text, is_error }) => (text.clone(), *is_error),
+                _ => Default::default(),
+            }
+        };
+        let arm = |st: &mut super::AppState| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let req = WakeBridgeRequest::Set { delay_secs: 60, prompt: "check CI".into() };
+            super::handle_wake_bridge_call(st, WakeBridgeCall { req, reply });
+            rx
+        };
+
+        // A caller that gave up never arms a wake.
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        let req = WakeBridgeRequest::Set { delay_secs: 60, prompt: "x".into() };
+        super::handle_wake_bridge_call(&mut st, WakeBridgeCall { req, reply });
+        assert!(st.pending_wake.is_none());
+        assert_eq!(enter(&mut st, "/wake").0, "no wake timer is armed (0/3 consecutive auto-wakes)");
+
+        assert!(arm(&mut st).await.unwrap().unwrap().ok);
+        let (text, _) = enter(&mut st, "/wake");
+        assert!(text.contains("armed for ") && text.contains(": check CI (0/3"), "{text}");
+        assert!(enter(&mut st, "/wake later").1, "usage error");
+        assert!(st.pending_wake.is_some());
+        for clear in ["/wake clear", "/wake cancel"] {
+            arm(&mut st).await.unwrap().unwrap();
+            assert_eq!(enter(&mut st, clear), ("pending wake cleared".into(), false));
+            assert!(st.pending_wake.is_none());
+        }
+        assert!(cmd_rx.try_recv().is_err(), "/wake never reaches the model");
+
+        // Only a due wake on an idle TUI starts a turn.
+        arm(&mut st).await.unwrap().unwrap();
+        assert!(!super::dispatch_due_wake(&mut st, &cmd_tx, &cancel_tx));
+        st.pending_wake.as_mut().unwrap().due = true;
+        assert!(enter(&mut st, "/wake").0.contains("queued until zoe is idle"));
+        st.streaming = true;
+        assert!(!super::dispatch_due_wake(&mut st, &cmd_tx, &cancel_tx));
+        st.streaming = false;
+        assert!(super::dispatch_due_wake(&mut st, &cmd_tx, &cancel_tx));
+        assert!(st.streaming && !*cancel_rx.borrow());
+        let Ok(super::WorkerCmd::SendTurn(p)) = cmd_rx.try_recv() else { panic!("expected a turn") };
+        assert!(p.starts_with("⚡ [hook · self:wake · wake-1/3]\n"), "{p}");
+        assert_eq!(st.consecutive_auto_wakes, 1);
+
+        // A typed prompt resets the loop guard but keeps an armed wake.
+        st.stop_streaming();
+        arm(&mut st).await.unwrap().unwrap();
+        enter(&mut st, "thanks");
+        assert_eq!((st.consecutive_auto_wakes, st.pending_wake.is_some()), (0, true));
+
+        // `/clear` drops the wake only once it succeeded; auto-clear keeps it.
+        st.consecutive_auto_wakes = 2;
+        let cleared = |res| super::WorkerEvent::ContextCleared { res, blank: true };
+        super::handle_worker_event(&mut st, cleared(Err("x".into())), &cmd_tx);
+        super::handle_worker_event(&mut st, super::WorkerEvent::AutoCleared("b".into()), &cmd_tx);
+        assert_eq!((st.consecutive_auto_wakes, st.pending_wake.is_some()), (2, true));
+        super::handle_worker_event(&mut st, cleared(Ok(None)), &cmd_tx);
+        assert_eq!((st.consecutive_auto_wakes, st.pending_wake.is_some()), (0, false));
     }
 
     #[test]
